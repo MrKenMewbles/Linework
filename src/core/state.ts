@@ -30,6 +30,14 @@ export const STOP_KIND_LABELS: Record<StopKind, { name: string; short: string }>
   tram: { name: 'Трамвайная станция', short: 'Трамвай' },
 };
 
+/**
+ * Decouples visual street travel speed from macro 24h clock speed:
+ * shared across buses.ts, transitGraph.ts, demand.ts, and analytics.ts
+ * so routing, mode-split, forecasts, and physical vehicle movement share one exact time scale.
+ */
+export const BUS_PHYSICAL_TIME_SCALE = 0.34;
+export const BUS_DWELL_TIME_SCALE = 0.42;
+
 export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
   minibus: {
     id: 'minibus',
@@ -525,11 +533,14 @@ export interface StopPassenger {
   maxPatienceSec: number;
   fareCents: number;
   isTransfer: boolean;
+  /** Company that already collected fare for the current trip leg (free intra-company transfers; inter-company pays again) */
+  paidCompanyId?: string;
 }
 
 export interface BusPassenger {
   destinationStopId: string;
   alightStopId: string;
+  paidCompanyId?: string;
 }
 
 export interface StopState {

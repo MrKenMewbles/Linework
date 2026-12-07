@@ -2,6 +2,7 @@ import type { BuildingFootprint, NormalizedTileData } from '../types/map';
 import type { PlannedStopDraft, TransitMode } from '../commands';
 import {
   BUS_MODELS,
+  BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
   STOP_BUILD_COST_CENTS,
   TRAM_STOP_BUILD_COST_CENTS,
@@ -70,10 +71,16 @@ export function computePurposeAffinity(
   return Math.max(0.01, homeToWork + workToHome + toLeisure + leisureReturn + business);
 }
 
+export const AVG_DAILY_TIME_CURVE = {
+  morningCommuteBias: 0.25,
+  eveningReturnBias: 0.28,
+} as const;
+
 /**
  * Multinomial Logit mode-split model comparing Public Transit vs Walking vs Private Car.
- * Evaluates generalized travel cost (access/egress walk, wait + ride time, transfer friction, fare)
- * so fast, frequent, reasonably priced lines win mode share from cars while short hops mostly walk.
+ * All mode speeds and travel times are calibrated to the shared BUS_PHYSICAL_TIME_SCALE (0.34),
+ * evaluating pure transitTimeSec (wait + ride + walk transfer) once alongside access/egress,
+ * transfer friction, and single-source fare elasticity.
  */
 export function computeTransitModeShare(
   distMeters: number,
@@ -83,25 +90,29 @@ export function computeTransitModeShare(
 ): number {
   if (distMeters < 90) return 0.03;
 
-  // 1. Walking generalized cost (1.35 m/s + steep fatigue penalty past 650m)
+  // 1. Walking generalized cost on sim-clock time scale (1.35 m/s * 0.34 + steep fatigue past 600m)
+  const walkSpeedSimMps = 1.35 * BUS_PHYSICAL_TIME_SCALE;
   const walkFatigueSec =
-    distMeters > 650 ? Math.pow((distMeters - 650) / 140, 1.85) * 90 : 0;
-  const costWalk = distMeters / 1.35 + walkFatigueSec;
+    distMeters > 600 ? Math.pow((distMeters - 600) / 140, 1.85) * 180 : 0;
+  const costWalk = distMeters / walkSpeedSimMps + walkFatigueSec;
 
-  // 2. Private car generalized cost (~26 km/h urban traffic + parking/congestion + fuel equiv)
-  const costCar = distMeters / 7.2 + 600;
+  // 2. Private car generalized cost on sim-clock scale (~26 km/h urban traffic + parking/congestion)
+  const carSpeedSimMps = 7.2 * BUS_PHYSICAL_TIME_SCALE;
+  const costCar = distMeters / carSpeedSimMps + 580;
 
-  // 3. Public transit generalized cost (access/egress walk + wait/ride + transfer friction + fare)
-  const accessEgressSec = 170;
-  const transferFrictionSec = transfers * 95;
-  const fareTimeEquivSec = (Math.max(40, fareCents) / DEFAULT_FARE_CENTS) * 145;
+  // 3. Public transit generalized cost (pure wait+ride+walk + access/egress + transfer friction + fare)
+  const accessEgressSec = 160;
+  const transferFrictionSec = transfers * 210;
+  const fareRatio = Math.max(40, fareCents) / DEFAULT_FARE_CENTS;
+  const overBase = Math.max(0, fareRatio - 1);
+  const fareTimeEquivSec = fareRatio * 180 + overBase * overBase * 280;
   const costTransit = Math.max(
-    180,
+    160,
     transitTimeSec + accessEgressSec + transferFrictionSec + fareTimeEquivSec
   );
 
   // Softmax / Logit choice probability (shift by minCost for numerical stability)
-  const beta = 0.0045;
+  const beta = 0.0032;
   const minCost = Math.min(costWalk, costCar, costTransit);
   const uTransit = Math.exp(-beta * (costTransit - minCost));
   const uWalk = Math.exp(-beta * (costWalk - minCost));
@@ -309,7 +320,8 @@ export function computeOverlayAnalytics(
       250,
       line.isLoop ? line.totalLengthMeters : line.totalLengthMeters * 2
     );
-    const cycleSec = cycleLen / Math.max(4, avgSpeed) + line.stopIds.length * 8;
+    const cycleSec =
+      cycleLen / Math.max(1.8, avgSpeed * BUS_PHYSICAL_TIME_SCALE) + line.stopIds.length * 10;
     const tripsPerHourPerVehicle = 3600 / Math.max(90, cycleSec);
     const lineCapPerHour = info.totalCap * tripsPerHourPerVehicle;
 
@@ -760,75 +772,17 @@ export function computeBlueprintForecast(
     legPairs.push([plannedStops.length - 1, 0]);
   }
 
-  // Pairwise daily ridership matrix between all planned stops (exact match with stepPassengers math!)
-  // Avg 24h timeCurve.total ~ 0.63, baseRateScale = 0.00058, 86400 sim-sec/day => ~31.57 pax/day per effectiveOrigin unit
-  const stopOrigW = stopCatchment.map((b) => Math.max(4, b.res * 0.85 + b.work * 0.65 + b.fun * 0.6));
-  const stopDestW = stopCatchment.map((b) => Math.max(4, b.work * 0.85 + b.res * 0.65 + b.fun * 0.8));
-  let totalCityDestWeight = 0;
-  for (const cell of demandCells) {
-    totalCityDestWeight += cell.workWeight * 0.85 + cell.residentialWeight * 0.65 + cell.funWeight * 0.8;
-  }
-  const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
-
-  const legs: BlueprintLegForecast[] = [];
+  // 4. Route each planned leg first so the Gravity + Logit forecast uses exact road ride times and headway
+  const countedTramEdges = new Set<string>();
+  const routedLegs: Array<{
+    iA: number;
+    iB: number;
+    polyline: Array<{ x: number; y: number }>;
+    lengthMeters: number;
+    legNewTramMeters: number;
+  }> = [];
   let totalLengthMeters = 0;
   let totalTramNewMeters = 0;
-  let totalDailyFromMatrix = 0;
-
-  // Compute total daily demand between every ordered pair (a, b) on the planned line,
-  // accounting for realistic walking-vs-transit distance mode split and citywide coverage share.
-  const legFlowAccum = new Array<number>(legPairs.length).fill(0);
-  if (plannedStops.length >= 2) {
-    for (let a = 0; a < plannedStops.length; a++) {
-      const effOrig = Math.min(115, Math.pow(stopOrigW[a], 0.66));
-      const sA = plannedStops[a];
-      const weightedDests: Array<{ b: number; w: number }> = [];
-      let effectiveDestSum = 0;
-
-      for (let b = 0; b < plannedStops.length; b++) {
-        if (a === b) continue;
-        const sB = plannedStops[b];
-        const distMeters = Math.hypot(sB.snapX - sA.snapX, sB.snapY - sA.snapY);
-        const distFactor = computeTransitDistanceFactor(distMeters);
-        const w = stopDestW[b] * distFactor;
-        if (w <= 0) continue;
-        weightedDests.push({ b, w });
-        effectiveDestSum += w;
-      }
-
-      if (effectiveDestSum <= 0) continue;
-      const reachFactor = Math.min(
-        1.0,
-        Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
-      );
-
-      for (const { b, w } of weightedDests) {
-        const share = w / effectiveDestSum;
-        // 0.63 avg daily curve * 0.00058 baseRateScale * 86400 sec/day = 31.57
-        const dailyAB = effOrig * share * reachFactor * 31.57;
-        totalDailyFromMatrix += dailyAB;
-
-        // Distribute pair (a -> b) along the segments between a and b on the planned line
-        const lo = Math.min(a, b);
-        const hi = Math.max(a, b);
-        if (isLoop && plannedStops.length >= 3) {
-          const fwdSteps = (b - a + plannedStops.length) % plannedStops.length;
-          for (let s = 0; s < fwdSteps; s++) {
-            const segIdx = (a + s) % legPairs.length;
-            legFlowAccum[segIdx] += dailyAB;
-          }
-        } else {
-          for (let segIdx = lo; segIdx < hi; segIdx++) {
-            if (segIdx >= 0 && segIdx < legFlowAccum.length) {
-              legFlowAccum[segIdx] += dailyAB;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const countedTramEdges = new Set<string>();
 
   for (let idx = 0; idx < legPairs.length; idx++) {
     const [iA, iB] = legPairs[idx];
@@ -870,25 +824,150 @@ export function computeBlueprintForecast(
 
     totalLengthMeters += lengthMeters;
     totalTramNewMeters += legNewTramMeters;
+    routedLegs.push({ iA, iB, polyline, lengthMeters, legNewTramMeters });
+  }
 
+  // 5. Pairwise daily ridership matrix using Purpose-Segmented Gravity x Multinomial Logit Mode Split
+  //    synchronized with stepPassengers (avg 24h curve ~0.63 * 0.00064 rateScale * 86400 sec/day = 34.84)
+  const stopProfiles: StopCatchmentProfile[] = stopCatchment.map((b) => {
+    const sum = b.res + b.work + b.fun;
+    if (sum < 4) {
+      return {
+        res: Math.max(b.res, 1.5),
+        work: Math.max(b.work, 1.5),
+        fun: Math.max(b.fun, 1.0),
+      };
+    }
+    return { res: b.res, work: b.work, fun: b.fun };
+  });
+
+  let totalCityDestWeight = 0;
+  for (const cell of demandCells) {
+    totalCityDestWeight +=
+      cell.workWeight * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.2) +
+      cell.residentialWeight * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
+      cell.funWeight * 0.8;
+  }
+  const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
+
+  const modeReliabilityBonus = mode === 'tram' ? 1.12 : mode === 'trolleybus' ? 1.04 : 1.0;
+  const baseCruiseMps = mode === 'tram' ? 9.6 : 9.2;
+  const effectiveSpeedMps = Math.max(
+    1.8,
+    baseCruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+  );
+  const cycleLength = Math.max(250, isLoop ? totalLengthMeters : totalLengthMeters * 2);
+  const cycleSimSec = cycleLength / effectiveSpeedMps + plannedStops.length * 10;
+  const estVehicles = Math.max(1, Math.min(4, Math.round(cycleSimSec / 650)));
+  const estHeadwaySec = Math.max(90, Math.min(2400, cycleSimSec / estVehicles));
+  const estWaitSec = estHeadwaySec * 0.45;
+
+  let totalDailyFromMatrix = 0;
+  const legFlowAccum = new Array<number>(legPairs.length).fill(0);
+
+  if (plannedStops.length >= 2 && routedLegs.length > 0) {
+    for (let a = 0; a < plannedStops.length; a++) {
+      const profA = stopProfiles[a];
+      const oWeight =
+        profA.res * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.1) +
+        profA.work * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
+        profA.fun * 0.6;
+      const effOrig = Math.min(115, Math.pow(Math.max(4, oWeight), 0.66));
+      const normOrig = Math.max(1, profA.res + profA.work + profA.fun);
+      const sA = plannedStops[a];
+
+      const weightedDests: Array<{
+        b: number;
+        effectiveWeight: number;
+        modeShare: number;
+        segIndices: number[];
+      }> = [];
+      let effectiveDestSum = 0;
+
+      for (let b = 0; b < plannedStops.length; b++) {
+        if (a === b) continue;
+        const sB = plannedStops[b];
+        const profB = stopProfiles[b];
+        const straightDist = Math.hypot(sB.snapX - sA.snapX, sB.snapY - sA.snapY);
+
+        // Collect segment indices and real road distance along planned route from a -> b
+        const segIndices: number[] = [];
+        let rideDist = 0;
+        if (isLoop && plannedStops.length >= 3) {
+          const fwdSteps = (b - a + plannedStops.length) % plannedStops.length;
+          for (let s = 0; s < fwdSteps; s++) {
+            const segIdx = (a + s) % routedLegs.length;
+            segIndices.push(segIdx);
+            rideDist += routedLegs[segIdx].lengthMeters;
+          }
+        } else {
+          const lo = Math.min(a, b);
+          const hi = Math.max(a, b);
+          for (let segIdx = lo; segIdx < hi; segIdx++) {
+            if (segIdx >= 0 && segIdx < routedLegs.length) {
+              segIndices.push(segIdx);
+              rideDist += routedLegs[segIdx].lengthMeters;
+            }
+          }
+        }
+
+        const rideSec = rideDist / effectiveSpeedMps + Math.max(0, segIndices.length - 1) * 10;
+        const transitTimeSec = estWaitSec + rideSec;
+        const purposePull = computePurposeAffinity(profA, profB, AVG_DAILY_TIME_CURVE) / normOrig;
+        const modeShare = computeTransitModeShare(
+          straightDist,
+          transitTimeSec,
+          0,
+          DEFAULT_FARE_CENTS
+        );
+        const effectiveWeight = purposePull * modeShare;
+        if (effectiveWeight <= 0.01) continue;
+
+        weightedDests.push({ b, effectiveWeight, modeShare, segIndices });
+        effectiveDestSum += effectiveWeight;
+      }
+
+      if (effectiveDestSum <= 0) continue;
+      const reachFactor = Math.min(
+        1.0,
+        Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
+      );
+
+      for (const dest of weightedDests) {
+        const share = dest.effectiveWeight / effectiveDestSum;
+        const modeQualityFactor = 0.55 + dest.modeShare * 0.85;
+        // 0.63 avg daily curve * 0.00064 baseRateScale * 86400 sec/day = 34.84
+        const dailyAB = effOrig * share * reachFactor * modeQualityFactor * 34.84;
+        totalDailyFromMatrix += dailyAB;
+
+        for (const segIdx of dest.segIndices) {
+          legFlowAccum[segIdx] += dailyAB;
+        }
+      }
+    }
+  }
+
+  const tripsPerDay = Math.max(12, Math.round((86400 / Math.max(90, cycleSimSec)) * estVehicles));
+  const legs: BlueprintLegForecast[] = routedLegs.map((rl, idx) => {
+    const sA = plannedStops[rl.iA];
+    const sB = plannedStops[rl.iB];
     const estDaily = Math.round(legFlowAccum[idx] ?? 0);
-    // Typical ~45 directional trips/day for 1-2 vehicles on a 2km line
-    const estPerTrip = Math.max(1, Math.round(estDaily / 48));
+    const estPerTrip = Math.max(1, Math.round(estDaily / tripsPerDay));
 
-    legs.push({
+    return {
       fromTempId: sA.tempId,
       toTempId: sB.tempId,
       fromX: sA.snapX,
       fromY: sA.snapY,
       toX: sB.snapX,
       toY: sB.snapY,
-      polyline,
-      lengthMeters: Math.round(lengthMeters),
+      polyline: rl.polyline,
+      lengthMeters: Math.round(rl.lengthMeters),
       estimatedDailyRiders: estDaily,
       estimatedRidersPerTrip: estPerTrip,
-      newTramRailMeters: Math.round(legNewTramMeters),
-    });
-  }
+      newTramRailMeters: Math.round(rl.legNewTramMeters),
+    };
+  });
 
   let newStopCount = 0;
   for (const s of plannedStops) {

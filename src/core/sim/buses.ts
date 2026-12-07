@@ -1,5 +1,7 @@
 import {
+  BUS_DWELL_TIME_SCALE,
   BUS_MODELS,
+  BUS_PHYSICAL_TIME_SCALE,
   type BusState,
   type LineLeg,
   type StopPassenger,
@@ -47,14 +49,6 @@ function getEventBonusFareAt(state: WorldState, stopId: string): number {
  * Advances all buses along smoothed road polylines, handles realistic passenger boarding/alighting/transfers,
  * per-km fuel costs, headway recording, and optional anti-bunching spacing hold.
  */
-/**
- * Decouples visual street travel speed from macro 24h clock speed:
- * at 1x (10 sim-sec/real-sec), a city bus cruises ~28 m/real-sec (~11s per 300m block)
- * while maintaining realistic in-game headways (~6-10 min on a 1 km line with 1 bus).
- */
-const BUS_PHYSICAL_TIME_SCALE = 0.34;
-const BUS_DWELL_TIME_SCALE = 0.42;
-
 export function stepBuses(
   state: WorldState,
   dtSimSec: number,
@@ -212,28 +206,41 @@ function handleBusStopArrival(
   const company = state.companies[bus.companyId];
   const spec = BUS_MODELS[bus.modelId];
 
-  // 1. Alight passengers whose alightStopId === stopId
+  const lineStopSet = new Set(line.stopIds);
+
+  // 1. Alight passengers whose alightStopId === stopId (or whose alight stop was removed during line editing)
   let alightedCount = 0;
   const remainingOnBus = [];
   for (const pax of bus.passengers) {
-    if (pax.alightStopId === stopId) {
+    if (pax.alightStopId === stopId || !lineStopSet.has(pax.alightStopId)) {
       alightedCount += 1;
-      // If passenger has not reached final destination yet, transfer them to next leg!
-      if (pax.destinationStopId !== stopId && stop.waiting.length < STOP_MAX_QUEUE) {
-        const nextRoute = router.findRoute(state, stopId, pax.destinationStopId);
-        if (nextRoute && nextRoute.reachable) {
-          const transferPax: StopPassenger = {
-            id: nextId(),
-            originStopId: stopId,
-            destinationStopId: pax.destinationStopId,
-            nextLineId: nextRoute.firstLineId,
-            nextAlighStopId: nextRoute.firstAlightStopId,
-            waitTimeSec: 0,
-            maxPatienceSec: 1800,
-            fareCents: nextRoute.firstFareCents,
-            isTransfer: true,
-          };
-          stop.waiting.push(transferPax);
+      // If passenger has not reached final destination yet, route them to their next leg (including <=150m walk transfers)
+      if (pax.destinationStopId !== stopId) {
+        const nextRoute = router.findRoute(
+          state,
+          stopId,
+          pax.destinationStopId,
+          true,
+          state.allowInterCompanyTransfers ? undefined : line.companyId
+        );
+        // If only a short walk remains (walkOnly), the passenger finishes on foot without queuing anywhere
+        if (nextRoute && nextRoute.reachable && !nextRoute.walkOnly && nextRoute.firstLineId) {
+          const boardStop = state.stops[nextRoute.firstBoardStopId];
+          if (boardStop && boardStop.waiting.length < STOP_MAX_QUEUE) {
+            const transferPax: StopPassenger = {
+              id: nextId(),
+              originStopId: nextRoute.firstBoardStopId,
+              destinationStopId: pax.destinationStopId,
+              nextLineId: nextRoute.firstLineId,
+              nextAlighStopId: nextRoute.firstAlightStopId,
+              waitTimeSec: 0,
+              maxPatienceSec: 1800,
+              fareCents: nextRoute.firstFareCents,
+              isTransfer: true,
+              paidCompanyId: pax.paidCompanyId,
+            };
+            boardStop.waiting.push(transferPax);
+          }
         }
       }
     } else {
@@ -242,7 +249,24 @@ function handleBusStopArrival(
   }
   bus.passengers = remainingOnBus;
 
-  // 2. Board passengers waiting for this line
+  // For non-loop lines, only board passengers whose alight stop lies along this bus's upcoming direction
+  let upcomingToStopIds: Set<string> | null = null;
+  if (!line.isLoop && line.returnLegs.length > 0) {
+    const currentLegs = getActiveLegs(line, bus.direction);
+    let upcomingLegs: LineLeg[];
+    if (bus.legIndex + 1 < currentLegs.length) {
+      upcomingLegs = currentLegs.slice(bus.legIndex + 1);
+    } else {
+      const nextDir: 1 | -1 = bus.direction === 1 ? -1 : 1;
+      upcomingLegs = getActiveLegs(line, nextDir);
+    }
+    upcomingToStopIds = new Set<string>();
+    for (const uLeg of upcomingLegs) {
+      upcomingToStopIds.add(uLeg.toStopId);
+    }
+  }
+
+  // 2. Board passengers waiting for this line (and matching upcoming travel direction on non-loop lines)
   let boardedCount = 0;
   let fareSumCents = 0;
   let bonusSumCents = 0;
@@ -250,14 +274,18 @@ function handleBusStopArrival(
   const stillWaiting: StopPassenger[] = [];
 
   for (const pax of stop.waiting) {
-    if (pax.nextLineId === line.id && bus.passengers.length < spec.capacity) {
+    const directionMatches =
+      upcomingToStopIds === null || upcomingToStopIds.has(pax.nextAlighStopId);
+    if (pax.nextLineId === line.id && directionMatches && bus.passengers.length < spec.capacity) {
+      // Intra-company transfers are included in the ticket; transferring to another company requires paying their fare
+      const mustPayFare = !pax.isTransfer || pax.paidCompanyId !== line.companyId;
       bus.passengers.push({
         destinationStopId: pax.destinationStopId,
         alightStopId: pax.nextAlighStopId,
+        paidCompanyId: mustPayFare ? line.companyId : pax.paidCompanyId,
       });
       boardedCount += 1;
-      // Each passenger pays their ticket once per trip (transfers between lines are included in the ticket)
-      if (!pax.isTransfer) {
+      if (mustPayFare) {
         fareSumCents += line.fareCents;
         if (bonusPerPax > 0) bonusSumCents += bonusPerPax;
       }

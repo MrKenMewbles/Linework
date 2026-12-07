@@ -37,6 +37,8 @@ import {
   computeTransitModeShare,
 } from '../src/core/sim/demand';
 import { TransitRouter } from '../src/core/sim/transitGraph';
+import { stepBuses } from '../src/core/sim/buses';
+import { FinanceManager } from '../src/core/economy/finance';
 import {
   MultiplayerRoomManager,
   sanitizeCityConfig,
@@ -1020,6 +1022,472 @@ async function runAsyncTests(): Promise<void> {
     console.error(`        ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
   }
 }
+
+// ---------------------------------------------------------------------------
+// 10. Regression: Pedestrian Transfer Between Distinct Stops <= 150m
+// ---------------------------------------------------------------------------
+test('Pedestrian transfer (<=150m): alighting at B moves passenger to stop C queue and boards Line 2 to D', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid road spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed: ${res.reason}`);
+    return res.createdId!;
+  };
+
+  // Line 1: A (-400, 0) <-> B (-40, 0); Walk 80m across to C (+40, 0); Line 2: C <-> D (+400, 0)
+  const stopA = buildStopAt(-400, 0, 'Stop A');
+  const stopB = buildStopAt(-40, 0, 'Stop B');
+  const stopC = buildStopAt(40, 0, 'Stop C');
+  const stopD = buildStopAt(400, 0, 'Stop D');
+  const walkDistBC = Math.hypot(
+    ws.stops[stopC].x - ws.stops[stopB].x,
+    ws.stops[stopC].y - ws.stops[stopB].y
+  );
+  assert(walkDistBC > 20 && walkDistBC <= 150, `Expected B-C walk <= 150m, got ${walkDistBC}`);
+
+  const l1Res = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' });
+  const l2Res = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' });
+  assert(l1Res.ok && l2Res.ok, 'Both lines created');
+  const line1Id = l1Res.createdId!;
+  const line2Id = l2Res.createdId!;
+
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: line1Id,
+      stopIds: [stopA, stopB],
+      isLoop: false,
+    }).ok,
+    'Line 1 stops set'
+  );
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: line2Id,
+      stopIds: [stopC, stopD],
+      isLoop: false,
+    }).ok,
+    'Line 2 stops set'
+  );
+
+  const b1Res = engine.dispatch({
+    type: 'BUY_BUS',
+    companyId: 'company-1',
+    modelId: 'diesel',
+    lineId: line1Id,
+  });
+  const b2Res = engine.dispatch({
+    type: 'BUY_BUS',
+    companyId: 'company-1',
+    modelId: 'diesel',
+    lineId: line2Id,
+  });
+  assert(b1Res.ok && b2Res.ok, 'Both buses bought');
+  const bus1 = ws.buses[b1Res.createdId!];
+  const bus2 = ws.buses[b2Res.createdId!];
+
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t10_${seq++}`;
+
+  // Primary spawn route from A -> D (allowInitialWalk=false)
+  const routeAD = router.findRoute(ws, stopA, stopD, false);
+  assert(routeAD !== null && routeAD.reachable, 'A -> D reachable via B-C walk transfer');
+  assert(routeAD!.firstLineId === line1Id, 'First leg uses Line 1');
+  assert(routeAD!.firstBoardStopId === stopA, 'First board stop is A');
+  assert(routeAD!.firstAlightStopId === stopB, 'First alight stop is B');
+  assert(routeAD!.transfers === 1, 'A -> D has 1 transfer');
+
+  // Alight-time continuation from B -> D (allowInitialWalk=true)
+  const routeBD = router.findRoute(ws, stopB, stopD, true);
+  assert(routeBD !== null && routeBD.reachable && !routeBD.walkOnly, 'B -> D continuation found');
+  assert(routeBD!.firstLineId === line2Id, 'Continuation uses Line 2');
+  assert(routeBD!.firstBoardStopId === stopC, 'Continuation boards at stop C after walking');
+  assert(routeBD!.firstAlightStopId === stopD, 'Continuation alights at D');
+  assert(routeBD!.transfers === 0, 'Initial walk from B to C does not count as an extra transfer');
+
+  // Pure walk continuation B -> C (allowInitialWalk=true)
+  const routeBC = router.findRoute(ws, stopB, stopC, true);
+  assert(routeBC !== null && routeBC.reachable && routeBC.walkOnly === true, 'B -> C is walk-only');
+
+  // Place passenger on Bus 1 approaching B (headed to final destination D)
+  for (const st of Object.values(ws.stops)) st.waiting = [];
+  bus1.direction = 1;
+  bus1.legIndex = 0;
+  bus1.dwellRemainingSec = 0;
+  bus1.distanceOnLeg = ws.lines[line1Id].legs[0].lengthMeters - 0.5;
+  bus1.passengers = [
+    { destinationStopId: stopD, alightStopId: stopB, paidCompanyId: 'company-1' },
+  ];
+  // Keep Bus 2 dwelling so we can inspect stop C queue cleanly right after Bus 1 alights
+  bus2.dwellRemainingSec = 100;
+
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(bus1.passengers.length === 0, 'Passenger alighted from Bus 1 at B');
+  assert(ws.stops[stopB].waiting.length === 0, 'Passenger did not remain stuck at B');
+  assert(ws.stops[stopC].waiting.length === 1, 'Passenger walked to stop C queue');
+  const transferred = ws.stops[stopC].waiting[0];
+  assert(transferred.originStopId === stopC, 'Queued passenger originStopId is C');
+  assert(transferred.nextLineId === line2Id, 'Queued passenger waits for Line 2');
+  assert(transferred.nextAlighStopId === stopD, 'Queued passenger alight target is D');
+  assert(transferred.isTransfer === true, 'Queued passenger marked as transfer');
+
+  // Now bring Bus 2 into terminal C (finishing return leg D -> C so it reverses to C -> D)
+  bus2.direction = -1;
+  bus2.legIndex = ws.lines[line2Id].returnLegs.length - 1;
+  bus2.dwellRemainingSec = 0;
+  bus2.distanceOnLeg = ws.lines[line2Id].returnLegs[bus2.legIndex].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(ws.stops[stopC].waiting.length === 0, 'Bus 2 boarded transferred passenger at C');
+  assert(
+    bus2.passengers.length === 1 && bus2.passengers[0].destinationStopId === stopD,
+    'Transferred passenger is now onboard Bus 2 toward D'
+  );
+
+  // Deliver passenger to D
+  bus2.dwellRemainingSec = 0;
+  bus2.distanceOnLeg = ws.lines[line2Id].legs[0].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(bus2.passengers.length === 0, 'Passenger completed trip at D');
+  assert(ws.stops[stopD].waiting.length === 0, 'No leftover transfer queued at final destination D');
+});
+
+// ---------------------------------------------------------------------------
+// 11. Regression: Non-Loop A <-> B <-> C Direction-Aware Boarding & Stale Alight Guard
+// ---------------------------------------------------------------------------
+test('Non-loop A <-> B <-> C only boards passengers matching bus travel direction and alights stale alightStopId', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid road spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+    return res.createdId!;
+  };
+
+  const stopA = buildStopAt(-320, 0, 'Stop A');
+  const stopB = buildStopAt(-60, 0, 'Stop B');
+  const stopC = buildStopAt(320, 0, 'Stop C');
+
+  const lineRes = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' });
+  assert(lineRes.ok, 'Line created');
+  const lineId = lineRes.createdId!;
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId,
+      stopIds: [stopA, stopB, stopC],
+      isLoop: false,
+    }).ok,
+    'Non-loop A-B-C stops set'
+  );
+  const busRes = engine.dispatch({
+    type: 'BUY_BUS',
+    companyId: 'company-1',
+    modelId: 'diesel',
+    lineId,
+  });
+  assert(busRes.ok, 'Bus bought');
+  const bus = ws.buses[busRes.createdId!];
+  const line = ws.lines[lineId];
+  assert(!line.isLoop && line.legs.length === 2 && line.returnLegs.length === 2, '2 outbound + 2 return legs');
+
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t11_${seq++}`;
+
+  // Place two passengers waiting at middle stop B: one heading west to A, one heading east to C
+  for (const st of Object.values(ws.stops)) st.waiting = [];
+  ws.stops[stopB].waiting.push(
+    {
+      id: 'pax_to_A',
+      originStopId: stopB,
+      destinationStopId: stopA,
+      nextLineId: lineId,
+      nextAlighStopId: stopA,
+      waitTimeSec: 0,
+      maxPatienceSec: 1800,
+      fareCents: line.fareCents,
+      isTransfer: false,
+    },
+    {
+      id: 'pax_to_C',
+      originStopId: stopB,
+      destinationStopId: stopC,
+      nextLineId: lineId,
+      nextAlighStopId: stopC,
+      waitTimeSec: 0,
+      maxPatienceSec: 1800,
+      fareCents: line.fareCents,
+      isTransfer: false,
+    }
+  );
+
+  // Bus arrives at B heading EAST (A -> B, upcoming leg is B -> C), carrying a passenger with a removed/stale alightStopId
+  bus.direction = 1;
+  bus.legIndex = 0;
+  bus.dwellRemainingSec = 0;
+  bus.distanceOnLeg = line.legs[0].lengthMeters - 0.5;
+  bus.passengers = [
+    { destinationStopId: 'deleted_stop_999', alightStopId: 'deleted_stop_999', paidCompanyId: 'company-1' },
+  ];
+
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  // Stale passenger must be evicted, ONLY pax_to_C boards, pax_to_A stays waiting at B!
+  assert(
+    bus.passengers.length === 1 && bus.passengers[0].alightStopId === stopC,
+    'Eastbound bus at B must board only passenger headed to C and drop stale passenger'
+  );
+  assert(
+    ws.stops[stopB].waiting.length === 1 && ws.stops[stopB].waiting[0].id === 'pax_to_A',
+    'Passenger headed to A must NOT board eastbound bus toward C'
+  );
+
+  // Advance bus to terminal C -> pax_to_C alights, bus reverses to direction = -1
+  bus.dwellRemainingSec = 0;
+  bus.distanceOnLeg = line.legs[1].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert((bus.direction as number) === -1 && bus.legIndex === 0, 'Bus reversed at terminal C');
+  assert(bus.passengers.length === 0, 'pax_to_C alighted at C');
+
+  // Now bus returns west C -> B (upcoming leg is B -> A)
+  bus.dwellRemainingSec = 0;
+  bus.distanceOnLeg = line.returnLegs[0].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(
+    bus.passengers.length === 1 && bus.passengers[0].alightStopId === stopA,
+    'Westbound bus at B must board passenger headed to A'
+  );
+  assert(ws.stops[stopB].waiting.length === 0, 'Stop B queue cleared after westbound pickup');
+});
+
+// ---------------------------------------------------------------------------
+// 12. Regression: Inter-Company Transfer Fare Collection & allowInterCompanyTransfers
+// ---------------------------------------------------------------------------
+test('Inter-company transfer pays second company fare, intra-company transfer stays free, and allowInterCompanyTransfers=false blocks cross-company routing', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  engine.addCompany('company-2', 'ЕвроТранс', '#f97316', false);
+
+  const buildStopAt = (companyId: string, x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid road spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId,
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+    return res.createdId!;
+  };
+
+  const stopA = buildStopAt('company-1', -320, 0, 'Hub West');
+  const stopB = buildStopAt('company-1', -60, 0, 'Central Transfer');
+  const stopD = buildStopAt('company-2', 320, 0, 'East Terminal');
+  const stopE = buildStopAt('company-1', 0, -320, 'South Park');
+
+  // Company 1: Line 1 (A <-> B, €1.80) and Line 1b (B <-> E, €1.80)
+  const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l1bId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  // Company 2: Line 2 (B <-> D, €2.20) sharing stopB
+  const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-2', mode: 'bus' }).createdId!;
+
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: l1Id,
+      stopIds: [stopA, stopB],
+      isLoop: false,
+    }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId: l1bId,
+        stopIds: [stopB, stopE],
+        isLoop: false,
+      }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-2',
+        lineId: l2Id,
+        stopIds: [stopB, stopD],
+        isLoop: false,
+      }).ok,
+    'All three lines configured'
+  );
+
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 180 });
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1bId, fareCents: 180 });
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l2Id, fareCents: 220 });
+
+  const bus1 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
+  ];
+  const bus1b = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1bId }).createdId!
+  ];
+  const bus2 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-2', modelId: 'diesel', lineId: l2Id }).createdId!
+  ];
+
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t12_${seq++}`;
+
+  // 1. When allowInterCompanyTransfers = false, same-stop transfer to Company 2 must be blocked
+  ws.allowInterCompanyTransfers = false;
+  assert(
+    router.findRoute(ws, stopA, stopD, false) === null,
+    'Same-stop inter-company transfer must be blocked when allowInterCompanyTransfers=false'
+  );
+  const sameCoRoute = router.findRoute(ws, stopA, stopE, false);
+  assert(
+    sameCoRoute !== null && sameCoRoute.reachable,
+    'Intra-company transfer still works when allowInterCompanyTransfers=false'
+  );
+
+  // 2. When allowInterCompanyTransfers = true, cross-company route works and Company 2 gets paid!
+  ws.allowInterCompanyTransfers = true;
+  const crossRoute = router.findRoute(ws, stopA, stopD, false);
+  assert(
+    crossRoute !== null &&
+      crossRoute.reachable &&
+      crossRoute.firstLineId === l1Id &&
+      crossRoute.firstAlightStopId === stopB,
+    'Cross-company transfer route found when allowInterCompanyTransfers=true'
+  );
+
+  for (const st of Object.values(ws.stops)) st.waiting = [];
+  const rev1Start = ws.companies['company-1'].todayLedger.fareRevenueCents;
+  const rev2Start = ws.companies['company-2'].todayLedger.fareRevenueCents;
+
+  // Put passenger at A heading to D via Line 1 -> Line 2
+  ws.stops[stopA].waiting.push({
+    id: 'cross_pax',
+    originStopId: stopA,
+    destinationStopId: stopD,
+    nextLineId: l1Id,
+    nextAlighStopId: stopB,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+
+  // Bus 1 finishes return leg B -> A and boards at A (reversing to A -> B)
+  bus1.direction = -1;
+  bus1.legIndex = ws.lines[l1Id].returnLegs.length - 1;
+  bus1.dwellRemainingSec = 0;
+  bus1.distanceOnLeg = ws.lines[l1Id].returnLegs[bus1.legIndex].lengthMeters - 0.5;
+  bus1b.dwellRemainingSec = 100;
+  bus2.dwellRemainingSec = 100;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(
+    ws.companies['company-1'].todayLedger.fareRevenueCents === rev1Start + 180,
+    'Company 1 collected €1.80 on initial boarding'
+  );
+  assert(
+    bus1.passengers.length === 1 && bus1.passengers[0].paidCompanyId === 'company-1',
+    'Onboard passenger tracks paidCompanyId = company-1'
+  );
+
+  // Bus 1 arrives at B -> passenger alights and queues for Company 2's Line 2
+  bus1.dwellRemainingSec = 0;
+  bus1.distanceOnLeg = ws.lines[l1Id].legs[0].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(ws.stops[stopB].waiting.length === 1, 'Transferred passenger queued at B');
+  assert(ws.stops[stopB].waiting[0].nextLineId === l2Id, 'Queued for Company 2 Line 2');
+  assert(
+    ws.stops[stopB].waiting[0].paidCompanyId === 'company-1',
+    'Queued transfer preserves paidCompanyId = company-1'
+  );
+
+  // Company 2 Bus 2 arrives at B (reversing to B -> D) and boards the transferring passenger
+  bus2.direction = -1;
+  bus2.legIndex = ws.lines[l2Id].returnLegs.length - 1;
+  bus2.dwellRemainingSec = 0;
+  bus2.distanceOnLeg = ws.lines[l2Id].returnLegs[bus2.legIndex].lengthMeters - 0.5;
+  bus1.dwellRemainingSec = 100;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(
+    bus2.passengers.length === 1 && bus2.passengers[0].paidCompanyId === 'company-2',
+    'Passenger boarded Company 2 bus and updated paidCompanyId = company-2'
+  );
+  assert(
+    ws.companies['company-2'].todayLedger.fareRevenueCents === rev2Start + 220,
+    `Company 2 must collect €2.20 on inter-company transfer, got +${ws.companies['company-2'].todayLedger.fareRevenueCents - rev2Start}`
+  );
+
+  // 3. Verify intra-company transfer stays FREE (Company 1 -> Company 1 Line 1b)
+  const rev1BeforeFree = ws.companies['company-1'].todayLedger.fareRevenueCents;
+  ws.stops[stopB].waiting.push({
+    id: 'intra_pax',
+    originStopId: stopB,
+    destinationStopId: stopE,
+    nextLineId: l1bId,
+    nextAlighStopId: stopE,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: true,
+    paidCompanyId: 'company-1',
+  });
+  bus1b.direction = -1;
+  bus1b.legIndex = ws.lines[l1bId].returnLegs.length - 1;
+  bus1b.dwellRemainingSec = 0;
+  bus1b.distanceOnLeg = ws.lines[l1bId].returnLegs[bus1b.legIndex].lengthMeters - 0.5;
+  bus2.dwellRemainingSec = 100;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(bus1b.passengers.length === 1, 'Intra-company transfer boarded Line 1b');
+  assert(
+    ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeFree,
+    'Intra-company transfer must NOT charge fare twice'
+  );
+});
 
 runAsyncTests().then(() => {
   console.log(`\nSelf-test summary: ${passed} passed, ${failed} failed.`);

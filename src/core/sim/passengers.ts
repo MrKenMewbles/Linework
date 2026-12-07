@@ -1,8 +1,4 @@
-import {
-  computeFareDemandFactor,
-  type StopPassenger,
-  type WorldState,
-} from '../state';
+import type { StopPassenger, WorldState } from '../state';
 import type { FinanceManager } from '../economy/finance';
 import {
   computePurposeAffinity,
@@ -148,7 +144,8 @@ export function stepPassengers(
 
     for (const toStop of activeStops) {
       if (fromStop.id === toStop.id) continue;
-      const route = router.findRoute(state, fromStop.id, toStop.id);
+      // Primary spawn boards directly at the stop (allowInitialWalk = false)
+      const route = router.findRoute(state, fromStop.id, toStop.id, false);
       if (!route || !route.reachable) continue;
 
       const toProf = stopProfiles.get(toStop.id)!;
@@ -192,13 +189,12 @@ export function stepPassengers(
       const line = state.lines[dest.firstLineId];
       if (!line) continue;
 
-      // Price elasticity complements Logit fare sensitivity at extreme ticket prices
-      const priceFactor = computeFareDemandFactor(line.fareCents);
       const share = dest.effectiveWeight / effectiveReachableDestWeight;
       const destBoost = stopEventBonus.get(dest.toStopId)?.demandMult ?? 1.0;
       const originBoost = evBoost?.demandMult ?? 1.0;
 
-      // Mode-quality lift: corridors where transit strongly beats cars (high modeShare) attract extra riders
+      // Mode-quality lift: corridors where transit strongly beats cars (high modeShare) attract extra riders.
+      // Fare elasticity is applied strictly once inside computeTransitModeShare (no duplicate priceFactor).
       const modeQualityFactor = 0.55 + dest.modeShare * 0.85;
 
       const flowPerSec =
@@ -207,7 +203,6 @@ export function stepPassengers(
         networkReachFactor *
         modeQualityFactor *
         rateScale *
-        priceFactor *
         line.utilization *
         Math.max(originBoost, destBoost);
 

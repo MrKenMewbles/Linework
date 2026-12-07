@@ -1,6 +1,6 @@
 import {
   BUS_MODELS,
-  computeFareDemandFactor,
+  BUS_PHYSICAL_TIME_SCALE,
   type LineDetailedAnalytics,
   type LineLeg,
   type LineLegAnalytics,
@@ -15,11 +15,15 @@ import {
   type WorldState,
 } from '../state';
 import type { Vec2 } from '../types/map';
-import { computeTransitDistanceFactor, STOP_CATCHMENT_RADIUS_M } from './demand';
+import {
+  AVG_DAILY_TIME_CURVE,
+  computePurposeAffinity,
+  computeTransitModeShare,
+  STOP_CATCHMENT_RADIUS_M,
+  type StopCatchmentProfile,
+} from './demand';
 import type { TransitRouter } from './transitGraph';
 
-/** Matches buses.ts physical-to-clock scaling so segment travel times equal real in-game minutes */
-const BUS_PHYSICAL_TIME_SCALE = 0.34;
 const START_OF_DAY1_SEC = 7 * 3600 + 30 * 60;
 const TRANSFER_WALK_RADIUS_M = 150;
 
@@ -138,20 +142,21 @@ export function computeStopCatchmentStats(
 
 /**
  * Estimates baseline OD passenger demand (pax/h) flowing across every leg of a transit line
- * using the same catchment + walking-vs-transit distance split + fare elasticity as stepPassengers,
+ * using the same Purpose-Segmented Gravity + Multinomial Logit Mode Split as stepPassengers,
  * blended with live observed `leg.todayRidersCarried` as the day progresses.
  */
 function estimateLineLegModelPaxPerHour(
   state: WorldState,
   lineId: string,
-  allLegs: Array<{ leg: LineLeg; direction: 'outbound' | 'return' }>
+  allLegs: Array<{ leg: LineLeg; direction: 'outbound' | 'return' }>,
+  effectiveSpeedMps: number,
+  estWaitSec: number
 ): number[] {
   const line = state.lines[lineId];
   if (!line || allLegs.length === 0) return [];
 
   const stopIdsUnique = Array.from(new Set(line.stopIds));
-  const stopOrigW = new Map<string, number>();
-  const stopDestW = new Map<string, number>();
+  const stopProfiles = new Map<string, StopCatchmentProfile>();
 
   for (const sid of stopIdsUnique) {
     const st = state.stops[sid];
@@ -168,31 +173,49 @@ function estimateLineLegModelPaxPerHour(
         fun += cell.funWeight * falloff;
       }
     }
-    stopOrigW.set(sid, Math.max(3, res * 0.85 + work * 0.65 + fun * 0.6));
-    stopDestW.set(sid, Math.max(3, work * 0.85 + res * 0.65 + fun * 0.8));
+    if (res + work + fun < 4) {
+      res = Math.max(res, 1.5);
+      work = Math.max(work, 1.5);
+      fun = Math.max(fun, 1.0);
+    }
+    stopProfiles.set(sid, { res, work, fun });
   }
 
   let totalCityDestWeight = 0;
   for (const cell of state.demandCells) {
     totalCityDestWeight +=
-      cell.workWeight * 0.85 + cell.residentialWeight * 0.65 + cell.funWeight * 0.8;
+      cell.workWeight * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.2) +
+      cell.residentialWeight * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
+      cell.funWeight * 0.8;
   }
   const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
-  const fareFactor = computeFareDemandFactor(line.fareCents);
   const legPaxPerHour = new Array<number>(allLegs.length).fill(0);
 
   // For every ordered pair (fromIdx -> toIdx) reachable along the directed leg sequence
   for (let i = 0; i < allLegs.length; i++) {
     const originId = allLegs[i].leg.fromStopId;
     const origSt = state.stops[originId];
-    if (!origSt) continue;
-    const effOrig = Math.min(115, Math.pow(stopOrigW.get(originId) ?? 4, 0.66));
+    const origProf = stopProfiles.get(originId);
+    if (!origSt || !origProf) continue;
+
+    const oWeight =
+      origProf.res * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.1) +
+      origProf.work * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
+      origProf.fun * 0.6;
+    const effOrig = Math.min(115, Math.pow(Math.max(4, oWeight), 0.66));
+    const normOrig = Math.max(1, origProf.res + origProf.work + origProf.fun);
 
     // Walk forward along legs to collect reachable destinations along this direction/loop
-    const destCandidates: Array<{ stopId: string; legIndices: number[]; w: number }> = [];
+    const destCandidates: Array<{
+      stopId: string;
+      legIndices: number[];
+      effectiveWeight: number;
+      modeShare: number;
+    }> = [];
     const seenDest = new Set<string>([originId]);
     let effectiveDestSum = 0;
     const walked: number[] = [];
+    let accDist = 0;
 
     for (let step = 0; step < allLegs.length; step++) {
       const idx = (i + step) % allLegs.length;
@@ -202,18 +225,37 @@ function estimateLineLegModelPaxPerHour(
         break;
       }
       walked.push(idx);
+      accDist += curLeg.lengthMeters;
       const targetId = curLeg.toStopId;
       if (seenDest.has(targetId)) continue;
       seenDest.add(targetId);
 
       const targetSt = state.stops[targetId];
-      if (!targetSt) continue;
-      const dist = Math.hypot(targetSt.x - origSt.x, targetSt.y - origSt.y);
-      const distFactor = computeTransitDistanceFactor(dist);
-      const w = (stopDestW.get(targetId) ?? 4) * distFactor;
-      if (w <= 0) continue;
-      destCandidates.push({ stopId: targetId, legIndices: [...walked], w });
-      effectiveDestSum += w;
+      const targetProf = stopProfiles.get(targetId);
+      if (!targetSt || !targetProf) continue;
+
+      const straightDist = Math.hypot(targetSt.x - origSt.x, targetSt.y - origSt.y);
+      const rideSec = accDist / Math.max(1.8, effectiveSpeedMps) + step * 10;
+      const transitTimeSec = estWaitSec + rideSec;
+
+      const purposePull =
+        computePurposeAffinity(origProf, targetProf, AVG_DAILY_TIME_CURVE) / normOrig;
+      const modeShare = computeTransitModeShare(
+        straightDist,
+        transitTimeSec,
+        0,
+        line.fareCents
+      );
+      const effectiveWeight = purposePull * modeShare;
+      if (effectiveWeight <= 0.01) continue;
+
+      destCandidates.push({
+        stopId: targetId,
+        legIndices: [...walked],
+        effectiveWeight,
+        modeShare,
+      });
+      effectiveDestSum += effectiveWeight;
     }
 
     if (effectiveDestSum <= 0) continue;
@@ -222,10 +264,11 @@ function estimateLineLegModelPaxPerHour(
       Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
     );
 
-    // Average hourly trip rate (~1.45 * effOrig * reachFactor * fareFactor * utilization)
-    const hourlyTotal = effOrig * reachFactor * fareFactor * Math.max(0.55, line.utilization) * 1.42;
+    // Synchronized with stepPassengers: 0.63 avg daily curve * 0.00064 rateScale * 3600 sec/h = 1.45
+    const hourlyBase = effOrig * reachFactor * Math.max(0.55, line.utilization) * 1.45;
     for (const c of destCandidates) {
-      const pairHourly = hourlyTotal * (c.w / effectiveDestSum);
+      const modeQualityFactor = 0.55 + c.modeShare * 0.85;
+      const pairHourly = hourlyBase * (c.effectiveWeight / effectiveDestSum) * modeQualityFactor;
       for (const lIdx of c.legIndices) {
         legPaxPerHour[lIdx] += pairHourly;
       }
@@ -302,7 +345,24 @@ export function computeLineDetailedAnalytics(
   );
 
   const elapsedHours = getElapsedSimHoursToday(state);
-  const modelPaxPerHour = estimateLineLegModelPaxPerHour(state, line.id, combinedLegs);
+  const modeReliabilityBonus =
+    line.mode === 'tram' ? 1.12 : line.mode === 'trolleybus' ? 1.04 : 1.0;
+  const effectiveSpeedMps = Math.max(
+    1.8,
+    avgCruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+  );
+  const estHeadwaySec =
+    headwayMin > 0
+      ? Math.max(90, Math.min(2400, headwayMin * 60))
+      : Math.max(90, Math.min(2400, cycleSimSec / Math.max(1, busCount)));
+  const estWaitSec = estHeadwaySec * 0.45;
+  const modelPaxPerHour = estimateLineLegModelPaxPerHour(
+    state,
+    line.id,
+    combinedLegs,
+    effectiveSpeedMps,
+    estWaitSec
+  );
 
   let peakLegPaxPerHour = 0;
   const legs: LineLegAnalytics[] = combinedLegs.map((item, idx) => {
