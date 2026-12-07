@@ -2,24 +2,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CoreEngine,
   HttpMvtTileProvider,
-  TRANSIT_MODE_LABELS,
-  computeNodeLanePlacement,
   parseTileKey,
-  type BlueprintLineForecast,
   type BusModelId,
   type CityConfig,
   type GameCommand,
   type GameHudSnapshot,
   type LineDetailedAnalytics,
-  type LineEditDemandOverlay,
   type LoanTierId,
   type OverlayMapMode,
-  type PlannedStopDraft,
   type SerializedSaveData,
   type SimSpeed,
   type StopDetailedAnalytics,
   type TileKey,
-  type TransitMode,
 } from '../../core';
 import { LocalGameTransport } from '../../net/localTransport';
 import type { IGameTransport } from '../../net/transport';
@@ -29,9 +23,12 @@ import {
   SceneManager,
   type DebugProbeSummary,
   type InteractionTool,
-  type RoadPlacementTarget,
 } from '../../scene';
 import { SoundEngine } from '../../audio/SoundEngine';
+import { useBlueprintPlanner, type BlueprintPlanState } from './useBlueprintPlanner';
+import { useLineEditor } from './useLineEditor';
+
+export type { BlueprintPlanState };
 
 const AUTOSAVE_KEY = 'metrolink_save_v2';
 
@@ -64,13 +61,11 @@ export interface ToastNotice {
   tone: 'info' | 'success' | 'warn';
 }
 
-export interface BlueprintPlanState {
-  active: boolean;
-  mode: TransitMode;
-  isLoop: boolean;
-  stops: PlannedStopDraft[];
-  forecast: BlueprintLineForecast | null;
-}
+type CommandPayload = GameCommand extends infer C
+  ? C extends GameCommand
+    ? Omit<C, 'companyId'>
+    : never
+  : never;
 
 export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement | null>) {
   const [phase, setPhase] = useState<'title' | 'loading' | 'playing'>('title');
@@ -93,16 +88,6 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [openLinesPanelSeq, setOpenLinesPanelSeq] = useState(0);
   const [lineAnalytics, setLineAnalytics] = useState<LineDetailedAnalytics | null>(null);
   const [stopAnalytics, setStopAnalytics] = useState<StopDetailedAnalytics | null>(null);
-  const [editingLineId, setEditingLineId] = useState<string | null>(null);
-  const [editInsertIndex, setEditInsertIndex] = useState<number | null>(null);
-  const [editDemandOverlay, setEditDemandOverlay] = useState<LineEditDemandOverlay | null>(null);
-  const [plan, setPlan] = useState<BlueprintPlanState>({
-    active: false,
-    mode: 'bus',
-    isLoop: false,
-    stops: [],
-    forecast: null,
-  });
   const [initialRoomCode] = useState<string>(() => readRoomCodeFromUrl());
   const [multiplayer, setMultiplayer] = useState<MultiplayerSessionInfo | null>(null);
   const [hasSavedGame, setHasSavedGame] = useState(() => {
@@ -122,22 +107,16 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const selectedLineRef = useRef<string | null>(null);
   const selectedStopRef = useRef<string | null>(null);
   const selectedBusRef = useRef<string | null>(null);
-  const editingLineIdRef = useRef<string | null>(null);
-  const editInsertIndexRef = useRef<number | null>(null);
-  const lastEditOverlayRefreshMsRef = useRef<number>(0);
   const lineStatsLineRef = useRef<string | null>(null);
   const stopStatsStopRef = useRef<string | null>(null);
   const lineLoadLineRef = useRef<string | null>(null);
   const lastAnalyticsRefreshMsRef = useRef<number>(0);
   const overlayModeRef = useRef<OverlayMapMode>('none');
-  const prevOverlayBeforePlanRef = useRef<OverlayMapMode>('none');
   const lastOverlayRefreshMsRef = useRef<number>(0);
-  const planRef = useRef<BlueprintPlanState>(plan);
-  planRef.current = plan;
 
-  const pendingCityRef = useRef<{
-    transport: IGameTransport;
-  } | null>(null);
+  const pendingCityRef = useRef<{ transport: IGameTransport } | null>(null);
+  const closeLineEditorRef = useRef<(() => void) | null>(null);
+  const cancelBlueprintPlanRef = useRef<((restoreOverlay?: boolean) => void) | null>(null);
 
   if (!providerRef.current) providerRef.current = new HttpMvtTileProvider();
   if (!soundRef.current) soundRef.current = new SoundEngine();
@@ -165,22 +144,6 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     []
   );
 
-  const syncBlueprintToScene = useCallback(
-    (stops: PlannedStopDraft[], mode: TransitMode, isLoop: boolean): BlueprintLineForecast | null => {
-      const transport = transportRef.current;
-      const scene = sceneRef.current;
-      if (!transport || !scene) return null;
-      if (stops.length === 0) {
-        scene.setBlueprintPreview([], null, mode);
-        return null;
-      }
-      const forecast = transport.getBlueprintForecast(stops, mode, isLoop);
-      scene.setBlueprintPreview(stops, forecast, mode);
-      return forecast;
-    },
-    []
-  );
-
   const applyOverlayMode = useCallback((next: OverlayMapMode) => {
     overlayModeRef.current = next;
     setOverlayModeState(next);
@@ -193,302 +156,118 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     }
   }, []);
 
-  const cancelBlueprintPlan = useCallback(
-    (restoreOverlay = true) => {
-      const wasActive = planRef.current.active;
-      const cleared: BlueprintPlanState = {
-        active: false,
-        mode: planRef.current.mode,
-        isLoop: false,
-        stops: [],
-        forecast: null,
-      };
-      planRef.current = cleared;
-      setPlan(cleared);
-      sceneRef.current?.setBlueprintPreview([], null, cleared.mode);
-      if (toolRef.current === 'plan_line') {
-        toolRef.current = 'inspect';
-        setToolState('inspect');
-        sceneRef.current?.setTool('inspect');
-      }
-      if (wasActive && restoreOverlay) {
-        applyOverlayMode(prevOverlayBeforePlanRef.current);
-      }
-    },
-    [applyOverlayMode]
-  );
-
-  const refreshLineEditOverlay = useCallback((lineId: string | null) => {
-    const transport = transportRef.current;
-    const scene = sceneRef.current;
-    if (!lineId || !transport || !scene) {
-      setEditDemandOverlay(null);
-      scene?.setLineEditDemandOverlay(null);
-      return;
-    }
-    const line = transport.getWorldState().lines[lineId];
-    if (!line) {
-      setEditDemandOverlay(null);
-      scene.setLineEditDemandOverlay(null);
-      return;
-    }
-    const overlay = transport.getLineEditDemandOverlay(lineId);
-    lastEditOverlayRefreshMsRef.current = performance.now();
-    setEditDemandOverlay(overlay);
-    scene.setLineEditDemandOverlay(overlay, line.mode);
+  const selectLine = useCallback((lineId: string | null) => {
+    selectedLineRef.current = lineId;
+    setSelectedLineId(lineId);
+    sceneRef.current?.setSelectedLineId(lineId);
   }, []);
 
-  const closeLineEditor = useCallback(() => {
-    editingLineIdRef.current = null;
-    editInsertIndexRef.current = null;
-    setEditingLineId(null);
-    setEditInsertIndex(null);
-    refreshLineEditOverlay(null);
-    if (toolRef.current === 'edit_line') {
-      toolRef.current = 'inspect';
-      setToolState('inspect');
-      sceneRef.current?.setTool('inspect');
-    }
-  }, [refreshLineEditOverlay]);
-
-  const startBlueprintPlan = useCallback(
-    (mode: TransitMode = 'bus') => {
-      if (editingLineIdRef.current) {
-        closeLineEditor();
+  const selectBus = useCallback(
+    (busId: string | null, follow = true) => {
+      selectedBusRef.current = busId;
+      setSelectedBusId(busId);
+      const shouldFollow = Boolean(busId && follow);
+      setFollowBusState(shouldFollow);
+      sceneRef.current?.setSelectedBus(busId, shouldFollow);
+      if (busId) {
+        selectedStopRef.current = null;
+        setSelectedStopId(null);
+        sceneRef.current?.setSelectedStopId(null);
+        refreshStopDesireLines(null);
       }
-      if (!planRef.current.active) {
-        prevOverlayBeforePlanRef.current = overlayModeRef.current;
-      }
-      // Automatically show organic Potential heatmap so player sees high-demand streets immediately
-      applyOverlayMode('potential');
-      setSelectedStopId(null);
-      selectedStopRef.current = null;
-      sceneRef.current?.setSelectedStopId(null);
-      setSelectedBusId(null);
-      selectedBusRef.current = null;
-      setFollowBusState(false);
-      sceneRef.current?.setSelectedBus(null, false);
-      if (lineLoadLineRef.current) {
-        lineLoadLineRef.current = null;
-        setLineLoadMapLineId(null);
-        sceneRef.current?.setLineLoadOverlay(null);
-      }
-      refreshStopDesireLines(null);
-
-      const next: BlueprintPlanState = {
-        active: true,
-        mode,
-        isLoop: false,
-        stops: [],
-        forecast: null,
-      };
-      planRef.current = next;
-      setPlan(next);
-      sceneRef.current?.setBlueprintPreview([], null, mode);
-      toolRef.current = 'plan_line';
-      setToolState('plan_line');
-      sceneRef.current?.setTool('plan_line');
     },
-    [applyOverlayMode, closeLineEditor, refreshStopDesireLines]
+    [refreshStopDesireLines]
   );
 
-  const setPlanMode = useCallback(
-    (mode: TransitMode) => {
-      const cur = planRef.current;
-      if (!cur.active) {
-        startBlueprintPlan(mode);
-        return;
-      }
-      const nextStopKind: 'bus' | 'tram' = mode === 'tram' ? 'tram' : 'bus';
-      // Filter out incompatible existing stops if switching bus <-> tram
-      const updatedStops: PlannedStopDraft[] = cur.stops
-        .filter((s) => !s.existingStopId || s.stopKind === nextStopKind)
-        .map((s) => ({ ...s, stopKind: nextStopKind }));
-      const forecast = syncBlueprintToScene(updatedStops, mode, cur.isLoop);
-      const next: BlueprintPlanState = {
-        ...cur,
-        mode,
-        stops: updatedStops,
-        forecast,
-      };
-      planRef.current = next;
-      setPlan(next);
-    },
-    [startBlueprintPlan, syncBlueprintToScene]
-  );
+  const toggleFollowBus = useCallback(() => {
+    if (!selectedBusRef.current) return;
+    setFollowBusState((prev) => {
+      const next = !prev;
+      sceneRef.current?.setFollowBus(next);
+      return next;
+    });
+  }, []);
 
-  const togglePlanLoop = useCallback(() => {
-    const cur = planRef.current;
-    if (!cur.active) return;
-    const nextLoop = !cur.isLoop;
-    const forecast = syncBlueprintToScene(cur.stops, cur.mode, nextLoop);
-    const next: BlueprintPlanState = { ...cur, isLoop: nextLoop, forecast };
-    planRef.current = next;
-    setPlan(next);
-  }, [syncBlueprintToScene]);
-
-  const undoPlanStop = useCallback(() => {
-    const cur = planRef.current;
-    if (!cur.active || cur.stops.length === 0) return;
-    const updatedStops = cur.stops.slice(0, -1);
-    const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-    const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
-    planRef.current = next;
-    setPlan(next);
-  }, [syncBlueprintToScene]);
-
-  const addPlannedRoadStop = useCallback(
-    (target: RoadPlacementTarget) => {
-      const cur = planRef.current;
-      if (!cur.active) return;
-
-      // Second click on an already-planned stop toggles bidirectional two-way stops (туда и обратно)!
-      const clickedIdx = cur.stops.findIndex(
-        (s) => Math.hypot(s.snapX - target.snapX, s.snapY - target.snapY) < 24
-      );
-      if (clickedIdx >= 0) {
-        const existing = cur.stops[clickedIdx];
-        if (existing.isOneWay) {
-          pushToast('Односторонняя дорога — здесь возможна только 1 остановка', 'warn');
-          return;
-        }
-        const nextBidir = !existing.bidirectional;
-        const updatedStops = cur.stops.map((s, idx) =>
-          idx === clickedIdx ? { ...s, bidirectional: nextBidir } : s
-        );
-        const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-        const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
-        planRef.current = next;
-        setPlan(next);
-        soundRef.current?.playRouteConnected();
-        pushToast(
-          nextBidir
-            ? `«${existing.label}»: двусторонняя ⇄ (туда и обратно)`
-            : `«${existing.label}»: односторонняя (1 сторона)`,
-          'info'
-        );
-        return;
-      }
-
-      if (!target.isValidStopSpot) {
-        soundRef.current?.playError();
-        pushToast(
-          target.invalidReason ?? 'Нельзя ставить остановку на перекрёстке или повороте',
-          'warn'
-        );
-        return;
-      }
-
-      const draft: PlannedStopDraft = {
-        tempId: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        stopKind: cur.mode === 'tram' ? 'tram' : 'bus',
-        roadNodeId: target.roadNodeId,
-        edgeId: target.edgeId,
-        snapX: target.snapX,
-        snapY: target.snapY,
-        curbX: target.curbX,
-        curbY: target.curbY,
-        headingRad: target.headingRad,
-        bidirectional: false,
-        isOneWay: target.isOneWay,
-        oppositeCurbX: target.oppositeCurbX,
-        oppositeCurbY: target.oppositeCurbY,
-        oppositeHeadingRad: target.oppositeHeadingRad,
-        distAlongEdge: target.distAlongEdge,
-        cursorX: target.cursorX,
-        cursorY: target.cursorY,
-        label: target.streetName || `Станция #${cur.stops.length + 1}`,
-      };
-      const updatedStops = [...cur.stops, draft];
-      const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-      const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
-      planRef.current = next;
-      setPlan(next);
-      soundRef.current?.playStopPlaced();
-    },
-    [pushToast, syncBlueprintToScene]
-  );
-
-  const addPlannedExistingStop = useCallback(
-    (stopId: string) => {
-      const cur = planRef.current;
+  const sendCommand = useCallback(
+    async (cmd: CommandPayload) => {
       const transport = transportRef.current;
-      if (!cur.active || !transport) return;
-      const ws = transport.getWorldState();
-      const st = ws.stops[stopId];
-      if (!st) return;
-      const expectedKind = cur.mode === 'tram' ? 'tram' : 'bus';
-      if (st.stopKind !== expectedKind) {
-        pushToast(
-          expectedKind === 'tram'
-            ? 'Эта остановка автобусная — выберите трамвайную или кликните дорогу'
-            : 'Эта станция трамвайная — выберите автобусную или кликните дорогу',
-          'warn'
-        );
-        return;
+      if (!transport) return { ok: false, reason: 'Сессия не активна' };
+      const fullCmd = { ...cmd, companyId: transport.companyId } as GameCommand;
+      const res = await transport.sendCommand(fullCmd);
+      if (!res.ok && res.reason) {
+        soundRef.current?.playError();
+        pushToast(res.reason, 'warn');
       }
-      const existingIdx = cur.stops.findIndex((s) => s.existingStopId === stopId);
-      if (existingIdx >= 0) {
-        if (cur.stops.length >= 3 && existingIdx === 0) {
-          togglePlanLoop();
-          return;
-        }
-        const entry = cur.stops[existingIdx];
-        if (!entry.isOneWay) {
-          const nextBidir = !entry.bidirectional;
-          const updatedStops = cur.stops.map((s, idx) =>
-            idx === existingIdx ? { ...s, bidirectional: nextBidir } : s
-          );
-          const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-          const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
-          planRef.current = next;
-          setPlan(next);
-          pushToast(
-            nextBidir
-              ? `«${entry.label}»: двусторонняя ⇄ (туда и обратно)`
-              : `«${entry.label}»: односторонняя`,
-            'info'
-          );
-        } else {
-          pushToast(
-            `«${entry.label}»: односторонняя улица — обратную остановку поставить нельзя`,
-            'warn'
-          );
-        }
-        return;
-      }
-
-      const laneInfo = computeNodeLanePlacement(ws.roadGraph, st.roadNodeId, st.curbX, st.curbY);
-      const isOneWay = laneInfo.isOneWay;
-      const oppCurbX = st.x - (st.curbX - st.x);
-      const oppCurbY = st.y - (st.curbY - st.y);
-      const oppHeading = Math.atan2(-Math.sin(st.headingRad), -Math.cos(st.headingRad));
-      const draft: PlannedStopDraft = {
-        tempId: `plan_ex_${stopId}`,
-        existingStopId: stopId,
-        stopKind: st.stopKind,
-        roadNodeId: st.roadNodeId,
-        snapX: st.x,
-        snapY: st.y,
-        curbX: st.curbX,
-        curbY: st.curbY,
-        headingRad: st.headingRad,
-        bidirectional: isOneWay ? false : Boolean(st.pairedStopId),
-        isOneWay,
-        oppositeCurbX: oppCurbX,
-        oppositeCurbY: oppCurbY,
-        oppositeHeadingRad: oppHeading,
-        label: st.name,
-      };
-      const updatedStops = [...cur.stops, draft];
-      const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-      const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
-      planRef.current = next;
-      setPlan(next);
-      soundRef.current?.playRouteConnected();
+      return res;
     },
-    [pushToast, syncBlueprintToScene, togglePlanLoop]
+    [pushToast]
   );
+
+  const clearSelectionsForModeSwitch = useCallback(() => {
+    selectBus(null, false);
+    selectedStopRef.current = null;
+    setSelectedStopId(null);
+    sceneRef.current?.setSelectedStopId(null);
+    if (lineLoadLineRef.current) {
+      lineLoadLineRef.current = null;
+      setLineLoadMapLineId(null);
+      sceneRef.current?.setLineLoadOverlay(null);
+    }
+    refreshStopDesireLines(null);
+  }, [refreshStopDesireLines, selectBus]);
+
+  const closeLineEditorIfOpen = useCallback(() => {
+    closeLineEditorRef.current?.();
+  }, []);
+
+  const cancelBlueprintPlanIfActive = useCallback(() => {
+    cancelBlueprintPlanRef.current?.(false);
+  }, []);
+
+  const bumpOpenLinesPanel = useCallback(() => {
+    setOpenLinesPanelSeq((seq) => seq + 1);
+  }, []);
+
+  const blueprint = useBlueprintPlanner({
+    transportRef,
+    sceneRef,
+    soundRef,
+    toolRef,
+    overlayModeRef,
+    setToolState,
+    applyOverlayMode,
+    clearSelectionsForPlanning: clearSelectionsForModeSwitch,
+    closeLineEditorIfOpen,
+    selectLine,
+    sendCommand,
+    pushToast,
+  });
+
+  const lineEditor = useLineEditor({
+    transportRef,
+    sceneRef,
+    soundRef,
+    toolRef,
+    selectedLineRef,
+    setToolState,
+    cancelBlueprintPlanIfActive,
+    clearSelectionsForEditing: clearSelectionsForModeSwitch,
+    selectLine,
+    bumpOpenLinesPanel,
+    sendCommand,
+    pushToast,
+  });
+
+  closeLineEditorRef.current = () => {
+    if (lineEditor.editingLineIdRef.current) {
+      lineEditor.closeLineEditor();
+    }
+  };
+  cancelBlueprintPlanRef.current = (restoreOverlay = false) => {
+    if (blueprint.planRef.current.active) {
+      blueprint.cancelBlueprintPlan(restoreOverlay);
+    }
+  };
 
   const openLineStats = useCallback((lineId: string | null) => {
     lineStatsLineRef.current = lineId;
@@ -533,35 +312,6 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     }
   }, []);
 
-  const selectLine = useCallback((lineId: string | null) => {
-    selectedLineRef.current = lineId;
-    setSelectedLineId(lineId);
-    sceneRef.current?.setSelectedLineId(lineId);
-  }, []);
-
-  const selectBus = useCallback((busId: string | null, follow = true) => {
-    selectedBusRef.current = busId;
-    setSelectedBusId(busId);
-    const shouldFollow = Boolean(busId && follow);
-    setFollowBusState(shouldFollow);
-    sceneRef.current?.setSelectedBus(busId, shouldFollow);
-    if (busId) {
-      selectedStopRef.current = null;
-      setSelectedStopId(null);
-      sceneRef.current?.setSelectedStopId(null);
-      refreshStopDesireLines(null);
-    }
-  }, [refreshStopDesireLines]);
-
-  const toggleFollowBus = useCallback(() => {
-    if (!selectedBusRef.current) return;
-    setFollowBusState((prev) => {
-      const next = !prev;
-      sceneRef.current?.setFollowBus(next);
-      return next;
-    });
-  }, []);
-
   const teardownSession = useCallback(() => {
     sessionUnsubRef.current?.();
     sessionUnsubRef.current = null;
@@ -593,223 +343,9 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setLineLoadMapLineId(null);
     setLineAnalytics(null);
     setStopAnalytics(null);
-    editingLineIdRef.current = null;
-    editInsertIndexRef.current = null;
-    setEditingLineId(null);
-    setEditInsertIndex(null);
-    setEditDemandOverlay(null);
-    const emptyPlan: BlueprintPlanState = {
-      active: false,
-      mode: 'bus',
-      isLoop: false,
-      stops: [],
-      forecast: null,
-    };
-    planRef.current = emptyPlan;
-    setPlan(emptyPlan);
-  }, []);
-
-  type CommandPayload = GameCommand extends infer C
-    ? C extends GameCommand
-      ? Omit<C, 'companyId'>
-      : never
-    : never;
-
-  const sendCommand = useCallback(
-    async (cmd: CommandPayload) => {
-      const transport = transportRef.current;
-      if (!transport) return { ok: false, reason: 'Сессия не активна' };
-      const fullCmd = { ...cmd, companyId: transport.companyId } as GameCommand;
-      const res = await transport.sendCommand(fullCmd);
-      if (!res.ok && res.reason) {
-        soundRef.current?.playError();
-        pushToast(res.reason, 'warn');
-      }
-      return res;
-    },
-    [pushToast]
-  );
-
-  const confirmBlueprintPlan = useCallback(async () => {
-    const cur = planRef.current;
-    if (!cur.active || cur.stops.length < 2) {
-      pushToast('Поставьте минимум 2 станции на маршруте', 'warn');
-      return null;
-    }
-    const res = await sendCommand({
-      type: 'BUILD_PLANNED_LINE',
-      mode: cur.mode,
-      isLoop: cur.isLoop,
-      stops: cur.stops,
-    });
-    if (res.ok && res.createdId) {
-      soundRef.current?.playRouteConnected();
-      selectLine(res.createdId);
-      cancelBlueprintPlan(true);
-      pushToast('Линия построена! Назначьте транспорт из парка', 'success');
-      return res.createdId;
-    }
-    return null;
-  }, [cancelBlueprintPlan, pushToast, selectLine, sendCommand]);
-
-  const openLineEditor = useCallback(
-    (lineId: string, initialInsertIndex: number | null = null) => {
-      const transport = transportRef.current;
-      const targetLine = transport?.getWorldState().lines[lineId];
-      if (targetLine && transport && targetLine.companyId !== transport.companyId) {
-        pushToast('Можно редактировать только линии своей компании', 'warn');
-        return;
-      }
-      if (planRef.current.active) {
-        cancelBlueprintPlan(false);
-      }
-      if (lineLoadLineRef.current) {
-        lineLoadLineRef.current = null;
-        setLineLoadMapLineId(null);
-        sceneRef.current?.setLineLoadOverlay(null);
-      }
-      selectBus(null, false);
-      selectedStopRef.current = null;
-      setSelectedStopId(null);
-      sceneRef.current?.setSelectedStopId(null);
-      refreshStopDesireLines(null);
-
-      selectLine(lineId);
-      editingLineIdRef.current = lineId;
-      setEditingLineId(lineId);
-      editInsertIndexRef.current = initialInsertIndex;
-      setEditInsertIndex(initialInsertIndex);
-      refreshLineEditOverlay(lineId);
-      setOpenLinesPanelSeq((seq) => seq + 1);
-
-      const nextTool: InteractionTool = initialInsertIndex !== null ? 'edit_line' : 'inspect';
-      toolRef.current = nextTool;
-      setToolState(nextTool);
-      sceneRef.current?.setTool(nextTool);
-    },
-    [cancelBlueprintPlan, pushToast, refreshLineEditOverlay, refreshStopDesireLines, selectBus, selectLine]
-  );
-
-  const armLineInsertAt = useCallback(
-    (index: number | null) => {
-      const targetLineId = editingLineIdRef.current ?? selectedLineRef.current;
-      if (index !== null && !targetLineId) {
-        pushToast('Сначала выберите линию для редактирования', 'warn');
-        return;
-      }
-      if (index !== null && targetLineId && editingLineIdRef.current !== targetLineId) {
-        editingLineIdRef.current = targetLineId;
-        setEditingLineId(targetLineId);
-      }
-      editInsertIndexRef.current = index;
-      setEditInsertIndex(index);
-      if (index !== null && targetLineId) {
-        refreshLineEditOverlay(targetLineId);
-        toolRef.current = 'edit_line';
-        setToolState('edit_line');
-        sceneRef.current?.setTool('edit_line');
-      } else if (toolRef.current === 'edit_line') {
-        toolRef.current = 'inspect';
-        setToolState('inspect');
-        sceneRef.current?.setTool('inspect');
-      }
-    },
-    [pushToast, refreshLineEditOverlay]
-  );
-
-  const setLineStops = useCallback(
-    (lineId: string, stopIds: string[], isLoop?: boolean) => {
-      void sendCommand({ type: 'SET_LINE_STOPS', lineId, stopIds, isLoop }).then((res) => {
-        if (res.ok) {
-          soundRef.current?.playRouteConnected();
-          if (editingLineIdRef.current === lineId) {
-            refreshLineEditOverlay(lineId);
-          }
-        }
-      });
-    },
-    [refreshLineEditOverlay, sendCommand]
-  );
-
-  const insertStopAtArmedIndex = useCallback(
-    async (existingStopId?: string, target?: RoadPlacementTarget) => {
-      const lineId = editingLineIdRef.current ?? selectedLineRef.current;
-      const transport = transportRef.current;
-      if (!lineId || !transport) {
-        pushToast('Сначала выберите или создайте линию', 'warn');
-        return;
-      }
-      const lineBefore = transport.getWorldState().lines[lineId];
-      if (!lineBefore) return;
-
-      if (target && !target.isValidStopSpot) {
-        soundRef.current?.playError();
-        pushToast(
-          target.invalidReason ?? 'Нельзя ставить остановку на перекрёстке или повороте',
-          'warn'
-        );
-        return;
-      }
-
-      const insertIndex =
-        editInsertIndexRef.current !== null
-          ? Math.max(0, Math.min(lineBefore.stopIds.length, editInsertIndexRef.current))
-          : lineBefore.stopIds.length;
-
-      const res = await sendCommand(
-        existingStopId
-          ? {
-              type: 'INSERT_STOP_INTO_LINE',
-              lineId,
-              insertIndex,
-              existingStopId,
-            }
-          : {
-              type: 'INSERT_STOP_INTO_LINE',
-              lineId,
-              insertIndex,
-              roadDraft: target
-                ? {
-                    tempId: `ins_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                    stopKind: lineBefore.mode === 'tram' ? 'tram' : 'bus',
-                    roadNodeId: target.roadNodeId,
-                    edgeId: target.edgeId,
-                    snapX: target.snapX,
-                    snapY: target.snapY,
-                    curbX: target.curbX,
-                    curbY: target.curbY,
-                    headingRad: target.headingRad,
-                    bidirectional: false,
-                    isOneWay: target.isOneWay,
-                    oppositeCurbX: target.oppositeCurbX,
-                    oppositeCurbY: target.oppositeCurbY,
-                    oppositeHeadingRad: target.oppositeHeadingRad,
-                    distAlongEdge: target.distAlongEdge,
-                    cursorX: target.cursorX,
-                    cursorY: target.cursorY,
-                    label: target.streetName || `Станция #${insertIndex + 1}`,
-                  }
-                : undefined,
-            }
-      );
-
-      if (res.ok) {
-        if (existingStopId) soundRef.current?.playRouteConnected();
-        else soundRef.current?.playStopPlaced();
-
-        const nextSlot = insertIndex + 1;
-        editInsertIndexRef.current = nextSlot;
-        setEditInsertIndex(nextSlot);
-        refreshLineEditOverlay(lineId);
-
-        const updatedLine = transport.getWorldState().lines[lineId];
-        if (updatedLine?.isBroken && updatedLine.issues.length > 0) {
-          pushToast(`Конфликт линии: ${updatedLine.issues[0].message}`, 'warn');
-        }
-      }
-    },
-    [pushToast, refreshLineEditOverlay, sendCommand]
-  );
+    lineEditor.resetLineEditor();
+    blueprint.resetPlan();
+  }, [blueprint.resetPlan, lineEditor.resetLineEditor]);
 
   useEffect(() => {
     if (phase !== 'playing') return;
@@ -822,10 +358,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
     const scene = new SceneManager(host, () => transport.getLiveBusPoses(), {
       onClickRoadPlacement: (target) => {
-        if (
-          toolRef.current === 'place_bus_stop' ||
-          toolRef.current === 'place_tram_stop'
-        ) {
+        if (toolRef.current === 'place_bus_stop' || toolRef.current === 'place_tram_stop') {
           if (!target.isValidStopSpot) {
             soundRef.current?.playError();
             pushToast(
@@ -865,10 +398,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
           });
         }
       },
-      onPlanAddRoadStop: (target) => addPlannedRoadStop(target),
-      onPlanAddExistingStop: (stopId) => addPlannedExistingStop(stopId),
-      onEditLinePickExistingStop: (stopId) => void insertStopAtArmedIndex(stopId),
-      onEditLinePickRoadStop: (target) => void insertStopAtArmedIndex(undefined, target),
+      onPlanAddRoadStop: (target) => blueprint.addPlannedRoadStop(target),
+      onPlanAddExistingStop: (stopId) => blueprint.addPlannedExistingStop(stopId),
+      onEditLinePickExistingStop: (stopId) => void lineEditor.insertStopAtArmedIndex(stopId),
+      onEditLinePickRoadStop: (target) => void lineEditor.insertStopAtArmedIndex(undefined, target),
       onClickBus: (busId) => selectBus(busId, true),
       onClickLine: (lineId) => {
         selectBus(null, false);
@@ -877,7 +410,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         scene.setSelectedStopId(null);
         refreshStopDesireLines(null);
         selectLine(lineId);
-        setOpenLinesPanelSeq((seq) => seq + 1);
+        bumpOpenLinesPanel();
       },
       onFollowCanceled: () => setFollowBusState(false),
       onClickStop: (stopId) => {
@@ -934,10 +467,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
       let analytics;
       const now = performance.now();
-      if (
-        overlayModeRef.current !== 'none' &&
-        now - lastOverlayRefreshMsRef.current > 1800
-      ) {
+      if (overlayModeRef.current !== 'none' && now - lastOverlayRefreshMsRef.current > 1800) {
         lastOverlayRefreshMsRef.current = now;
         analytics = transport.getOverlayAnalytics();
       }
@@ -961,7 +491,6 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         scene.setSelectedBus(null, false);
       }
 
-      // Refresh open Line/Stop Statistics modals & 3D Line Load Map cleanly every ~1.2s
       const statsLineId = lineStatsLineRef.current;
       const loadLineId = lineLoadLineRef.current;
       if (
@@ -1003,13 +532,12 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         }
       }
 
-      // Keep TF3 Line Editor transfer-aware demand overlay synced & handle line deletion
-      if (editingLineIdRef.current) {
-        const editId = editingLineIdRef.current;
+      if (lineEditor.editingLineIdRef.current) {
+        const editId = lineEditor.editingLineIdRef.current;
         if (!snap.lines.some((l) => l.id === editId)) {
-          closeLineEditor();
-        } else if (now - lastEditOverlayRefreshMsRef.current > 1800) {
-          refreshLineEditOverlay(editId);
+          lineEditor.closeLineEditor();
+        } else if (now - lineEditor.lastEditOverlayRefreshMsRef.current > 1800) {
+          lineEditor.refreshLineEditOverlay(editId);
         }
       }
     });
@@ -1040,12 +568,16 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     pushToast,
     refreshStopDesireLines,
     sendCommand,
-    addPlannedRoadStop,
-    addPlannedExistingStop,
-    insertStopAtArmedIndex,
-    closeLineEditor,
-    refreshLineEditOverlay,
+    blueprint.addPlannedRoadStop,
+    blueprint.addPlannedExistingStop,
+    lineEditor.insertStopAtArmedIndex,
+    lineEditor.closeLineEditor,
+    lineEditor.refreshLineEditOverlay,
+    lineEditor.editingLineIdRef,
+    lineEditor.lastEditOverlayRefreshMsRef,
     selectBus,
+    selectLine,
+    bumpOpenLinesPanel,
   ]);
 
   useEffect(() => {
@@ -1073,10 +605,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         pendingCityRef.current = { transport };
         setPhase('playing');
       } catch (err) {
-        pushToast(
-          err instanceof Error ? err.message : 'Ошибка загрузки карты',
-          'warn'
-        );
+        pushToast(err instanceof Error ? err.message : 'Ошибка загрузки карты', 'warn');
         setPhase('title');
       }
     },
@@ -1101,7 +630,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         pendingCityRef.current = { transport: wsTransport };
         setUrlRoomCode(wsTransport.roomCode);
         setPhase('playing');
-        pushToast(`Комната ${wsTransport.roomCode} создана — скопируйте ссылку для друзей`, 'success');
+        pushToast(
+          `Комната ${wsTransport.roomCode} создана — скопируйте ссылку для друзей`,
+          'success'
+        );
       } catch (err) {
         pushToast(
           err instanceof Error ? err.message : 'Не удалось создать мультиплеерную комнату',
@@ -1136,7 +668,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         pendingCityRef.current = { transport: wsTransport };
         setUrlRoomCode(wsTransport.roomCode);
         setPhase('playing');
-        pushToast(`Вы вошли в комнату ${wsTransport.roomCode} (${wsTransport.city.name})`, 'success');
+        pushToast(
+          `Вы вошли в комнату ${wsTransport.roomCode} (${wsTransport.city.name})`,
+          'success'
+        );
       } catch (err) {
         pushToast(
           err instanceof Error ? err.message : 'Не удалось войти в комнату',
@@ -1161,11 +696,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         const provider = providerRef.current!;
         const loadedTiles = await Promise.all(
           save.unlockedTileKeys.map((tk) =>
-            provider.loadTile(
-              parseTileKey(tk),
-              save.city.originLat,
-              save.city.originLon
-            )
+            provider.loadTile(parseTileKey(tk), save.city.originLat, save.city.originLon)
           )
         );
         const activeCompanyId =
@@ -1251,28 +782,27 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
   const setTool = useCallback(
     (next: InteractionTool) => {
-      if (next !== 'plan_line' && planRef.current.active) {
-        cancelBlueprintPlan(true);
+      if (next !== 'plan_line' && blueprint.planRef.current.active) {
+        blueprint.cancelBlueprintPlan(true);
       }
       if (next === 'plan_line') {
-        startBlueprintPlan(planRef.current.mode);
+        blueprint.startBlueprintPlan(blueprint.planRef.current.mode);
         return;
       }
       if (next === 'edit_line') {
-        const lineId = editingLineIdRef.current ?? selectedLineRef.current;
+        const lineId = lineEditor.editingLineIdRef.current ?? selectedLineRef.current;
         if (lineId && transportRef.current) {
           const line = transportRef.current.getWorldState().lines[lineId];
           if (line) {
-            openLineEditor(lineId, line.stopIds.length);
+            lineEditor.openLineEditor(lineId, line.stopIds.length);
             return;
           }
         }
-      } else if (editInsertIndexRef.current !== null) {
-        editInsertIndexRef.current = null;
-        setEditInsertIndex(null);
+      } else if (lineEditor.editInsertIndexRef.current !== null) {
+        lineEditor.clearInsertIndex();
       }
-      if (next !== 'edit_line' && next !== 'inspect' && editingLineIdRef.current) {
-        closeLineEditor();
+      if (next !== 'edit_line' && next !== 'inspect' && lineEditor.editingLineIdRef.current) {
+        lineEditor.closeLineEditor();
       }
       toolRef.current = next;
       setToolState(next);
@@ -1281,7 +811,17 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         refreshStopDesireLines(null);
       }
     },
-    [cancelBlueprintPlan, closeLineEditor, openLineEditor, refreshStopDesireLines, startBlueprintPlan]
+    [
+      blueprint.cancelBlueprintPlan,
+      blueprint.planRef,
+      blueprint.startBlueprintPlan,
+      lineEditor.clearInsertIndex,
+      lineEditor.closeLineEditor,
+      lineEditor.editInsertIndexRef,
+      lineEditor.editingLineIdRef,
+      lineEditor.openLineEditor,
+      refreshStopDesireLines,
+    ]
   );
 
   const selectStop = useCallback(
@@ -1323,30 +863,22 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
   const actions = {
     setSpeed: (speed: SimSpeed) => void sendCommand({ type: 'SET_SPEED', speed }),
-    createLine: async (mode: TransitMode = 'bus') => {
-      const res = await sendCommand({ type: 'CREATE_LINE', mode });
-      if (res.ok && res.createdId) {
-        selectLine(res.createdId);
-        setTool('edit_line');
-        pushToast(
-          `Создана линия (${TRANSIT_MODE_LABELS[mode].name}) — кликайте по остановкам`,
-          'info'
-        );
-      }
-    },
-    startBlueprintPlan,
-    setPlanMode,
-    togglePlanLoop,
-    undoPlanStop,
-    cancelBlueprintPlan: () => cancelBlueprintPlan(true),
-    confirmBlueprintPlan,
+    startBlueprintPlan: blueprint.startBlueprintPlan,
+    setPlanMode: blueprint.setPlanMode,
+    togglePlanLoop: blueprint.togglePlanLoop,
+    undoPlanStop: blueprint.undoPlanStop,
+    cancelBlueprintPlan: () => blueprint.cancelBlueprintPlan(true),
+    confirmBlueprintPlan: blueprint.confirmBlueprintPlan,
     toggleLineLoop: (lineId: string) => void sendCommand({ type: 'TOGGLE_LINE_LOOP', lineId }),
     setLineFare: (lineId: string, fareCents: number) =>
       void sendCommand({ type: 'SET_LINE_FARE', lineId, fareCents }),
     setAllFares: (fareCents: number) => {
       void sendCommand({ type: 'SET_ALL_FARES', fareCents }).then((res) => {
         if (res.ok) {
-          pushToast(`Единый билет €${(fareCents / 100).toFixed(2)} применён ко всем линиям`, 'success');
+          pushToast(
+            `Единый билет €${(fareCents / 100).toFixed(2)} применён ко всем линиям`,
+            'success'
+          );
         }
       });
     },
@@ -1407,7 +939,9 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       if (navigator.clipboard && navigator.clipboard.writeText) {
         void navigator.clipboard
           .writeText(inviteUrl)
-          .then(() => pushToast(`Ссылка на комнату ${multiplayer.roomCode} скопирована`, 'success'))
+          .then(() =>
+            pushToast(`Ссылка на комнату ${multiplayer.roomCode} скопирована`, 'success')
+          )
           .catch(() => pushToast(`Код комнаты: ${multiplayer.roomCode}`, 'info'));
       } else {
         pushToast(`Код комнаты: ${multiplayer.roomCode}`, 'info');
@@ -1418,10 +952,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     openLineStats,
     openStopStats,
     setLineLoadMap,
-    openLineEditor,
-    closeLineEditor,
-    armLineInsertAt,
-    setLineStops,
+    openLineEditor: lineEditor.openLineEditor,
+    closeLineEditor: lineEditor.closeLineEditor,
+    armLineInsertAt: lineEditor.armLineInsertAt,
+    setLineStops: lineEditor.setLineStops,
   };
 
   return {
@@ -1438,10 +972,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     selectStop,
     selectedBusId,
     followBus,
-    plan,
-    editingLineId,
-    editInsertIndex,
-    editDemandOverlay,
+    plan: blueprint.plan,
+    editingLineId: lineEditor.editingLineId,
+    editInsertIndex: lineEditor.editInsertIndex,
+    editDemandOverlay: lineEditor.editDemandOverlay,
     overlayMode,
     setOverlayMode: applyOverlayMode,
     lineStatsModalLineId,

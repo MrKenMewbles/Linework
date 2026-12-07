@@ -1,11 +1,8 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
-  STOP_CATCHMENT_RADIUS_M,
   debugCompareRoadPaths,
   projectPointToRoadGraph,
-  type ActiveCityEvent,
   type BlueprintLineForecast,
   type BusModelId,
   type DebugPathComparison,
@@ -24,20 +21,10 @@ import {
   type TileKey,
   type TransitLineState,
   type TransitMode,
-  type UnlockableNeighborTile,
-  type Vec2,
   type VisualEvent,
 } from '../core';
 import { createSceneMaterialLibrary, type SceneMaterialLibrary } from './materials';
 import { buildTileGroup, type TileSceneHandle } from './builders/buildTileGroup';
-import {
-  buildDirectionalChevronGeometry,
-  buildDoubleTramRailsGeometry,
-  buildFlatTransitRibbonGeometry,
-  buildOverheadCatenaryGeometry,
-  distancePointToPolylineSq,
-  resolveLegEdgeDirections,
-} from './builders/buildRoads';
 import {
   buildBusModel,
   createBusGeometryPool,
@@ -53,9 +40,12 @@ import {
   buildBlueprintPreviewGroup,
   buildLineEditDemandGroup,
   buildLineLoadOverlayGroup,
-  buildOrganicOverlayHeatmap,
   type OverlayMeshHandle,
 } from './builders/buildHeatmapOverlay';
+import { CameraRig } from './CameraRig';
+import { TransitLineLayer } from './TransitLineLayer';
+import { FloatingPopupLayer } from './FloatingPopupLayer';
+import { WorldOverlaysLayer } from './WorldOverlaysLayer';
 
 export type InteractionTool =
   | 'inspect'
@@ -130,24 +120,9 @@ interface BusRenderEntry {
   angle: number;
 }
 
-interface NeighborRenderEntry {
-  tileKey: TileKey;
-  group: THREE.Group;
-  hitMesh: THREE.Mesh;
-  dispose: () => void;
-}
-
-function getZoomBand(distance: number): number {
-  if (distance < 270) return 0;
-  if (distance < 520) return 1;
-  if (distance < 920) return 2;
-  return 3;
-}
-
 /**
- * Standalone, framework-agnostic Three.js 3D City Scene Manager.
- * Features centered zoom-scaled semi-transparent multi-line ribbons, zoom-scaled vehicles,
- * one-sided roadside stops, 3 analytical map overlays, stop desire arcs, and road graph debugging.
+ * Standalone, framework-agnostic Three.js 3D City Scene Manager facade.
+ * Coordinates tiles, stops, vehicles, input picking, and extracted camera/line/overlay/popup layers.
  */
 export class SceneManager {
   private container: HTMLElement;
@@ -160,19 +135,17 @@ export class SceneManager {
   private busPool: BusGeometryPool;
   private callbacks: SceneCallbacks;
 
+  private cameraRig: CameraRig;
+  private lineLayer: TransitLineLayer;
+  private popupLayer: FloatingPopupLayer;
+  private overlaysLayer: WorldOverlaysLayer;
+
   private tileHandles = new Map<TileKey, TileSceneHandle>();
   private tilesRoot = new THREE.Group();
-  private linesRoot = new THREE.Group();
   private stopsRoot = new THREE.Group();
   private busesRoot = new THREE.Group();
-  private heatmapRoot = new THREE.Group();
   private blueprintRoot = new THREE.Group();
   private lineLoadRoot = new THREE.Group();
-  private floatingPopupsRoot = new THREE.Group();
-  private desireLinesRoot = new THREE.Group();
-  private neighborsRoot = new THREE.Group();
-  private eventsRoot = new THREE.Group();
-  private candidatesRoot = new THREE.Group();
   private debugGraphRoot = new THREE.Group();
   private debugProbeRoot = new THREE.Group();
 
@@ -180,53 +153,13 @@ export class SceneManager {
   private latestStops = new Map<string, GameHudSnapshot['stops'][number]>();
   private busModels = new Map<string, BusRenderEntry>();
   private voidGeo: THREE.PlaneGeometry;
-  private neighborEntries = new Map<TileKey, NeighborRenderEntry>();
-  private lineDisposables: Array<() => void> = [];
-  private lineMeshEntries = new Map<
-    string,
-    {
-      ribbonMat: THREE.MeshBasicMaterial;
-      chevronMat: THREE.MeshBasicMaterial | null;
-      ribbonMesh: THREE.Mesh;
-      chevronMesh: THREE.Mesh | null;
-      baseOrder: number;
-    }
-  >();
-  private linePickEntries: Array<{
-    lineId: string;
-    code: string;
-    name: string;
-    minX: number;
-    maxX: number;
-    minY: number;
-    maxY: number;
-    polylines: Array<{
-      pts: Vec2[];
-      minX: number;
-      maxX: number;
-      minY: number;
-      maxY: number;
-    }>;
-  }> = [];
-  private heatmapHandle: OverlayMeshHandle | null = null;
+
   private blueprintHandle: OverlayMeshHandle | null = null;
   private lineLoadHandle: OverlayMeshHandle | null = null;
-  private floatingPopups: Array<{
-    sprite: THREE.Sprite;
-    tex: THREE.CanvasTexture;
-    mat: THREE.SpriteMaterial;
-    baseX: number;
-    baseZ: number;
-    age: number;
-    duration: number;
-    aspect: number;
-  }> = [];
   private hasActiveBlueprintStops = false;
   private hasActiveEditOverlay = false;
   private planMode: TransitMode = 'bus';
-  private desireDisposables: Array<() => void> = [];
-  private eventsDisposables: Array<() => void> = [];
-  private candidateDisposables: Array<() => void> = [];
+
   private debugGraphHandle: DebugGroupHandle | null = null;
   private debugProbeHandle: DebugGroupHandle | null = null;
   private debugGraphVisible = false;
@@ -240,23 +173,9 @@ export class SceneManager {
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
 
-  // Camera rig state
-  private target = new THREE.Vector3(0, 0, 0);
-  private targetGoal = new THREE.Vector3(0, 0, 0);
-  private yaw = -0.32;
-  private yawGoal = -0.32;
-  private pitch = 0.88;
-  private pitchGoal = 0.88;
-  private distance = 440;
-  private distanceGoal = 440;
-  private currentZoomBand = 1;
-
   private tool: InteractionTool = 'inspect';
-  private selectedLineId: string | null = null;
-  private hoveredLineId: string | null = null;
   private selectedStopId: string | null = null;
   private selectedBusId: string | null = null;
-  private followBusId: string | null = null;
   private hoveredStopId: string | null = null;
   private lastHoverDesireKey: string | null = null;
   private overlayMode: OverlayMapMode = 'none';
@@ -265,15 +184,10 @@ export class SceneManager {
   private isRotating = false;
   private lastPointerPos = { x: 0, y: 0 };
   private draggedDistance = 0;
-  private keysPressed = new Set<string>();
 
   private currentRoadGraph: RoadGraph | null = null;
   private currentLines: Record<string, TransitLineState> = {};
   private getLiveBusPoses: () => LiveBusPose[];
-  private lastLineSignature = '';
-  private lastEventsSignature = '';
-  private lastNeighborsSignature = '';
-  private lastDesireSignature = '';
   private rafId = 0;
   private lastFrameMs = 0;
   private elapsedSec = 0;
@@ -313,6 +227,7 @@ export class SceneManager {
 
     const aspect = (container.clientWidth || 1280) / Math.max(1, container.clientHeight || 720);
     this.camera = new THREE.PerspectiveCamera(44, aspect, 4, 6500);
+    this.cameraRig = new CameraRig(this.camera);
 
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRenderTarget = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
@@ -322,6 +237,10 @@ export class SceneManager {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.materials = createSceneMaterialLibrary(maxAniso);
     this.busPool = createBusGeometryPool();
+
+    this.lineLayer = new TransitLineLayer(this.materials);
+    this.popupLayer = new FloatingPopupLayer();
+    this.overlaysLayer = new WorldOverlaysLayer();
 
     this.voidGeo = new THREE.PlaneGeometry(14000, 14000);
     this.voidGeo.rotateX(-Math.PI / 2);
@@ -353,7 +272,7 @@ export class SceneManager {
     rim.position.set(-480, 260, -380);
     this.scene.add(rim);
 
-    // Directional one-sided roadside shelter ghost preview (tints sky-blue for Bus or amber for Tram)
+    // Directional one-sided roadside shelter ghost preview
     this.hoverGhostGroup = new THREE.Group();
     this.ghostBayMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
@@ -361,10 +280,7 @@ export class SceneManager {
       opacity: 0.68,
       depthWrite: false,
     });
-    const ghostBay = new THREE.Mesh(
-      new THREE.BoxGeometry(15.5, 0.7, 4.6),
-      this.ghostBayMat
-    );
+    const ghostBay = new THREE.Mesh(new THREE.BoxGeometry(15.5, 0.7, 4.6), this.ghostBayMat);
     ghostBay.position.set(0, 0.4, 0.8);
     this.hoverGhostGroup.add(ghostBay);
 
@@ -393,24 +309,22 @@ export class SceneManager {
     this.hoverGhostGroup.visible = false;
     this.scene.add(this.hoverGhostGroup);
 
-    this.heatmapRoot.visible = false;
-    this.candidatesRoot.visible = false;
     this.debugGraphRoot.visible = false;
     this.debugProbeRoot.visible = false;
 
     this.scene.add(
       this.tilesRoot,
-      this.neighborsRoot,
-      this.heatmapRoot,
+      this.overlaysLayer.neighborsRoot,
+      this.overlaysLayer.heatmapRoot,
       this.blueprintRoot,
-      this.candidatesRoot,
-      this.linesRoot,
+      this.overlaysLayer.candidatesRoot,
+      this.lineLayer.root,
       this.lineLoadRoot,
-      this.eventsRoot,
-      this.desireLinesRoot,
+      this.overlaysLayer.eventsRoot,
+      this.overlaysLayer.desireLinesRoot,
       this.stopsRoot,
       this.busesRoot,
-      this.floatingPopupsRoot,
+      this.popupLayer.root,
       this.debugGraphRoot,
       this.debugProbeRoot
     );
@@ -429,7 +343,7 @@ export class SceneManager {
     );
     this.tileHandles.set(tile.tileKey, handle);
     this.tilesRoot.add(handle.group);
-    handle.updateLOD(this.distance, this.target.x, this.target.z);
+    handle.updateLOD(this.cameraRig.getDistance(), this.cameraRig.target.x, this.cameraRig.target.z);
   }
 
   syncWorld(
@@ -441,23 +355,35 @@ export class SceneManager {
   ): void {
     this.currentRoadGraph = roadGraph;
     this.currentLines = lines;
-    this.rebuildStopCandidates(roadGraph);
+    this.overlaysLayer.rebuildStopCandidates(roadGraph);
     if (this.overlayMode !== 'none' && overlayAnalytics) {
-      this.rebuildOverlayMap(overlayAnalytics, this.overlayMode);
+      this.overlaysLayer.rebuildOverlayMap(
+        overlayAnalytics,
+        this.overlayMode,
+        roadGraph,
+        this.renderer.capabilities.getMaxAnisotropy(),
+        !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay
+      );
     }
     this.rebuildDebugGraphIfNeeded(roadGraph);
     this.syncStops(snapshot);
-    this.syncTransitLines(lines);
-    this.syncNeighbors(snapshot.unlockableNeighbors);
-    this.syncActiveEvents(snapshot.activeEvents);
+    this.lineLayer.sync(roadGraph, lines, this.cameraRig.getZoomBand());
+    this.overlaysLayer.syncNeighbors(snapshot.unlockableNeighbors);
+    this.overlaysLayer.syncActiveEvents(snapshot.activeEvents);
   }
 
   setOverlayMode(mode: OverlayMapMode, analytics?: DemandCellAnalytics[]): void {
     this.overlayMode = mode;
-    this.heatmapRoot.visible =
-      mode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
+    const visible = mode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
+    this.overlaysLayer.setHeatmapVisible(visible);
     if (mode !== 'none' && analytics) {
-      this.rebuildOverlayMap(analytics, mode);
+      this.overlaysLayer.rebuildOverlayMap(
+        analytics,
+        mode,
+        this.currentRoadGraph,
+        this.renderer.capabilities.getMaxAnisotropy(),
+        visible
+      );
     }
   }
 
@@ -473,8 +399,9 @@ export class SceneManager {
       this.blueprintHandle = null;
     }
     this.hasActiveBlueprintStops = plannedStops.length > 0;
-    this.heatmapRoot.visible =
-      this.overlayMode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
+    this.overlaysLayer.setHeatmapVisible(
+      this.overlayMode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay
+    );
 
     if (plannedStops.length > 0) {
       this.blueprintHandle = buildBlueprintPreviewGroup(
@@ -489,13 +416,7 @@ export class SceneManager {
     this.updateGhostStyle();
   }
 
-  /**
-   * Renders the transfer-aware destination demand overlay while inserting a station into an existing line.
-   */
-  setLineEditDemandOverlay(
-    overlay: LineEditDemandOverlay | null,
-    mode?: TransitMode
-  ): void {
+  setLineEditDemandOverlay(overlay: LineEditDemandOverlay | null, mode?: TransitMode): void {
     if (mode) this.planMode = mode;
     if (this.blueprintHandle) {
       this.blueprintRoot.remove(this.blueprintHandle.group);
@@ -503,8 +424,9 @@ export class SceneManager {
       this.blueprintHandle = null;
     }
     this.hasActiveEditOverlay = Boolean(overlay);
-    this.heatmapRoot.visible =
-      this.overlayMode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
+    this.overlaysLayer.setHeatmapVisible(
+      this.overlayMode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay
+    );
 
     if (overlay) {
       this.blueprintHandle = buildLineEditDemandGroup(
@@ -517,9 +439,6 @@ export class SceneManager {
     this.updateGhostStyle();
   }
 
-  /**
-   * Shows or clears the 3D per-segment Line Load Map ("XX пас/ч") for a selected transit line.
-   */
   setLineLoadOverlay(analytics: LineDetailedAnalytics | null): void {
     if (this.lineLoadHandle) {
       this.lineLoadRoot.remove(this.lineLoadHandle.group);
@@ -529,335 +448,46 @@ export class SceneManager {
     if (analytics) {
       this.lineLoadHandle = buildLineLoadOverlayGroup(analytics);
       this.lineLoadRoot.add(this.lineLoadHandle.group);
-      this.linesRoot.visible = false;
+      this.lineLoadRoot.visible = !this.debugGraphVisible;
+      this.lineLayer.setVisible(false);
     } else {
-      this.linesRoot.visible = !this.debugGraphVisible;
+      this.lineLayer.setVisible(!this.debugGraphVisible);
     }
   }
 
-  /**
-   * Spawns crisp rising 3D floating popups at stops showing alighting (-X), boarding (+Y),
-   * and ticket revenue (+€Z.ZZ) whenever a vehicle arrives and exchanges passengers.
-   */
   pushVisualEvents(events: VisualEvent[]): void {
-    for (const ev of events) {
-      if (ev.kind !== 'boarding' || ev.x === undefined || ev.y === undefined) continue;
-      const alighted = ev.alighted ?? 0;
-      const boarded = ev.boarded ?? 0;
-      const revCents = ev.revenueCents ?? 0;
-      if (alighted === 0 && boarded === 0 && revCents === 0) continue;
-
-      const tokens: Array<{ label: string; color: string }> = [];
-      if (alighted > 0) tokens.push({ label: `↓${alighted}`, color: '#fbbf24' });
-      if (boarded > 0) tokens.push({ label: `↑${boarded}`, color: '#38bdf8' });
-      if (revCents > 0) {
-        tokens.push({ label: `+€${(revCents / 100).toFixed(2)}`, color: '#34d399' });
-      }
-      if (tokens.length === 0) continue;
-
-      const canvas = document.createElement('canvas');
-      canvas.width = 360;
-      canvas.height = 74;
-      const ctx = canvas.getContext('2d')!;
-      ctx.font = '800 30px "JetBrains Mono", monospace';
-      const gap = 20;
-      const widths = tokens.map((t) => ctx.measureText(t.label).width);
-      const totalTextW =
-        widths.reduce((a, b) => a + b, 0) + Math.max(0, tokens.length - 1) * gap;
-      const boxW = Math.min(352, Math.max(120, totalTextW + 38));
-      const boxX = (360 - boxW) * 0.5;
-
-      ctx.fillStyle = 'rgba(11, 18, 33, 0.94)';
-      ctx.strokeStyle = ev.color || '#38bdf8';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.roundRect(boxX, 8, boxW, 58, 14);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      let cursorX = (360 - totalTextW) * 0.5;
-      for (let i = 0; i < tokens.length; i++) {
-        ctx.fillStyle = tokens[i].color;
-        ctx.fillText(tokens[i].label, cursorX, 38);
-        cursorX += widths[i] + gap;
-      }
-
-      const tex = new THREE.CanvasTexture(canvas);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      const mat = new THREE.SpriteMaterial({
-        map: tex,
-        transparent: true,
-        opacity: 1,
-        depthTest: false,
-        depthWrite: false,
-      });
-      const sprite = new THREE.Sprite(mat);
-      // Slight lateral jitter if another popup is already rising right above this stop
-      const sameSpotCount = this.floatingPopups.filter(
-        (p) => Math.hypot(p.baseX - ev.x!, p.baseZ - ev.y!) < 14 && p.age < 1.1
-      ).length;
-      const jitterX = (sameSpotCount % 3 - 1) * 7;
-      sprite.position.set(ev.x + jitterX, 15 + sameSpotCount * 4, ev.y);
-      sprite.renderOrder = 32;
-      this.floatingPopupsRoot.add(sprite);
-
-      this.floatingPopups.push({
-        sprite,
-        tex,
-        mat,
-        baseX: ev.x + jitterX,
-        baseZ: ev.y,
-        age: 0,
-        duration: 2.6,
-        aspect: 360 / 74,
-      });
-
-      // Keep popup pool bounded
-      while (this.floatingPopups.length > 26) {
-        const oldest = this.floatingPopups.shift();
-        if (oldest) {
-          this.floatingPopupsRoot.remove(oldest.sprite);
-          oldest.tex.dispose();
-          oldest.mat.dispose();
-        }
-      }
-    }
-  }
-
-  private updateFloatingPopups(dt: number): void {
-    if (this.floatingPopups.length === 0) return;
-    const zoomFactor = THREE.MathUtils.clamp(this.distance / 280, 0.9, 3.1);
-    for (let i = this.floatingPopups.length - 1; i >= 0; i--) {
-      const p = this.floatingPopups[i];
-      p.age += dt;
-      if (p.age >= p.duration) {
-        this.floatingPopupsRoot.remove(p.sprite);
-        p.tex.dispose();
-        p.mat.dispose();
-        this.floatingPopups.splice(i, 1);
-        continue;
-      }
-      const t = p.age / p.duration;
-      const easeOut = 1 - Math.pow(1 - t, 2.4);
-      const y = 14 + easeOut * (18 + zoomFactor * 8);
-      p.sprite.position.set(p.baseX, y, p.baseZ);
-      const h = 8.4 * zoomFactor;
-      p.sprite.scale.set(h * p.aspect, h, 1);
-      p.mat.opacity = t > 0.62 ? Math.max(0, 1 - (t - 0.62) / 0.38) : 1;
-    }
+    this.popupLayer.pushVisualEvents(events);
   }
 
   setSelectedBus(busId: string | null, follow = false): void {
     this.selectedBusId = busId;
-    this.followBusId = busId && follow ? busId : null;
-    if (this.followBusId) {
-      const entry = this.busModels.get(this.followBusId);
-      if (entry) {
-        this.targetGoal.set(entry.x, 0, entry.z);
-        if (this.distanceGoal > 360) {
-          this.distanceGoal = 240;
-        }
-      }
-    }
+    const followId = busId && follow ? busId : null;
+    const entry = followId ? this.busModels.get(followId) : undefined;
+    this.cameraRig.setFollowBus(followId, entry ? { x: entry.x, z: entry.z } : undefined);
   }
 
   setFollowBus(follow: boolean): void {
-    this.followBusId = follow && this.selectedBusId ? this.selectedBusId : null;
+    const followId = follow && this.selectedBusId ? this.selectedBusId : null;
+    this.cameraRig.setFollowBus(followId);
   }
 
   setSelectedLineId(lineId: string | null): void {
-    if (this.selectedLineId === lineId) return;
-    this.selectedLineId = lineId;
-    this.updateLineHighlightMaterials();
+    this.lineLayer.setSelectedLineId(lineId);
   }
 
-  private updateLineHighlightMaterials(): void {
-    const focusId = this.hoveredLineId ?? this.selectedLineId;
-    for (const [lid, entry] of this.lineMeshEntries.entries()) {
-      const isHovered = this.hoveredLineId === lid;
-      const isSelected = this.selectedLineId === lid;
-      const isFocused = isHovered || isSelected;
-
-      entry.ribbonMat.opacity = isHovered
-        ? 0.84
-        : isSelected
-          ? 0.74
-          : focusId
-            ? 0.5
-            : 0.62;
-      entry.ribbonMesh.renderOrder = isFocused ? 11 : entry.baseOrder;
-
-      if (entry.chevronMat && entry.chevronMesh) {
-        entry.chevronMat.opacity = isHovered
-          ? 1.0
-          : isSelected
-            ? 0.94
-            : focusId
-              ? 0.68
-              : 0.84;
-        entry.chevronMesh.renderOrder = isFocused ? 14 : 12;
-      }
-    }
-  }
-
-  /**
-   * Renders 3D stop catchment ring + parabolic desire arcs + glowing destination beacons
-   * showing where passengers near `origin` want to travel (amber = unserved, green = already served).
-   */
   setDesirePreview(
     origin: { x: number; y: number } | null,
     targets: StopDesireTarget[]
   ): void {
-    const sig = origin
-      ? `${Math.round(origin.x)}_${Math.round(origin.y)}:${targets
-          .map((t) => `${t.cellId}:${t.served ? 1 : 0}`)
-          .join(',')}`
-      : 'none';
-    if (sig === this.lastDesireSignature) return;
-    this.lastDesireSignature = sig;
-
-    for (const d of this.desireDisposables) d();
-    this.desireDisposables = [];
-    this.desireLinesRoot.clear();
-
-    if (!origin) return;
-
-    // 1. 280m walking catchment circle around the stop
-    const catchRingGeo = new THREE.RingGeometry(
-      STOP_CATCHMENT_RADIUS_M - 4.5,
-      STOP_CATCHMENT_RADIUS_M,
-      56
-    );
-    catchRingGeo.rotateX(-Math.PI / 2);
-    const catchRingMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.55,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const catchRing = new THREE.Mesh(catchRingGeo, catchRingMat);
-    catchRing.position.set(origin.x, 0.72, origin.y);
-    catchRing.renderOrder = 18;
-    this.desireLinesRoot.add(catchRing);
-    this.desireDisposables.push(() => {
-      catchRingGeo.dispose();
-      catchRingMat.dispose();
-    });
-
-    const catchFillGeo = new THREE.CircleGeometry(STOP_CATCHMENT_RADIUS_M - 4.5, 48);
-    catchFillGeo.rotateX(-Math.PI / 2);
-    const catchFillMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.08,
-      depthWrite: false,
-    });
-    const catchFill = new THREE.Mesh(catchFillGeo, catchFillMat);
-    catchFill.position.set(origin.x, 0.68, origin.y);
-    catchFill.renderOrder = 17;
-    this.desireLinesRoot.add(catchFill);
-    this.desireDisposables.push(() => {
-      catchFillGeo.dispose();
-      catchFillMat.dispose();
-    });
-
-    // 2. Elevated parabolic desire arcs & glowing target beacons
-    for (const t of targets) {
-      const dist = Math.hypot(t.x - origin.x, t.y - origin.y);
-      const midX = (origin.x + t.x) * 0.5;
-      const midZ = (origin.y + t.y) * 0.5;
-      const apexY = Math.min(115, 22 + dist * 0.14);
-
-      const curve = new THREE.QuadraticBezierCurve3(
-        new THREE.Vector3(origin.x, 4.5, origin.y),
-        new THREE.Vector3(midX, apexY, midZ),
-        new THREE.Vector3(t.x, 3.5, t.y)
-      );
-
-      const radius = 0.65 + t.intensity * 1.35;
-      const tubeGeo = new THREE.TubeGeometry(curve, 22, radius, 6, false);
-      const colorHex = t.served ? 0x34d399 : t.intensity > 0.65 ? 0xf43f5e : 0xf59e0b;
-      const tubeMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        transparent: true,
-        opacity: t.served ? 0.42 : 0.78,
-        depthWrite: false,
-      });
-      const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-      tubeMesh.renderOrder = 23;
-      this.desireLinesRoot.add(tubeMesh);
-
-      const discGeo = new THREE.RingGeometry(4.5, 7.5 + t.intensity * 5.5, 20);
-      discGeo.rotateX(-Math.PI / 2);
-      const discMat = new THREE.MeshBasicMaterial({
-        color: colorHex,
-        transparent: true,
-        opacity: t.served ? 0.5 : 0.88,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      const disc = new THREE.Mesh(discGeo, discMat);
-      disc.position.set(t.x, 1.4, t.y);
-      disc.renderOrder = 23;
-      this.desireLinesRoot.add(disc);
-
-      this.desireDisposables.push(() => {
-        tubeGeo.dispose();
-        tubeMat.dispose();
-        discGeo.dispose();
-        discMat.dispose();
-      });
-
-      // Destination POI/zone label for strongest unmet desires
-      if (t.label && !t.served && t.intensity >= 0.45) {
-        const canvas = document.createElement('canvas');
-        canvas.width = 280;
-        canvas.height = 48;
-        const ctx = canvas.getContext('2d')!;
-        const txt = t.label.length > 20 ? `${t.label.slice(0, 19)}…` : t.label;
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-        ctx.strokeStyle = t.intensity > 0.65 ? '#f43f5e' : '#f59e0b';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.roundRect(4, 4, 272, 40, 10);
-        ctx.fill();
-        ctx.stroke();
-        ctx.font = '700 20px "Inter", system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = '#F8FAFC';
-        ctx.fillText(`→ ${txt}`, 140, 25);
-
-        const tex = new THREE.CanvasTexture(canvas);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        const spMat = new THREE.SpriteMaterial({
-          map: tex,
-          transparent: true,
-          depthTest: false,
-          depthWrite: false,
-        });
-        const sp = new THREE.Sprite(spMat);
-        sp.position.set(t.x, 22, t.y);
-        sp.scale.set(34, 5.8, 1);
-        sp.renderOrder = 25;
-        this.desireLinesRoot.add(sp);
-        this.desireDisposables.push(() => {
-          tex.dispose();
-          spMat.dispose();
-        });
-      }
-    }
+    this.overlaysLayer.setDesirePreview(origin, targets);
   }
 
   setDebugGraphVisible(visible: boolean): void {
     this.debugGraphVisible = visible;
     this.debugGraphRoot.visible = visible;
     this.debugProbeRoot.visible = visible;
-    // Hide regular transit ribbons while inspecting the raw road graph so paths never clash visually
-    this.linesRoot.visible = !visible && !this.lineLoadHandle;
+    this.lineLoadRoot.visible = !visible;
+    this.lineLayer.setVisible(!visible && !this.lineLoadHandle);
     if (visible && this.currentRoadGraph) {
       this.rebuildDebugGraphIfNeeded(this.currentRoadGraph);
     } else if (!visible) {
@@ -873,6 +503,39 @@ export class SceneManager {
       this.debugProbeHandle = null;
     }
     this.callbacks.onDebugProbeChange?.(null);
+  }
+
+  setTool(tool: InteractionTool): void {
+    this.tool = tool;
+    const isPlacing =
+      tool === 'place_bus_stop' ||
+      tool === 'place_tram_stop' ||
+      tool === 'plan_line' ||
+      tool === 'edit_line';
+    this.overlaysLayer.setCandidatesVisible(false);
+    if (isPlacing) {
+      this.updateGhostStyle();
+    } else {
+      this.hoverGhostGroup.visible = false;
+      this.lastHoverDesireKey = null;
+      this.callbacks.onHoverStopPlacement?.(null);
+    }
+  }
+
+  setSelectedStopId(stopId: string | null): void {
+    this.selectedStopId = stopId;
+  }
+
+  zoomBy(factor: number): void {
+    this.cameraRig.zoomBy(factor);
+  }
+
+  focusPoint(x: number, y: number, dist?: number): void {
+    this.cameraRig.focusPoint(x, y, dist);
+  }
+
+  resetCamera(): void {
+    this.cameraRig.reset();
   }
 
   private rebuildDebugGraphIfNeeded(roadGraph: RoadGraph): void {
@@ -930,122 +593,8 @@ export class SceneManager {
     this.hoverGhostGroup.scale.set(isTram ? 1.25 : 1.0, 1, 1);
   }
 
-  setTool(tool: InteractionTool): void {
-    this.tool = tool;
-    const isPlacing =
-      tool === 'place_bus_stop' ||
-      tool === 'place_tram_stop' ||
-      tool === 'plan_line' ||
-      tool === 'edit_line';
-    this.candidatesRoot.visible = false;
-    if (isPlacing) {
-      this.updateGhostStyle();
-    } else {
-      this.hoverGhostGroup.visible = false;
-      this.lastHoverDesireKey = null;
-      this.callbacks.onHoverStopPlacement?.(null);
-    }
-  }
-
-  setSelectedStopId(stopId: string | null): void {
-    this.selectedStopId = stopId;
-  }
-
-  zoomBy(factor: number): void {
-    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 110, 1700);
-  }
-
-  focusPoint(x: number, y: number, dist?: number): void {
-    this.targetGoal.set(x, 0, y);
-    if (dist !== undefined) {
-      this.distanceGoal = THREE.MathUtils.clamp(dist, 120, 1600);
-    }
-  }
-
-  resetCamera(): void {
-    this.targetGoal.set(0, 0, 0);
-    this.yawGoal = -0.32;
-    this.pitchGoal = 0.88;
-    this.distanceGoal = 440;
-  }
-
-  private lastCandidateCount = -1;
-  private rebuildStopCandidates(roadGraph: RoadGraph): void {
-    if (roadGraph.stopCandidateIds.length === this.lastCandidateCount) return;
-    this.lastCandidateCount = roadGraph.stopCandidateIds.length;
-
-    for (const d of this.candidateDisposables) d();
-    this.candidateDisposables = [];
-    this.candidatesRoot.clear();
-
-    const ids = roadGraph.stopCandidateIds;
-    if (ids.length === 0) return;
-
-    const ringGeo = new THREE.RingGeometry(3.8, 5.2, 14);
-    ringGeo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.36,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-
-    const inst = new THREE.InstancedMesh(ringGeo, mat, ids.length);
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < ids.length; i++) {
-      const n = roadGraph.nodes[ids[i]];
-      if (!n) continue;
-      dummy.position.set(n.x, 0.35, n.y);
-      dummy.updateMatrix();
-      inst.setMatrixAt(i, dummy.matrix);
-    }
-    inst.instanceMatrix.needsUpdate = true;
-    this.candidatesRoot.add(inst);
-    this.candidateDisposables.push(() => {
-      ringGeo.dispose();
-      mat.dispose();
-    });
-  }
-
-  private lastOverlaySignature = '';
-  private rebuildOverlayMap(analytics: DemandCellAnalytics[], mode: OverlayMapMode): void {
-    let hash = 2166136261 >>> 0;
-    for (let i = 0; i < analytics.length; i++) {
-      const a = analytics[i];
-      const covCode = a.coverageStatus === 'served' ? 2 : a.coverageStatus === 'unserved_stop' ? 1 : 0;
-      const v1 = Math.round(a.potentialScore * 10);
-      const v2 = Math.round(a.accessibilityPct * 2);
-      const v3 = Math.round(a.totalWeight * 10);
-      hash ^= (v1 & 0xffff) ^ ((covCode & 0x3) << 16) ^ ((v2 & 0x3ff) << 18);
-      hash = Math.imul(hash, 16777619) >>> 0;
-      hash ^= v3 & 0xffff;
-      hash = Math.imul(hash, 16777619) >>> 0;
-    }
-    const sig = `${mode}:${analytics.length}:${hash.toString(16)}`;
-    if (sig === this.lastOverlaySignature) return;
-    this.lastOverlaySignature = sig;
-
-    if (this.heatmapHandle) {
-      this.heatmapRoot.remove(this.heatmapHandle.group);
-      this.heatmapHandle.dispose();
-      this.heatmapHandle = null;
-    }
-    if (analytics.length === 0 || mode === 'none') return;
-
-    this.heatmapHandle = buildOrganicOverlayHeatmap(
-      analytics,
-      mode,
-      this.currentRoadGraph,
-      this.renderer.capabilities.getMaxAnisotropy()
-    );
-    this.heatmapRoot.add(this.heatmapHandle.group);
-    this.heatmapRoot.visible = !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
-  }
-
   private syncStops(snapshot: GameHudSnapshot): void {
     const activeIds = new Set(snapshot.stops.map((s) => s.id));
-
     for (const [id, handle] of this.stopModels.entries()) {
       if (!activeIds.has(id)) {
         this.stopsRoot.remove(handle.group);
@@ -1087,541 +636,14 @@ export class SceneManager {
     }
   }
 
-  /**
-   * Renders directional, zoom-scaled transit ribbons with crisp V-chevrons:
-   * - Single direction on an edge sits centered (or neatly fanned if multiple lines share that direction)
-   * - Bidirectional usage (even by the SAME line or loop!) automatically splits into right-hand
-   *   and opposite-side directional lanes separated by a dark center median
-   * - Crisp upward-facing V-chevrons (`> > >`) along every lane make travel direction obvious at intersections
-   * - Tram lines draw metallic steel rails; trolleybus lines add an overhead catenary wire hint
-   * - Builds per-line AABB + polyline hit data for instant click-to-open-in-Lines-menu selection
-   */
-  private syncTransitLines(lines: Record<string, TransitLineState>, forceRebuild = false): void {
-    const list = Object.values(lines);
-    const band = this.currentZoomBand;
-    const sig =
-      `${band}|` +
-      list
-        .map(
-          (l) =>
-            `${l.id}:${l.mode}:${l.color}:${l.isLoop}:${l.stopIds.join(',')}:${Math.round(l.totalLengthMeters)}`
-        )
-        .join('|');
-    if (!forceRebuild && sig === this.lastLineSignature) return;
-    this.lastLineSignature = sig;
-
-    for (const d of this.lineDisposables) d();
-    this.lineDisposables = [];
-    this.lineMeshEntries.clear();
-    this.linePickEntries = [];
-    this.linesRoot.clear();
-
-    if (!this.currentRoadGraph || list.length === 0) return;
-
-    // 1. Collect directed line occupancy per road edge: forward vs reverse along edge.points
-    const edgeDirSlots = new Map<string, { forward: string[]; reverse: string[] }>();
-    const tramEdgeIds = new Set<string>();
-    const trolleyEdgeIds = new Set<string>();
-
-    const registerDirectedEdge = (edgeId: string, forward: boolean, line: TransitLineState) => {
-      let bucket = edgeDirSlots.get(edgeId);
-      if (!bucket) {
-        bucket = { forward: [], reverse: [] };
-        edgeDirSlots.set(edgeId, bucket);
-      }
-      const arr = forward ? bucket.forward : bucket.reverse;
-      if (!arr.includes(line.id)) {
-        arr.push(line.id);
-      }
-      if (line.mode === 'tram') tramEdgeIds.add(edgeId);
-      if (line.mode === 'trolleybus') trolleyEdgeIds.add(edgeId);
-    };
-
-    for (const line of list) {
-      const allLegs = line.isLoop ? line.legs : [...line.legs, ...line.returnLegs];
-
-      // Build fast 2D pick bounds + polylines for clicking this line on the map
-      let lineMinX = Infinity;
-      let lineMaxX = -Infinity;
-      let lineMinY = Infinity;
-      let lineMaxY = -Infinity;
-      const pickPolylines: Array<{
-        pts: Vec2[];
-        minX: number;
-        maxX: number;
-        minY: number;
-        maxY: number;
-      }> = [];
-
-      for (const leg of allLegs) {
-        const steps = resolveLegEdgeDirections(leg, this.currentRoadGraph);
-        for (const step of steps) {
-          registerDirectedEdge(step.edgeId, step.forward, line);
-        }
-
-        if (leg.polyline.length >= 2) {
-          let pMinX = Infinity;
-          let pMaxX = -Infinity;
-          let pMinY = Infinity;
-          let pMaxY = -Infinity;
-          for (const pt of leg.polyline) {
-            if (pt.x < pMinX) pMinX = pt.x;
-            if (pt.x > pMaxX) pMaxX = pt.x;
-            if (pt.y < pMinY) pMinY = pt.y;
-            if (pt.y > pMaxY) pMaxY = pt.y;
-          }
-          if (pMinX < lineMinX) lineMinX = pMinX;
-          if (pMaxX > lineMaxX) lineMaxX = pMaxX;
-          if (pMinY < lineMinY) lineMinY = pMinY;
-          if (pMaxY > lineMaxY) lineMaxY = pMaxY;
-          pickPolylines.push({
-            pts: leg.polyline,
-            minX: pMinX,
-            maxX: pMaxX,
-            minY: pMinY,
-            maxY: pMaxY,
-          });
-        }
-      }
-
-      if (pickPolylines.length > 0) {
-        this.linePickEntries.push({
-          lineId: line.id,
-          code: line.code,
-          name: line.name,
-          minX: lineMinX,
-          maxX: lineMaxX,
-          minY: lineMinY,
-          maxY: lineMaxY,
-          polylines: pickPolylines,
-        });
-      }
-    }
-
-    // Zoom-responsive width, gap & chevron spacing
-    const widthByBand = [2.35, 2.95, 3.95, 5.3][band] ?? 2.95;
-    const gapByBand = [0.65, 0.9, 1.35, 1.95][band] ?? 0.9;
-    const chevronSpacing = [18, 24, 34, 48][band] ?? 24;
-
-    const lineGeos = new Map<string, THREE.BufferGeometry[]>();
-    const lineChevronGeos = new Map<string, THREE.BufferGeometry[]>();
-    const separatorGeos: THREE.BufferGeometry[] = [];
-    const builtTramRailGeos: THREE.BufferGeometry[] = [];
-    const builtTramSleeperGeos: THREE.BufferGeometry[] = [];
-    const trolleyWireGeos: THREE.BufferGeometry[] = [];
-    const tramWireGeos: THREE.BufferGeometry[] = [];
-    const catenaryPoleGeos: THREE.BufferGeometry[] = [];
-    const catenaryArmGeos: THREE.BufferGeometry[] = [];
-
-    const pushLineGeo = (
-      lid: string,
-      pts: Vec2[],
-      ribbonW: number,
-      y: number,
-      offset: number
-    ) => {
-      const geo = buildFlatTransitRibbonGeometry(pts, ribbonW, y, offset);
-      if (geo) {
-        const arr = lineGeos.get(lid) ?? [];
-        arr.push(geo);
-        lineGeos.set(lid, arr);
-      }
-      const chevHalfW = Math.max(0.62, ribbonW * 0.35);
-      const chevLen = Math.max(1.9, ribbonW * 0.9);
-      const chev = buildDirectionalChevronGeometry(
-        pts,
-        y + 0.032,
-        offset,
-        chevronSpacing,
-        chevHalfW,
-        chevLen
-      );
-      if (chev) {
-        const arr = lineChevronGeos.get(lid) ?? [];
-        arr.push(chev);
-        lineChevronGeos.set(lid, arr);
-      }
-    };
-
-    for (const [edgeId, bucket] of edgeDirSlots.entries()) {
-      const edge = this.currentRoadGraph.edges[edgeId];
-      if (!edge || edge.points.length < 2) continue;
-
-      const fwdCount = bucket.forward.length;
-      const revCount = bucket.reverse.length;
-      const totalSlots = fwdCount + revCount;
-      if (totalSlots === 0) continue;
-
-      const isBidir = fwdCount > 0 && revCount > 0;
-      const ribbonW =
-        totalSlots === 1
-          ? widthByBand
-          : totalSlots === 2
-            ? widthByBand * 0.84
-            : totalSlots <= 4
-              ? widthByBand * 0.72
-              : widthByBand * 0.62;
-      const pitch = ribbonW + gapByBand;
-      const baseY = edge.layer > 0 ? 0.25 + edge.layer * 0.4 : 0.28;
-
-      if (isBidir) {
-        // Right-hand driving lanes: forward on +offset of edge.points, reverse on +offset of reversed(edge.points)
-        const medianGap = Math.max(1.05, gapByBand * 1.2);
-        const fwdMax = medianGap * 0.5 + fwdCount * ribbonW + Math.max(0, fwdCount - 1) * gapByBand;
-        const revMax = medianGap * 0.5 + revCount * ribbonW + Math.max(0, revCount - 1) * gapByBand;
-        const backingW = fwdMax + revMax + 1.0;
-        const backingCenter = (fwdMax - revMax) * 0.5;
-        const backing = buildFlatTransitRibbonGeometry(
-          edge.points,
-          backingW,
-          baseY - 0.03,
-          backingCenter
-        );
-        if (backing) separatorGeos.push(backing);
-
-        for (let s = 0; s < fwdCount; s++) {
-          const offset = medianGap * 0.5 + ribbonW * 0.5 + s * pitch;
-          pushLineGeo(bucket.forward[s], edge.points, ribbonW, baseY + s * 0.012, offset);
-        }
-
-        const revPoints = [...edge.points].reverse();
-        for (let s = 0; s < revCount; s++) {
-          const offset = medianGap * 0.5 + ribbonW * 0.5 + s * pitch;
-          pushLineGeo(
-            bucket.reverse[s],
-            revPoints,
-            ribbonW,
-            baseY + 0.018 + s * 0.012,
-            offset
-          );
-        }
-      } else {
-        const activeIds = fwdCount > 0 ? bucket.forward : bucket.reverse;
-        const orientedPts = fwdCount > 0 ? edge.points : [...edge.points].reverse();
-        const count = activeIds.length;
-
-        if (count > 1) {
-          const totalBundleW = (count - 1) * pitch + ribbonW + 1.0;
-          const backing = buildFlatTransitRibbonGeometry(
-            orientedPts,
-            totalBundleW,
-            baseY - 0.03,
-            0
-          );
-          if (backing) separatorGeos.push(backing);
-        }
-
-        for (let slot = 0; slot < count; slot++) {
-          const offset = count === 1 ? 0 : (slot - (count - 1) * 0.5) * pitch;
-          pushLineGeo(activeIds[slot], orientedPts, ribbonW, baseY + slot * 0.012, offset);
-        }
-      }
-
-      // Always render crisp 3D metallic steel double rails + sleepers + overhead tram catenary on ALL Tram line edges!
-      if (tramEdgeIds.has(edgeId)) {
-        const { railsGeo, sleepersGeo } = buildDoubleTramRailsGeometry(edge.points, baseY + 0.11);
-        if (railsGeo) builtTramRailGeos.push(railsGeo);
-        if (sleepersGeo) builtTramSleeperGeos.push(sleepersGeo);
-
-        const tramCat = buildOverheadCatenaryGeometry(edge.points, baseY, 'tram', {
-          roadWidth: edge.widthMeters,
-          bidirectional: false,
-          poleSpacing: 40,
-        });
-        if (tramCat.polesGeo) catenaryPoleGeos.push(tramCat.polesGeo);
-        if (tramCat.armsGeo) catenaryArmGeos.push(tramCat.armsGeo);
-        if (tramCat.wiresGeo) tramWireGeos.push(tramCat.wiresGeo);
-      }
-
-      // Full 3D overhead electric catenary network (masts, brackets/spans, twin + / - wires) along Trolleybus corridors!
-      if (trolleyEdgeIds.has(edgeId)) {
-        const trolleyCat = buildOverheadCatenaryGeometry(edge.points, baseY, 'trolleybus', {
-          roadWidth: edge.widthMeters,
-          bidirectional: isBidir && edge.oneWay === 'both',
-          poleSpacing: 36,
-        });
-        if (trolleyCat.polesGeo) catenaryPoleGeos.push(trolleyCat.polesGeo);
-        if (trolleyCat.armsGeo) catenaryArmGeos.push(trolleyCat.armsGeo);
-        if (trolleyCat.wiresGeo) trolleyWireGeos.push(trolleyCat.wiresGeo);
-      }
-    }
-
-    // Dark translucent contrast backing under bidirectional / multi-line bundles
-    if (separatorGeos.length > 0) {
-      const merged = mergeGeometries(separatorGeos, false);
-      for (const g of separatorGeos) g.dispose();
-      if (merged) {
-        const mat = new THREE.MeshBasicMaterial({
-          color: 0x090f1d,
-          transparent: true,
-          opacity: 0.48,
-          depthWrite: false,
-        });
-        const mesh = new THREE.Mesh(merged, mat);
-        mesh.renderOrder = 6;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => {
-          merged.dispose();
-          mat.dispose();
-        });
-      }
-    }
-
-    // Semi-transparent merged mesh + crisp directional V-chevrons per transit line
-    list.forEach((line, idx) => {
-      const parts = lineGeos.get(line.id);
-      if (!parts || parts.length === 0) return;
-      const merged = mergeGeometries(parts, false);
-      for (const g of parts) g.dispose();
-      if (!merged) return;
-
-      const baseOrder = 8 + (idx % 3);
-      const ribbonMat = new THREE.MeshBasicMaterial({
-        color: line.isBroken ? new THREE.Color('#f43f5e') : new THREE.Color(line.color),
-        transparent: true,
-        opacity: line.isBroken ? 0.36 : 0.62,
-        depthWrite: false,
-      });
-      const ribbonMesh = new THREE.Mesh(merged, ribbonMat);
-      ribbonMesh.renderOrder = baseOrder;
-      this.linesRoot.add(ribbonMesh);
-      this.lineDisposables.push(() => {
-        merged.dispose();
-        ribbonMat.dispose();
-      });
-
-      let chevronMat: THREE.MeshBasicMaterial | null = null;
-      let chevronMesh: THREE.Mesh | null = null;
-      const chevParts = lineChevronGeos.get(line.id);
-      if (chevParts && chevParts.length > 0) {
-        const mergedChev = mergeGeometries(chevParts, false);
-        for (const g of chevParts) g.dispose();
-        if (mergedChev) {
-          chevronMat = new THREE.MeshBasicMaterial({
-            color: line.isBroken ? 0xfca5a5 : 0xf8fafc,
-            transparent: true,
-            opacity: line.isBroken ? 0.45 : 0.84,
-            depthWrite: false,
-          });
-          chevronMesh = new THREE.Mesh(mergedChev, chevronMat);
-          chevronMesh.renderOrder = 12;
-          this.linesRoot.add(chevronMesh);
-          this.lineDisposables.push(() => {
-            mergedChev.dispose();
-            chevronMat?.dispose();
-          });
-        }
-      }
-
-      this.lineMeshEntries.set(line.id, {
-        ribbonMat,
-        chevronMat,
-        ribbonMesh,
-        chevronMesh,
-        baseOrder,
-      });
-    });
-
-    this.updateLineHighlightMaterials();
-
-    if (builtTramSleeperGeos.length > 0) {
-      const merged = mergeGeometries(builtTramSleeperGeos, false);
-      for (const g of builtTramSleeperGeos) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, this.materials.roadTramSleeper);
-        mesh.renderOrder = 12;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => merged.dispose());
-      }
-    }
-
-    if (builtTramRailGeos.length > 0) {
-      const merged = mergeGeometries(builtTramRailGeos, false);
-      for (const g of builtTramRailGeos) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, this.materials.roadTramRail);
-        mesh.renderOrder = 13;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => merged.dispose());
-      }
-    }
-
-    if (catenaryPoleGeos.length > 0) {
-      const merged = mergeGeometries(catenaryPoleGeos, false);
-      for (const g of catenaryPoleGeos) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, this.materials.catenaryPole);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        mesh.renderOrder = 14;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => merged.dispose());
-      }
-    }
-
-    if (catenaryArmGeos.length > 0) {
-      const merged = mergeGeometries(catenaryArmGeos, false);
-      for (const g of catenaryArmGeos) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, this.materials.catenaryArm);
-        mesh.renderOrder = 14;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => merged.dispose());
-      }
-    }
-
-    if (trolleyWireGeos.length > 0) {
-      const merged = mergeGeometries(trolleyWireGeos, false);
-      for (const g of trolleyWireGeos) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, this.materials.trolleyWire);
-        mesh.renderOrder = 15;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => merged.dispose());
-      }
-    }
-
-    if (tramWireGeos.length > 0) {
-      const merged = mergeGeometries(tramWireGeos, false);
-      for (const g of tramWireGeos) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, this.materials.tramWire);
-        mesh.renderOrder = 15;
-        this.linesRoot.add(mesh);
-        this.lineDisposables.push(() => merged.dispose());
-      }
-    }
-  }
-
-  private syncNeighbors(neighbors: UnlockableNeighborTile[]): void {
-    const sig = neighbors.map((n) => `${n.tileKey}:${n.costCents}`).join('|');
-    if (sig === this.lastNeighborsSignature) return;
-    this.lastNeighborsSignature = sig;
-
-    for (const entry of this.neighborEntries.values()) {
-      this.neighborsRoot.remove(entry.group);
-      entry.dispose();
-    }
-    this.neighborEntries.clear();
-
-    for (const n of neighbors) {
-      const { minX, maxX, minY, maxY } = n.boundsMeters;
-      const w = maxX - minX;
-      const h = maxY - minY;
-      const cx = (minX + maxX) * 0.5;
-      const cz = (minY + maxY) * 0.5;
-
-      const group = new THREE.Group();
-
-      const planeGeo = new THREE.PlaneGeometry(w - 14, h - 14);
-      planeGeo.rotateX(-Math.PI / 2);
-      const planeMat = new THREE.MeshBasicMaterial({
-        color: 0x1e293b,
-        transparent: true,
-        opacity: 0.24,
-        depthWrite: false,
-      });
-      const hitMesh = new THREE.Mesh(planeGeo, planeMat);
-      hitMesh.position.set(cx, 0.08, cz);
-      hitMesh.userData = { unlockTileKey: n.tileKey, costCents: n.costCents };
-      group.add(hitMesh);
-
-      const edgesGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(w - 12, 0.4, h - 12));
-      const edgesMat = new THREE.LineBasicMaterial({
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.4,
-      });
-      const border = new THREE.LineSegments(edgesGeo, edgesMat);
-      border.position.set(cx, 0.22, cz);
-      group.add(border);
-
-      const canvas = document.createElement('canvas');
-      canvas.width = 256;
-      canvas.height = 72;
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = 'rgba(11, 18, 33, 0.88)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.roundRect(4, 4, 248, 64, 10);
-      ctx.fill();
-      ctx.stroke();
-      ctx.font = '700 22px "Inter", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#38BDF8';
-      ctx.fillText(`+ Открыть · €${Math.round(n.costCents / 100)}`, 128, 37);
-
-      const tex = new THREE.CanvasTexture(canvas);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      const spMat = new THREE.SpriteMaterial({
-        map: tex,
-        transparent: true,
-        depthTest: false,
-      });
-      const sp = new THREE.Sprite(spMat);
-      sp.position.set(cx, 12, cz);
-      sp.scale.set(95, 27, 1);
-      sp.renderOrder = 10;
-      group.add(sp);
-
-      this.neighborsRoot.add(group);
-      this.neighborEntries.set(n.tileKey, {
-        tileKey: n.tileKey,
-        group,
-        hitMesh,
-        dispose: () => {
-          planeGeo.dispose();
-          planeMat.dispose();
-          edgesGeo.dispose();
-          edgesMat.dispose();
-          tex.dispose();
-          spMat.dispose();
-        },
-      });
-    }
-  }
-
-  private syncActiveEvents(events: ActiveCityEvent[]): void {
-    const sig = events.map((e) => e.id).join('|');
-    if (sig === this.lastEventsSignature) return;
-    this.lastEventsSignature = sig;
-
-    for (const d of this.eventsDisposables) d();
-    this.eventsDisposables = [];
-    this.eventsRoot.clear();
-
-    for (const ev of events) {
-      if (ev.type === 'rain') continue;
-      const color = ev.type === 'concert' ? 0xf59e0b : 0xef4444;
-      const ringGeo = new THREE.RingGeometry(ev.radiusMeters - 6, ev.radiusMeters, 48);
-      ringGeo.rotateX(-Math.PI / 2);
-      const ringMat = new THREE.MeshBasicMaterial({
-        color,
-        transparent: true,
-        opacity: 0.55,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      const mesh = new THREE.Mesh(ringGeo, ringMat);
-      mesh.position.set(ev.x, 0.55, ev.y);
-      this.eventsRoot.add(mesh);
-      this.eventsDisposables.push(() => {
-        ringGeo.dispose();
-        ringMat.dispose();
-      });
-    }
-  }
-
   private updateBuses60Fps(dt: number): void {
     const poses = this.getLiveBusPoses();
     const aliveIds = new Set<string>();
     const smooth = 1 - Math.exp(-14 * dt);
+    const camDist = this.cameraRig.getDistance();
 
-    // Stronger zoom-adaptive scaling so vehicles and passenger load icons remain crystal clear from high altitude
-    const bodyScale = THREE.MathUtils.clamp(0.95 + Math.max(0, this.distance - 170) / 470, 0.95, 3.2);
-    const badgeScale = THREE.MathUtils.clamp(this.distance / 255, 0.86, 4.25);
+    const bodyScale = THREE.MathUtils.clamp(0.95 + Math.max(0, camDist - 170) / 470, 0.95, 3.2);
+    const badgeScale = THREE.MathUtils.clamp(camDist / 255, 0.86, 4.25);
 
     for (const p of poses) {
       aliveIds.add(p.id);
@@ -1760,10 +782,9 @@ export class SceneManager {
     }
     if (targets.length === 0) return null;
     const hits = this.raycaster.intersectObjects(targets, false);
-    if (hits.length > 0 && hits[0].object.userData?.busId) {
-      return hits[0].object.userData.busId as string;
-    }
-    return null;
+    return hits.length > 0 && hits[0].object.userData?.busId
+      ? (hits[0].object.userData.busId as string)
+      : null;
   }
 
   private pickStopAtPointer(): string | null {
@@ -1771,56 +792,44 @@ export class SceneManager {
     for (const h of this.stopModels.values()) proxies.push(h.hitProxy);
     if (proxies.length === 0) return null;
     const hits = this.raycaster.intersectObjects(proxies, false);
-    if (hits.length > 0 && hits[0].object.userData?.stopId) {
-      return hits[0].object.userData.stopId as string;
-    }
-    return null;
+    return hits.length > 0 && hits[0].object.userData?.stopId
+      ? (hits[0].object.userData.stopId as string)
+      : null;
   }
 
-  private pickNeighborTileAtPointer(): TileKey | null {
-    const meshes: THREE.Object3D[] = [];
-    for (const e of this.neighborEntries.values()) meshes.push(e.hitMesh);
-    if (meshes.length === 0) return null;
-    const hits = this.raycaster.intersectObjects(meshes, false);
-    if (hits.length > 0 && hits[0].object.userData?.unlockTileKey) {
-      return hits[0].object.userData.unlockTileKey as TileKey;
-    }
-    return null;
-  }
-
-  private pickLineAtPointer(gx: number, gz: number): string | null {
-    if (this.linePickEntries.length === 0) return null;
-    const hitRadius = THREE.MathUtils.clamp(this.distance * 0.022, 6.5, 24);
-    const maxDistSq = hitRadius * hitRadius;
-    let bestLineId: string | null = null;
-    let bestDistSq = maxDistSq;
-
-    for (const entry of this.linePickEntries) {
-      if (
-        gx < entry.minX - hitRadius ||
-        gx > entry.maxX + hitRadius ||
-        gz < entry.minY - hitRadius ||
-        gz > entry.maxY + hitRadius
-      ) {
-        continue;
-      }
-      for (const pl of entry.polylines) {
-        if (
-          gx < pl.minX - hitRadius ||
-          gx > pl.maxX + hitRadius ||
-          gz < pl.minY - hitRadius ||
-          gz > pl.maxY + hitRadius
-        ) {
-          continue;
-        }
-        const dSq = distancePointToPolylineSq(gx, gz, pl.pts);
-        if (dSq < bestDistSq) {
-          bestDistSq = dSq;
-          bestLineId = entry.lineId;
-        }
-      }
-    }
-    return bestLineId;
+  private buildPlacementTarget(
+    stopKind: StopKind,
+    groundPt: THREE.Vector3
+  ): RoadPlacementTarget | null {
+    if (!this.currentRoadGraph) return null;
+    const proj = projectPointToRoadGraph(
+      this.currentRoadGraph,
+      groundPt.x,
+      groundPt.z,
+      50,
+      stopKind === 'tram'
+    );
+    if (!proj) return null;
+    return {
+      stopKind,
+      roadNodeId: proj.nearNodeId,
+      edgeId: proj.edgeId,
+      snapX: proj.snapX,
+      snapY: proj.snapY,
+      curbX: proj.curbX,
+      curbY: proj.curbY,
+      headingRad: proj.headingRad,
+      oppositeCurbX: proj.oppositeCurbX,
+      oppositeCurbY: proj.oppositeCurbY,
+      oppositeHeadingRad: proj.oppositeHeadingRad,
+      isOneWay: proj.isOneWay,
+      isValidStopSpot: proj.isValidStopSpot,
+      invalidReason: proj.invalidReason,
+      distAlongEdge: proj.distAlongEdge,
+      cursorX: groundPt.x,
+      cursorY: groundPt.z,
+      streetName: proj.streetName,
+    };
   }
 
   private onPointerDown = (e: PointerEvent) => {
@@ -1838,18 +847,12 @@ export class SceneManager {
     if (this.isPointerDown) {
       this.draggedDistance += Math.hypot(dx, dy);
       if (this.isRotating) {
-        this.yawGoal -= dx * 0.0055;
-        this.pitchGoal = THREE.MathUtils.clamp(this.pitchGoal + dy * 0.005, 0.36, 1.38);
+        this.cameraRig.applyDragRotate(dx, dy);
       } else {
-        if (this.followBusId && this.draggedDistance > 8) {
-          this.followBusId = null;
-          this.callbacks.onFollowCanceled?.();
+        if (this.draggedDistance > 8) {
+          this.cameraRig.cancelFollowIfActive(this.callbacks.onFollowCanceled);
         }
-        const panScale = this.distance * 0.00145;
-        const cosY = Math.cos(this.yaw);
-        const sinY = Math.sin(this.yaw);
-        this.targetGoal.x += (-dx * cosY - dy * sinY) * panScale;
-        this.targetGoal.z += (dx * sinY - dy * cosY) * panScale;
+        this.cameraRig.applyDragPan(dx, dy);
       }
       return;
     }
@@ -1898,7 +901,6 @@ export class SceneManager {
           );
         } else {
           this.updateGhostStyle();
-          // Only emit legacy desire arcs for direct stop placement (plan/edit modes use organic demand heatmap!)
           if (this.tool !== 'plan_line' && this.tool !== 'edit_line') {
             const qKey = `${Math.round(proj.snapX / 18)}_${Math.round(proj.snapY / 18)}`;
             if (this.lastHoverDesireKey !== qKey) {
@@ -1962,16 +964,13 @@ export class SceneManager {
         const hitBus = this.pickBusAtPointer();
         const nextHoveredLine =
           !hitBus && !this.hoveredStopId && groundPt
-            ? this.pickLineAtPointer(groundPt.x, groundPt.z)
+            ? this.lineLayer.pickLineAt(groundPt.x, groundPt.z, this.cameraRig.getDistance())
             : null;
-        if (nextHoveredLine !== this.hoveredLineId) {
-          this.hoveredLineId = nextHoveredLine;
-          this.updateLineHighlightMaterials();
-        }
+        this.lineLayer.setHoveredLineId(nextHoveredLine);
         this.renderer.domElement.style.cursor =
           hitBus || this.hoveredStopId || nextHoveredLine ? 'pointer' : '';
         if (nextHoveredLine) {
-          const entry = this.linePickEntries.find((l) => l.lineId === nextHoveredLine);
+          const entry = this.lineLayer.getPickEntry(nextHoveredLine);
           this.callbacks.onHoverInfo?.(
             entry
               ? `Линия ${entry.code} (${entry.name}) · клик — открыть в меню линий`
@@ -1981,10 +980,7 @@ export class SceneManager {
           this.callbacks.onHoverInfo?.(null);
         }
       } else {
-        if (this.hoveredLineId !== null) {
-          this.hoveredLineId = null;
-          this.updateLineHighlightMaterials();
-        }
+        this.lineLayer.setHoveredLineId(null);
         this.renderer.domElement.style.cursor = '';
         this.callbacks.onHoverInfo?.(null);
       }
@@ -2041,7 +1037,6 @@ export class SceneManager {
       }
     }
 
-    // Blueprint planning OR TF3 line-edit insertion mode: click existing stop OR anywhere along a road!
     if (this.tool === 'plan_line' || this.tool === 'edit_line') {
       const hitStop = this.pickStopAtPointer();
       if (hitStop) {
@@ -2052,36 +1047,10 @@ export class SceneManager {
         }
         return;
       }
-      if (groundPt && this.currentRoadGraph) {
+      if (groundPt) {
         const stopKind: StopKind = this.planMode === 'tram' ? 'tram' : 'bus';
-        const proj = projectPointToRoadGraph(
-          this.currentRoadGraph,
-          groundPt.x,
-          groundPt.z,
-          50,
-          stopKind === 'tram'
-        );
-        if (proj) {
-          const payload: RoadPlacementTarget = {
-            stopKind,
-            roadNodeId: proj.nearNodeId,
-            edgeId: proj.edgeId,
-            snapX: proj.snapX,
-            snapY: proj.snapY,
-            curbX: proj.curbX,
-            curbY: proj.curbY,
-            headingRad: proj.headingRad,
-            oppositeCurbX: proj.oppositeCurbX,
-            oppositeCurbY: proj.oppositeCurbY,
-            oppositeHeadingRad: proj.oppositeHeadingRad,
-            isOneWay: proj.isOneWay,
-            isValidStopSpot: proj.isValidStopSpot,
-            invalidReason: proj.invalidReason,
-            distAlongEdge: proj.distAlongEdge,
-            cursorX: groundPt.x,
-            cursorY: groundPt.z,
-            streetName: proj.streetName,
-          };
+        const payload = this.buildPlacementTarget(stopKind, groundPt);
+        if (payload) {
           if (this.tool === 'edit_line') {
             this.callbacks.onEditLinePickRoadStop?.(payload);
           } else {
@@ -2092,10 +1061,8 @@ export class SceneManager {
       return;
     }
 
-    const isPlacingStop =
-      this.tool === 'place_bus_stop' || this.tool === 'place_tram_stop';
+    const isPlacingStop = this.tool === 'place_bus_stop' || this.tool === 'place_tram_stop';
 
-    // In inspect mode, allow clicking ANY moving vehicle (or its badge) to inspect & follow!
     if (this.tool === 'inspect') {
       const hitBus = this.pickBusAtPointer();
       if (hitBus) {
@@ -2110,49 +1077,28 @@ export class SceneManager {
       return;
     }
 
-    if (isPlacingStop && groundPt && this.currentRoadGraph) {
+    if (isPlacingStop && groundPt) {
       const stopKind: StopKind = this.tool === 'place_tram_stop' ? 'tram' : 'bus';
-      const proj = projectPointToRoadGraph(
-        this.currentRoadGraph,
-        groundPt.x,
-        groundPt.z,
-        50,
-        stopKind === 'tram'
-      );
-      if (proj) {
-        this.callbacks.onClickRoadPlacement({
-          stopKind,
-          roadNodeId: proj.nearNodeId,
-          edgeId: proj.edgeId,
-          snapX: proj.snapX,
-          snapY: proj.snapY,
-          curbX: proj.curbX,
-          curbY: proj.curbY,
-          headingRad: proj.headingRad,
-          oppositeCurbX: proj.oppositeCurbX,
-          oppositeCurbY: proj.oppositeCurbY,
-          oppositeHeadingRad: proj.oppositeHeadingRad,
-          isOneWay: proj.isOneWay,
-          isValidStopSpot: proj.isValidStopSpot,
-          invalidReason: proj.invalidReason,
-          distAlongEdge: proj.distAlongEdge,
-          cursorX: groundPt.x,
-          cursorY: groundPt.z,
-          streetName: proj.streetName,
-        });
+      const payload = this.buildPlacementTarget(stopKind, groundPt);
+      if (payload) {
+        this.callbacks.onClickRoadPlacement(payload);
       }
       return;
     }
 
     if (this.tool === 'inspect') {
       if (groundPt) {
-        const hitLine = this.pickLineAtPointer(groundPt.x, groundPt.z);
+        const hitLine = this.lineLayer.pickLineAt(
+          groundPt.x,
+          groundPt.z,
+          this.cameraRig.getDistance()
+        );
         if (hitLine) {
           this.callbacks.onClickLine?.(hitLine);
           return;
         }
       }
-      const neighborKey = this.pickNeighborTileAtPointer();
+      const neighborKey = this.overlaysLayer.pickNeighborTile(this.raycaster);
       if (neighborKey) {
         this.callbacks.onClickUnlockTile(neighborKey);
       }
@@ -2161,19 +1107,18 @@ export class SceneManager {
 
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
-    const factor = e.deltaY > 0 ? 1.12 : 0.89;
-    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 110, 1750);
+    this.cameraRig.applyWheel(e.deltaY);
   };
 
   private onContextMenu = (e: MouseEvent) => e.preventDefault();
 
   private onKeyDown = (e: KeyboardEvent) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-    this.keysPressed.add(e.code);
+    this.cameraRig.onKeyDown(e.code);
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
-    this.keysPressed.delete(e.code);
+    this.cameraRig.onKeyUp(e.code);
   };
 
   private onResize = () => {
@@ -2196,85 +1141,6 @@ export class SceneManager {
     window.addEventListener('resize', this.onResize);
   }
 
-  private updateCamera(dt: number): void {
-    const panSpeed = this.distance * 0.9 * dt;
-    const forwardX = -Math.sin(this.yaw);
-    const forwardZ = -Math.cos(this.yaw);
-    const rightX = Math.cos(this.yaw);
-    const rightZ = -Math.sin(this.yaw);
-
-    const manualPan =
-      this.keysPressed.has('KeyW') ||
-      this.keysPressed.has('ArrowUp') ||
-      this.keysPressed.has('KeyS') ||
-      this.keysPressed.has('ArrowDown') ||
-      this.keysPressed.has('KeyA') ||
-      this.keysPressed.has('ArrowLeft') ||
-      this.keysPressed.has('KeyD') ||
-      this.keysPressed.has('ArrowRight');
-
-    if (manualPan && this.followBusId) {
-      this.followBusId = null;
-      this.callbacks.onFollowCanceled?.();
-    }
-
-    if (this.keysPressed.has('KeyW') || this.keysPressed.has('ArrowUp')) {
-      this.targetGoal.x += forwardX * panSpeed;
-      this.targetGoal.z += forwardZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyS') || this.keysPressed.has('ArrowDown')) {
-      this.targetGoal.x -= forwardX * panSpeed;
-      this.targetGoal.z -= forwardZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyA') || this.keysPressed.has('ArrowLeft')) {
-      this.targetGoal.x -= rightX * panSpeed;
-      this.targetGoal.z -= rightZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyD') || this.keysPressed.has('ArrowRight')) {
-      this.targetGoal.x += rightX * panSpeed;
-      this.targetGoal.z += rightZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyQ')) this.yawGoal -= 1.2 * dt;
-    if (this.keysPressed.has('KeyE')) this.yawGoal += 1.2 * dt;
-
-    // Smooth camera follow tracking for selected vehicle
-    if (this.followBusId) {
-      const followed = this.busModels.get(this.followBusId);
-      if (followed) {
-        this.targetGoal.set(followed.x, 0, followed.z);
-      } else {
-        this.followBusId = null;
-        this.callbacks.onFollowCanceled?.();
-      }
-    }
-
-    const damp = 1 - Math.exp(-10 * dt);
-    this.target.lerp(this.targetGoal, damp);
-    this.yaw += (this.yawGoal - this.yaw) * damp;
-    this.pitch += (this.pitchGoal - this.pitch) * damp;
-    this.distance += (this.distanceGoal - this.distance) * damp;
-
-    const horiz = Math.cos(this.pitch) * this.distance;
-    const camY = Math.sin(this.pitch) * this.distance;
-    this.camera.position.set(
-      this.target.x + Math.sin(this.yaw) * horiz,
-      camY,
-      this.target.z + Math.cos(this.yaw) * horiz
-    );
-    this.camera.lookAt(this.target);
-
-    for (const tile of this.tileHandles.values()) {
-      tile.updateLOD(this.distance, this.target.x, this.target.z);
-    }
-
-    // Re-scale parallel multi-line ribbons cleanly when crossing a zoom LOD band
-    const nextBand = getZoomBand(this.distance);
-    if (nextBand !== this.currentZoomBand) {
-      this.currentZoomBand = nextBand;
-      this.syncTransitLines(this.currentLines, true);
-    }
-  }
-
   private loop = () => {
     if (this.disposed) return;
     this.rafId = requestAnimationFrame(this.loop);
@@ -2284,10 +1150,26 @@ export class SceneManager {
     this.lastFrameMs = now;
     this.elapsedSec += dt;
 
-    this.updateCamera(dt);
+    const { zoomBandChanged, zoomBand } = this.cameraRig.update(
+      dt,
+      (busId) => {
+        const b = this.busModels.get(busId);
+        return b ? { x: b.x, z: b.z } : null;
+      },
+      this.callbacks.onFollowCanceled
+    );
+
+    const camDist = this.cameraRig.getDistance();
+    for (const tile of this.tileHandles.values()) {
+      tile.updateLOD(camDist, this.cameraRig.target.x, this.cameraRig.target.z);
+    }
+    if (zoomBandChanged) {
+      this.lineLayer.sync(this.currentRoadGraph, this.currentLines, zoomBand, true);
+    }
+
     this.updateStops60Fps();
     this.updateBuses60Fps(dt);
-    this.updateFloatingPopups(dt);
+    this.popupLayer.update(dt, camDist);
     this.renderer.render(this.scene, this.camera);
   };
 
@@ -2309,17 +1191,9 @@ export class SceneManager {
     for (const s of this.stopModels.values()) s.dispose();
     this.latestStops.clear();
     for (const b of this.busModels.values()) b.dispose();
-    for (const n of this.neighborEntries.values()) n.dispose();
-    for (const d of this.lineDisposables) d();
-    for (const d of this.desireDisposables) d();
-    for (const d of this.eventsDisposables) d();
-    for (const d of this.candidateDisposables) d();
-    for (const p of this.floatingPopups) {
-      p.tex.dispose();
-      p.mat.dispose();
-    }
-    this.floatingPopups = [];
-    this.heatmapHandle?.dispose();
+    this.lineLayer.dispose();
+    this.popupLayer.dispose();
+    this.overlaysLayer.dispose();
     this.blueprintHandle?.dispose();
     this.lineLoadHandle?.dispose();
     this.debugGraphHandle?.dispose();

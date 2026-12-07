@@ -61,6 +61,28 @@ function buildingCentroidAndArea(points: Vec2[]): { cx: number; cy: number; area
   return { cx: sx / n, cy: sy / n, area: Math.abs(twiceArea) * 0.5 };
 }
 
+function accumulateBuildingDemographics(
+  bldg: { heightMeters: number; kind: string },
+  area: number,
+  acc: { residents: number; jobs: number }
+): void {
+  const floors = Math.max(1, Math.min(35, Math.round(bldg.heightMeters / 3.4)));
+  const floorArea = Math.min(18000, area * floors);
+
+  if (bldg.kind === 'residential') {
+    acc.residents += floorArea / 36;
+  } else if (bldg.kind === 'commercial') {
+    acc.jobs += (floorArea * 0.85) / 28;
+    acc.residents += (floorArea * 0.12) / 40;
+  } else if (bldg.kind === 'civic') {
+    acc.jobs += (floorArea * 0.65) / 32;
+  } else {
+    // Generic urban European/Asian mixed-use block (housing upper floors + ground-floor shops)
+    acc.residents += (floorArea * 0.55) / 38;
+    acc.jobs += (floorArea * 0.35) / 34;
+  }
+}
+
 /**
  * Estimates residents, jobs/workplaces, and POI counts within a stop's 280m walking catchment
  * directly from real OSM building floor areas and POIs so players understand WHY people ride here.
@@ -71,8 +93,7 @@ export function computeStopCatchmentStats(
   y: number,
   radiusMeters = STOP_CATCHMENT_RADIUS_M
 ): StopCatchmentSummary {
-  let residents = 0;
-  let jobs = 0;
+  const totals = { residents: 0, jobs: 0 };
   const r2 = radiusMeters * radiusMeters;
 
   for (const tile of Object.values(state.tiles)) {
@@ -92,22 +113,7 @@ export function computeStopCatchmentStats(
       const dx = cx - x;
       const dy = cy - y;
       if (dx * dx + dy * dy > r2) continue;
-
-      const floors = Math.max(1, Math.min(35, Math.round(bldg.heightMeters / 3.4)));
-      const floorArea = Math.min(18000, area * floors);
-
-      if (bldg.kind === 'residential') {
-        residents += floorArea / 36;
-      } else if (bldg.kind === 'commercial') {
-        jobs += (floorArea * 0.85) / 28;
-        residents += (floorArea * 0.12) / 40;
-      } else if (bldg.kind === 'civic') {
-        jobs += (floorArea * 0.65) / 32;
-      } else {
-        // Generic urban European/Asian mixed-use block (housing upper floors + ground-floor shops)
-        residents += (floorArea * 0.55) / 38;
-        jobs += (floorArea * 0.35) / 34;
-      }
+      accumulateBuildingDemographics(bldg, area, totals);
     }
   }
 
@@ -143,8 +149,8 @@ export function computeStopCatchmentStats(
     .sort((a, b) => b.count - a.count);
 
   return {
-    estimatedResidents: Math.round(residents),
-    estimatedJobs: Math.round(jobs),
+    estimatedResidents: Math.round(totals.residents),
+    estimatedJobs: Math.round(totals.jobs),
     poiCount,
     poiCountsByKind,
   };
@@ -589,8 +595,7 @@ export function computeLineDetailedAnalytics(
   );
 
   // Deduplicated union of residents, jobs & POIs within 280m of any stop on this line
-  let totalCatchmentResidents = 0;
-  let totalCatchmentJobs = 0;
+  const lineCatchment = { residents: 0, jobs: 0 };
   let totalCatchmentPois = 0;
   if (lineStopObjs.length > 0) {
     const r2 = STOP_CATCHMENT_RADIUS_M * STOP_CATCHMENT_RADIUS_M;
@@ -605,19 +610,7 @@ export function computeLineDetailedAnalytics(
           return dx * dx + dy * dy <= r2;
         });
         if (!inside) continue;
-        const floors = Math.max(1, Math.min(35, Math.round(bldg.heightMeters / 3.4)));
-        const floorArea = Math.min(18000, area * floors);
-        if (bldg.kind === 'residential') {
-          totalCatchmentResidents += floorArea / 36;
-        } else if (bldg.kind === 'commercial') {
-          totalCatchmentJobs += (floorArea * 0.85) / 28;
-          totalCatchmentResidents += (floorArea * 0.12) / 40;
-        } else if (bldg.kind === 'civic') {
-          totalCatchmentJobs += (floorArea * 0.65) / 32;
-        } else {
-          totalCatchmentResidents += (floorArea * 0.55) / 38;
-          totalCatchmentJobs += (floorArea * 0.35) / 34;
-        }
+        accumulateBuildingDemographics(bldg, area, lineCatchment);
       }
       for (const poi of tile.pois) {
         const inside = lineStopObjs.some((st) => {
@@ -663,8 +656,8 @@ export function computeLineDetailedAnalytics(
     totalAccessPct,
     transferLineCodes: Array.from(transferLineCodesSet),
     topNearbyPois,
-    totalCatchmentResidents: Math.round(totalCatchmentResidents),
-    totalCatchmentJobs: Math.round(totalCatchmentJobs),
+    totalCatchmentResidents: Math.round(lineCatchment.residents),
+    totalCatchmentJobs: Math.round(lineCatchment.jobs),
     totalCatchmentPois,
   };
 }

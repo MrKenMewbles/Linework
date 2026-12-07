@@ -8,6 +8,7 @@ import {
   type TransitMode,
 } from '../../core';
 import { InfoTip, ModeGlyph } from './InfoTip';
+import { fmtEuro } from '../utils/format';
 
 interface VehicleShopModalProps {
   open: boolean;
@@ -19,10 +20,6 @@ interface VehicleShopModalProps {
   onSelectLine: (id: string) => void;
   onCreateLine: (mode: TransitMode) => Promise<void>;
   onBuyVehicle: (modelId: BusModelId, lineId: string) => void;
-}
-
-function fmtEuro(cents: number): string {
-  return `€${Math.round(cents / 100).toLocaleString('ru-RU')}`;
 }
 
 /**

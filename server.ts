@@ -143,77 +143,6 @@ async function fetchVectorTilePbf(z: number, x: number, y: number): Promise<Buff
   }
 }
 
-function buildOverpassQuery(south: number, west: number, north: number, east: number): string {
-  const bbox = `${south},${west},${north},${east}`;
-  return `
-[out:json][timeout:18];
-(
-  way["highway"~"^(trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|residential|unclassified|living_street|pedestrian)$"](${bbox});
-  way["building"](${bbox});
-  relation["building"](${bbox});
-  way["natural"="water"](${bbox});
-  way["waterway"="riverbank"](${bbox});
-  way["leisure"="park"](${bbox});
-  relation["leisure"="park"](${bbox});
-  node["public_transport"~"^(station|stop_position)$"](${bbox});
-  node["amenity"~"^(hospital|university|school|theatre|cinema)$"](${bbox});
-);
-out body;
->;
-out skel qt;
-`.trim();
-}
-
-interface OsmPayload {
-  elements?: unknown[];
-}
-
-async function fetchFromOverpass(
-  south: number,
-  west: number,
-  north: number,
-  east: number
-): Promise<OsmPayload> {
-  const query = buildOverpassQuery(south, west, north, east);
-  let lastError: Error | null = null;
-
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-          'User-Agent': USER_AGENT,
-          Accept: 'application/json',
-        },
-        body: `data=${encodeURIComponent(query)}`,
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (!response.ok) {
-        lastError = new Error(`Overpass ${endpoint} HTTP ${response.status}`);
-        continue;
-      }
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('json')) {
-        lastError = new Error(`Overpass ${endpoint} non-JSON`);
-        continue;
-      }
-      const json = (await response.json()) as OsmPayload;
-      if (json && Array.isArray(json.elements) && json.elements.length > 20) {
-        return json;
-      }
-    } catch (err) {
-      clearTimeout(timeoutId);
-      lastError = err instanceof Error ? err : new Error(String(err));
-    }
-  }
-
-  throw lastError ?? new Error('All Overpass endpoints failed');
-}
-
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -266,36 +195,6 @@ async function startServer() {
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Tile fetch failed';
       res.status(502).json({ error: 'Vector tile provider unavailable', detail });
-    }
-  });
-
-  // Secondary Overpass OSM JSON proxy (fallback when MVT is unreachable)
-  app.get('/api/osm/city', async (req, res) => {
-    const south = Number(req.query.south);
-    const west = Number(req.query.west);
-    const north = Number(req.query.north);
-    const east = Number(req.query.east);
-
-    const bboxError = validateBbox(south, west, north, east, 0.05, 0.08);
-    if (bboxError) {
-      res.status(400).json({ error: bboxError });
-      return;
-    }
-
-    const cacheKey = `${south.toFixed(4)}_${west.toFixed(4)}_${north.toFixed(4)}_${east.toFixed(4)}`;
-    const cached = osmCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      res.json({ source: 'cache', payload: cached.data });
-      return;
-    }
-
-    try {
-      const data = await fetchFromOverpass(south, west, north, east);
-      setBoundedCache(osmCache, cacheKey, { timestamp: Date.now(), data });
-      res.json({ source: 'overpass', payload: data });
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : 'Unknown OSM error';
-      res.status(502).json({ error: 'OpenStreetMap Overpass unavailable', detail });
     }
   });
 
@@ -509,6 +408,21 @@ out center 650;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[Linework] MVT & Transit Server listening on http://localhost:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Linework] Received ${signal}, shutting down cleanly...`);
+    roomManager.dispose();
+    wss.close();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

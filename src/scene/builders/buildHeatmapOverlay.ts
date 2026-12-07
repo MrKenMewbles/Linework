@@ -28,6 +28,26 @@ interface ColorStop {
   a: number;
 }
 
+interface OverlayBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  worldW: number;
+  worldH: number;
+}
+
+interface GaussianGridContext {
+  res: number;
+  pxPerMeterX: number;
+  pxPerMeterY: number;
+  wtGrid: Float32Array;
+  splatCells: <T extends { x: number; y: number }>(
+    cells: T[],
+    onSample: (cell: T, idx: number, k: number) => void
+  ) => void;
+}
+
 function sampleRamp(ramp: ColorStop[], t: number): [number, number, number, number] {
   const clamped = Math.max(0, Math.min(1, t));
   for (let i = 0; i < ramp.length - 1; i++) {
@@ -72,6 +92,182 @@ const DESIRE_RAMP: ColorStop[] = [
   { t: 1.0, r: 255, g: 75, b: 110, a: 235 },
 ];
 
+function computeCellsBounds(cells: ReadonlyArray<{ x: number; y: number }>, pad: number): OverlayBounds {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const c of cells) {
+    if (c.x < minX) minX = c.x;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.y > maxY) maxY = c.y;
+  }
+  minX -= pad;
+  maxX += pad;
+  minY -= pad;
+  maxY += pad;
+  return {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    worldW: Math.max(400, maxX - minX),
+    worldH: Math.max(400, maxY - minY),
+  };
+}
+
+function createGaussianGrid(
+  bounds: OverlayBounds,
+  res: number,
+  sigmaMeters: number,
+  radiusScale: number
+): GaussianGridContext {
+  const wtGrid = new Float32Array(res * res);
+  const radiusMeters = sigmaMeters * radiusScale;
+  const radiusSq = radiusMeters * radiusMeters;
+  const invTwoSigma2 = 1 / (2 * sigmaMeters * sigmaMeters);
+  const pxPerMeterX = (res - 1) / bounds.worldW;
+  const pxPerMeterY = (res - 1) / bounds.worldH;
+  const rx = Math.ceil(radiusMeters * pxPerMeterX);
+  const ry = Math.ceil(radiusMeters * pxPerMeterY);
+
+  const splatCells = <T extends { x: number; y: number }>(
+    cells: T[],
+    onSample: (cell: T, idx: number, k: number) => void
+  ): void => {
+    for (const cell of cells) {
+      const cx = Math.round((cell.x - bounds.minX) * pxPerMeterX);
+      const cy = Math.round((cell.y - bounds.minY) * pxPerMeterY);
+      const x0 = Math.max(0, cx - rx);
+      const x1 = Math.min(res - 1, cx + rx);
+      const y0 = Math.max(0, cy - ry);
+      const y1 = Math.min(res - 1, cy + ry);
+
+      for (let gy = y0; gy <= y1; gy++) {
+        const wy = bounds.minY + gy / pxPerMeterY;
+        const dy = wy - cell.y;
+        const dy2 = dy * dy;
+        const row = gy * res;
+        for (let gx = x0; gx <= x1; gx++) {
+          const wx = bounds.minX + gx / pxPerMeterX;
+          const dx = wx - cell.x;
+          const d2 = dx * dx + dy2;
+          if (d2 > radiusSq) continue;
+          const k = Math.exp(-d2 * invTwoSigma2);
+          const idx = row + gx;
+          onSample(cell, idx, k);
+          wtGrid[idx] += k;
+        }
+      }
+    }
+  };
+
+  return { res, pxPerMeterX, pxPerMeterY, wtGrid, splatCells };
+}
+
+function rasterizeAndUpscaleField(
+  res: number,
+  outSize: number,
+  writePixel: (idx: number, data: Uint8ClampedArray, offset: number) => void
+): { outCanvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+  const fieldCanvas = document.createElement('canvas');
+  fieldCanvas.width = res;
+  fieldCanvas.height = res;
+  const fCtx = fieldCanvas.getContext('2d')!;
+  const imgData = fCtx.createImageData(res, res);
+  const data = imgData.data;
+
+  const total = res * res;
+  for (let i = 0; i < total; i++) {
+    writePixel(i, data, i * 4);
+  }
+  fCtx.putImageData(imgData, 0, 0);
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = outSize;
+  outCanvas.height = outSize;
+  const ctx = outCanvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(fieldCanvas, 0, 0, outSize, outSize);
+  return { outCanvas, ctx };
+}
+
+function strokeHighlightedRoads(
+  ctx: CanvasRenderingContext2D,
+  roadGraph: RoadGraph | null,
+  bounds: OverlayBounds,
+  grid: GaussianGridContext,
+  outSize: number,
+  majorWidth: number,
+  minorWidth: number,
+  resolveStrokeStyle: (idx: number) => string | null
+): void {
+  if (!roadGraph) return;
+  const sx = outSize / bounds.worldW;
+  const sy = outSize / bounds.worldH;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  for (const edge of Object.values(roadGraph.edges)) {
+    if (edge.points.length < 2) continue;
+    const mid = edge.points[Math.floor(edge.points.length * 0.5)];
+    const gx = Math.round((mid.x - bounds.minX) * grid.pxPerMeterX);
+    const gy = Math.round((mid.y - bounds.minY) * grid.pxPerMeterY);
+    if (gx < 0 || gx >= grid.res || gy < 0 || gy >= grid.res) continue;
+
+    const strokeStyle = resolveStrokeStyle(gy * grid.res + gx);
+    if (!strokeStyle) continue;
+
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth =
+      edge.roadClass === 'primary' || edge.roadClass === 'secondary' ? majorWidth : minorWidth;
+    ctx.beginPath();
+    for (let k = 0; k < edge.points.length; k++) {
+      const px = (edge.points[k].x - bounds.minX) * sx;
+      const py = (edge.points[k].y - bounds.minY) * sy;
+      if (k === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  }
+}
+
+function createOverlayPlane(
+  canvas: HTMLCanvasElement,
+  bounds: OverlayBounds,
+  yPos: number,
+  opacity: number,
+  renderOrder: number,
+  maxAnisotropy: number,
+  group: THREE.Group,
+  disposables: Array<() => void>
+): void {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+
+  const geo = new THREE.PlaneGeometry(bounds.worldW, bounds.worldH);
+  geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    opacity,
+    depthWrite: false,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set((bounds.minX + bounds.maxX) * 0.5, yPos, (bounds.minY + bounds.maxY) * 0.5);
+  mesh.renderOrder = renderOrder;
+  group.add(mesh);
+  disposables.push(() => {
+    geo.dispose();
+    mat.dispose();
+    tex.dispose();
+  });
+}
+
 /**
  * Renders a smooth organic Gaussian field + street-corridor highlight canvas for
  * Potential, Coverage, and Accessibility maps — completely replacing blocky square tiles.
@@ -89,110 +285,51 @@ export function buildOrganicOverlayHeatmap(
     return { group, dispose: () => {} };
   }
 
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const a of analytics) {
-    if (a.x < minX) minX = a.x;
-    if (a.x > maxX) maxX = a.x;
-    if (a.y < minY) minY = a.y;
-    if (a.y > maxY) maxY = a.y;
-  }
-
-  const pad = 240;
-  minX -= pad;
-  maxX += pad;
-  minY -= pad;
-  maxY += pad;
-
-  const worldW = Math.max(400, maxX - minX);
-  const worldH = Math.max(400, maxY - minY);
+  const bounds = computeCellsBounds(analytics, 240);
   const res = 224;
+  const grid = createGaussianGrid(bounds, res, mode === 'coverage' ? 115 : 138, 2.15);
 
-  // Scalar grid interpolation using smooth radial Gaussian weights (zero square artifacts)
   const valGrid = new Float32Array(res * res);
-  const wtGrid = new Float32Array(res * res);
   const covR = new Float32Array(res * res);
   const covG = new Float32Array(res * res);
   const covB = new Float32Array(res * res);
   const covA = new Float32Array(res * res);
 
-  const sigmaMeters = mode === 'coverage' ? 115 : 138;
-  const radiusMeters = sigmaMeters * 2.15;
-  const invTwoSigma2 = 1 / (2 * sigmaMeters * sigmaMeters);
-
-  const pxPerMeterX = (res - 1) / worldW;
-  const pxPerMeterY = (res - 1) / worldH;
-  const rx = Math.ceil(radiusMeters * pxPerMeterX);
-  const ry = Math.ceil(radiusMeters * pxPerMeterY);
-
-  for (const cell of analytics) {
-    const cx = Math.round((cell.x - minX) * pxPerMeterX);
-    const cy = Math.round((cell.y - minY) * pxPerMeterY);
-    const x0 = Math.max(0, cx - rx);
-    const x1 = Math.min(res - 1, cx + rx);
-    const y0 = Math.max(0, cy - ry);
-    const y1 = Math.min(res - 1, cy + ry);
-
-    for (let gy = y0; gy <= y1; gy++) {
-      const wy = minY + gy / pxPerMeterY;
-      const dy = wy - cell.y;
-      const dy2 = dy * dy;
-      const row = gy * res;
-      for (let gx = x0; gx <= x1; gx++) {
-        const wx = minX + gx / pxPerMeterX;
-        const dx = wx - cell.x;
-        const d2 = dx * dx + dy2;
-        if (d2 > radiusMeters * radiusMeters) continue;
-        const k = Math.exp(-d2 * invTwoSigma2);
-        const idx = row + gx;
-
-        if (mode === 'coverage') {
-          let r = 225;
-          let g = 29;
-          let b = 72;
-          let a = 155;
-          if (cell.coverageStatus === 'served') {
-            r = 16;
-            g = 185;
-            b = 129;
-            a = 175;
-          } else if (cell.coverageStatus === 'unserved_stop') {
-            r = 245;
-            g = 158;
-            b = 11;
-            a = 165;
-          }
-          covR[idx] += r * k;
-          covG[idx] += g * k;
-          covB[idx] += b * k;
-          covA[idx] += a * k;
-          wtGrid[idx] += k;
-        } else {
-          const scalar =
-            mode === 'potential'
-              ? cell.potentialScore
-              : Math.min(1, Math.max(0, cell.accessibilityPct / 100));
-          valGrid[idx] += scalar * k;
-          wtGrid[idx] += k;
-        }
+  grid.splatCells(analytics, (cell, idx, k) => {
+    if (mode === 'coverage') {
+      let r = 225;
+      let g = 29;
+      let b = 72;
+      let a = 155;
+      if (cell.coverageStatus === 'served') {
+        r = 16;
+        g = 185;
+        b = 129;
+        a = 175;
+      } else if (cell.coverageStatus === 'unserved_stop') {
+        r = 245;
+        g = 158;
+        b = 11;
+        a = 165;
       }
+      covR[idx] += r * k;
+      covG[idx] += g * k;
+      covB[idx] += b * k;
+      covA[idx] += a * k;
+    } else {
+      const scalar =
+        mode === 'potential'
+          ? cell.potentialScore
+          : Math.min(1, Math.max(0, cell.accessibilityPct / 100));
+      valGrid[idx] += scalar * k;
     }
-  }
+  });
 
-  const fieldCanvas = document.createElement('canvas');
-  fieldCanvas.width = res;
-  fieldCanvas.height = res;
-  const fCtx = fieldCanvas.getContext('2d')!;
-  const imgData = fCtx.createImageData(res, res);
-  const data = imgData.data;
-
-  for (let i = 0; i < res * res; i++) {
-    const w = wtGrid[i];
-    if (w < 0.04) continue;
+  const outSize = 512;
+  const { outCanvas, ctx } = rasterizeAndUpscaleField(res, outSize, (i, data, o) => {
+    const w = grid.wtGrid[i];
+    if (w < 0.04) return;
     const edgeFade = Math.min(1, w / 0.55);
-    const o = i * 4;
 
     if (mode === 'coverage') {
       data[o] = Math.round(covR[i] / w);
@@ -203,7 +340,6 @@ export function buildOrganicOverlayHeatmap(
       const avg = valGrid[i] / w;
       const ramp = mode === 'potential' ? POTENTIAL_RAMP : ACCESSIBILITY_RAMP;
       const [r, g, b, a] = sampleRamp(ramp, avg);
-      // Add subtle smooth contour isolines at 0.35 / 0.62 / 0.82 so gradients read like a topographic map
       const isoBoost =
         Math.abs(avg - 0.62) < 0.016 || Math.abs(avg - 0.82) < 0.016 ? 26 : 0;
       data[o] = Math.min(255, r + isoBoost);
@@ -211,77 +347,21 @@ export function buildOrganicOverlayHeatmap(
       data[o + 2] = Math.min(255, b + isoBoost);
       data[o + 3] = Math.round(a * edgeFade);
     }
-  }
-  fCtx.putImageData(imgData, 0, 0);
+  });
 
-  // Upscale smoothly to 512x512 and paint glowing demand corridors directly along real streets!
-  const outSize = 512;
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = outSize;
-  outCanvas.height = outSize;
-  const ctx = outCanvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(fieldCanvas, 0, 0, outSize, outSize);
-
-  // Street-aware demand highlight: illuminate roads passing through high-potential corridors
-  if (roadGraph && mode === 'potential') {
-    const sx = outSize / worldW;
-    const sy = outSize / worldH;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    for (const edge of Object.values(roadGraph.edges)) {
-      if (edge.points.length < 2) continue;
-      const mid = edge.points[Math.floor(edge.points.length * 0.5)];
-      const gx = Math.round((mid.x - minX) * pxPerMeterX);
-      const gy = Math.round((mid.y - minY) * pxPerMeterY);
-      if (gx < 0 || gx >= res || gy < 0 || gy >= res) continue;
-      const idx = gy * res + gx;
-      const w = wtGrid[idx];
-      if (w < 0.1) continue;
+  if (mode === 'potential') {
+    strokeHighlightedRoads(ctx, roadGraph, bounds, grid, outSize, 4.2, 2.6, (idx) => {
+      const w = grid.wtGrid[idx];
+      if (w < 0.1) return null;
       const score = valGrid[idx] / w;
-      if (score < 0.34) continue;
-
+      if (score < 0.34) return null;
       const [r, g, b] = sampleRamp(POTENTIAL_RAMP, Math.min(1, score + 0.14));
       const alpha = Math.min(0.88, 0.24 + (score - 0.34) * 0.95);
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(2)})`;
-      ctx.lineWidth = edge.roadClass === 'primary' || edge.roadClass === 'secondary' ? 4.2 : 2.6;
-
-      ctx.beginPath();
-      for (let k = 0; k < edge.points.length; k++) {
-        const px = (edge.points[k].x - minX) * sx;
-        const py = (edge.points[k].y - minY) * sy;
-        if (k === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.stroke();
-    }
+      return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(2)})`;
+    });
   }
 
-  const tex = new THREE.CanvasTexture(outCanvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = maxAnisotropy;
-  tex.needsUpdate = true;
-
-  const planeGeo = new THREE.PlaneGeometry(worldW, worldH);
-  planeGeo.rotateX(-Math.PI / 2);
-  const planeMat = new THREE.MeshBasicMaterial({
-    map: tex,
-    transparent: true,
-    opacity: 0.72,
-    depthWrite: false,
-  });
-  const mesh = new THREE.Mesh(planeGeo, planeMat);
-  mesh.position.set((minX + maxX) * 0.5, 0.26, (minY + maxY) * 0.5);
-  mesh.renderOrder = 3;
-  group.add(mesh);
-
-  disposables.push(() => {
-    planeGeo.dispose();
-    planeMat.dispose();
-    tex.dispose();
-  });
+  createOverlayPlane(outCanvas, bounds, 0.26, 0.72, 3, maxAnisotropy, group, disposables);
 
   return {
     group,
@@ -293,7 +373,7 @@ export function buildOrganicOverlayHeatmap(
 
 /**
  * Renders the live Blueprint Line Planning 3D visualization:
- *  - Organic cumulative destination-demand heatmap from the planned stops (green = covered by plan, amber/red = high desired destinations)
+ *  - Organic cumulative destination-demand heatmap from the planned stops
  *  - Numbered 3D translucent draft stations + 280m walking catchment rings
  *  - Glowing planned road-snapped route ribbons between consecutive stops
  *  - Floating per-segment passenger forecast badges ("~260 пас/д") right above each planned leg
@@ -317,83 +397,28 @@ export function buildBlueprintPreviewGroup(
 
   // 1. Smooth organic cumulative destination-demand heatmap from the planned stops
   if (forecast && forecast.cells.length > 0) {
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const c of forecast.cells) {
-      if (c.x < minX) minX = c.x;
-      if (c.x > maxX) maxX = c.x;
-      if (c.y < minY) minY = c.y;
-      if (c.y > maxY) maxY = c.y;
-    }
-    const pad = 220;
-    minX -= pad;
-    maxX += pad;
-    minY -= pad;
-    maxY += pad;
-
-    const worldW = Math.max(400, maxX - minX);
-    const worldH = Math.max(400, maxY - minY);
+    const bounds = computeCellsBounds(forecast.cells, 220);
     const res = 200;
+    const grid = createGaussianGrid(bounds, res, 132, 2.1);
     const desireGrid = new Float32Array(res * res);
     const coverGrid = new Float32Array(res * res);
-    const wtGrid = new Float32Array(res * res);
 
-    const sigma = 132;
-    const rad = sigma * 2.1;
-    const inv2s2 = 1 / (2 * sigma * sigma);
-    const pxX = (res - 1) / worldW;
-    const pxY = (res - 1) / worldH;
-    const rx = Math.ceil(rad * pxX);
-    const ry = Math.ceil(rad * pxY);
-
-    for (const c of forecast.cells) {
-      const cx = Math.round((c.x - minX) * pxX);
-      const cy = Math.round((c.y - minY) * pxY);
-      const x0 = Math.max(0, cx - rx);
-      const x1 = Math.min(res - 1, cx + rx);
-      const y0 = Math.max(0, cy - ry);
-      const y1 = Math.min(res - 1, cy + ry);
-
-      for (let gy = y0; gy <= y1; gy++) {
-        const wy = minY + gy / pxY;
-        const dy = wy - c.y;
-        const dy2 = dy * dy;
-        const row = gy * res;
-        for (let gx = x0; gx <= x1; gx++) {
-          const wx = minX + gx / pxX;
-          const dx = wx - c.x;
-          const d2 = dx * dx + dy2;
-          if (d2 > rad * rad) continue;
-          const k = Math.exp(-d2 * inv2s2);
-          const idx = row + gx;
-          if (c.coveredByPlan) {
-            coverGrid[idx] += k;
-          } else {
-            desireGrid[idx] += c.desireScore * k;
-          }
-          wtGrid[idx] += k;
-        }
+    grid.splatCells(forecast.cells, (c, idx, k) => {
+      if (c.coveredByPlan) {
+        coverGrid[idx] += k;
+      } else {
+        desireGrid[idx] += c.desireScore * k;
       }
-    }
+    });
 
-    const fCanvas = document.createElement('canvas');
-    fCanvas.width = res;
-    fCanvas.height = res;
-    const fCtx = fCanvas.getContext('2d')!;
-    const imgData = fCtx.createImageData(res, res);
-    const data = imgData.data;
-
-    for (let i = 0; i < res * res; i++) {
-      const w = wtGrid[i];
-      if (w < 0.05) continue;
+    const outSize = 512;
+    const { outCanvas, ctx } = rasterizeAndUpscaleField(res, outSize, (i, data, o) => {
+      const w = grid.wtGrid[i];
+      if (w < 0.05) return;
       const edgeFade = Math.min(1, w / 0.5);
       const covRatio = coverGrid[i] / w;
-      const o = i * 4;
 
       if (covRatio > 0.45) {
-        // Already covered by planned stops -> crisp soft emerald tint
         data[o] = 16;
         data[o + 1] = 185;
         data[o + 2] = 129;
@@ -406,71 +431,18 @@ export function buildBlueprintPreviewGroup(
         data[o + 2] = b;
         data[o + 3] = Math.round(a * edgeFade);
       }
-    }
-    fCtx.putImageData(imgData, 0, 0);
-
-    const outSize = 512;
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = outSize;
-    outCanvas.height = outSize;
-    const ctx = outCanvas.getContext('2d')!;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(fCanvas, 0, 0, outSize, outSize);
-
-    // Highlight roads leading through high-desire destination streets
-    if (roadGraph) {
-      const sx = outSize / worldW;
-      const sy = outSize / worldH;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      for (const edge of Object.values(roadGraph.edges)) {
-        if (edge.points.length < 2) continue;
-        const mid = edge.points[Math.floor(edge.points.length * 0.5)];
-        const gx = Math.round((mid.x - minX) * pxX);
-        const gy = Math.round((mid.y - minY) * pxY);
-        if (gx < 0 || gx >= res || gy < 0 || gy >= res) continue;
-        const idx = gy * res + gx;
-        const w = wtGrid[idx];
-        if (w < 0.1 || coverGrid[idx] / w > 0.45) continue;
-        const score = desireGrid[idx] / Math.max(0.01, w - coverGrid[idx]);
-        if (score < 0.42) continue;
-        const [r, g, b] = sampleRamp(DESIRE_RAMP, Math.min(1, score + 0.15));
-        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.85, 0.3 + score * 0.6).toFixed(2)})`;
-        ctx.lineWidth = edge.roadClass === 'primary' || edge.roadClass === 'secondary' ? 4.0 : 2.4;
-        ctx.beginPath();
-        for (let k = 0; k < edge.points.length; k++) {
-          const px = (edge.points[k].x - minX) * sx;
-          const py = (edge.points[k].y - minY) * sy;
-          if (k === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-      }
-    }
-
-    const tex = new THREE.CanvasTexture(outCanvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = maxAnisotropy;
-    tex.needsUpdate = true;
-
-    const pGeo = new THREE.PlaneGeometry(worldW, worldH);
-    pGeo.rotateX(-Math.PI / 2);
-    const pMat = new THREE.MeshBasicMaterial({
-      map: tex,
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
     });
-    const pMesh = new THREE.Mesh(pGeo, pMat);
-    pMesh.position.set((minX + maxX) * 0.5, 0.3, (minY + maxY) * 0.5);
-    pMesh.renderOrder = 4;
-    group.add(pMesh);
-    disposables.push(() => {
-      pGeo.dispose();
-      pMat.dispose();
-      tex.dispose();
+
+    strokeHighlightedRoads(ctx, roadGraph, bounds, grid, outSize, 4.0, 2.4, (idx) => {
+      const w = grid.wtGrid[idx];
+      if (w < 0.1 || coverGrid[idx] / w > 0.45) return null;
+      const score = desireGrid[idx] / Math.max(0.01, w - coverGrid[idx]);
+      if (score < 0.42) return null;
+      const [r, g, b] = sampleRamp(DESIRE_RAMP, Math.min(1, score + 0.15));
+      return `rgba(${r}, ${g}, ${b}, ${Math.min(0.85, 0.3 + score * 0.6).toFixed(2)})`;
     });
+
+    createOverlayPlane(outCanvas, bounds, 0.3, 0.78, 4, maxAnisotropy, group, disposables);
   }
 
   // 2. Planned road-snapped route ribbons + per-segment passenger forecast badges
@@ -494,8 +466,7 @@ export function buildBlueprintPreviewGroup(
         });
       }
 
-      // Compute midpoint along polyline for the floating forecast badge
-      let halfDist = leg.lengthMeters * 0.5;
+      const halfDist = leg.lengthMeters * 0.5;
       let midX = (leg.fromX + leg.toX) * 0.5;
       let midY = (leg.fromY + leg.toY) * 0.5;
       let acc = 0;
@@ -527,7 +498,12 @@ export function buildBlueprintPreviewGroup(
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = '800 24px "JetBrains Mono", monospace';
-      ctx.fillStyle = leg.estimatedDailyRiders >= 220 ? '#34d399' : leg.estimatedDailyRiders >= 100 ? '#fbbf24' : '#f8fafc';
+      ctx.fillStyle =
+        leg.estimatedDailyRiders >= 220
+          ? '#34d399'
+          : leg.estimatedDailyRiders >= 100
+            ? '#fbbf24'
+            : '#f8fafc';
       ctx.fillText(`~${leg.estimatedDailyRiders} пас/д`, 128, 28);
 
       ctx.font = '600 17px "Inter", system-ui, sans-serif';
@@ -591,7 +567,6 @@ export function buildBlueprintPreviewGroup(
     pad.renderOrder = 21;
     group.add(pad);
 
-    // If bidirectional (two-way paired stop), also render the opposite-curb shelter pad!
     const isBidir = Boolean(
       s.bidirectional &&
         !s.isOneWay &&
@@ -615,7 +590,6 @@ export function buildBlueprintPreviewGroup(
       group.add(oppPad);
     }
 
-    // Numbered floating pin sprite ("1" or "1 ⇄" for bidirectional)
     const c = document.createElement('canvas');
     c.width = isBidir ? 148 : 96;
     c.height = 96;
@@ -673,9 +647,8 @@ export function buildBlueprintPreviewGroup(
 
 /**
  * Renders an interactive 3D Line Load Map overlay showing color-coded directional passenger load ribbons
- * separated into right-hand travel lanes (works cleanly for both loops and non-loop routes!),
- * crisp V-chevrons pointing fromStop -> toStop, numbered stop sequence badges, colored leader stems,
- * and deconflicted floating "XX пас/ч · YY% → Destination" badges.
+ * separated into right-hand travel lanes, crisp V-chevrons pointing fromStop -> toStop, numbered stop
+ * sequence badges, colored leader stems, and deconflicted floating "XX пас/ч · YY% → Destination" badges.
  */
 export function buildLineLoadOverlayGroup(
   analytics: LineDetailedAnalytics
@@ -705,12 +678,9 @@ export function buildLineLoadOverlayGroup(
     const { hex, css } = getLoadColor(leg.loadFactorPct);
     const width = 3.8 + Math.min(2.6, (leg.loadFactorPct / 100) * 2.4);
 
-    // ALWAYS offset along each leg's own right-hand travel normal (+3.1m) so opposite directions
-    // on ANY street (including loop return avenues!) separate cleanly into right-hand lanes!
     const lateralOffset = 3.1;
     const ribbonY = 0.62 + (leg.direction === 'return' ? 0.04 : 0) + (idx % 3) * 0.006;
 
-    // 1. Dark contrast backing strip beneath the load ribbon so colors pop clearly against roads
     const backingGeo = buildFlatTransitRibbonGeometry(
       leg.polyline,
       width + 1.5,
@@ -733,7 +703,6 @@ export function buildLineLoadOverlayGroup(
       });
     }
 
-    // 2. Color-coded directional load ribbon
     const ribGeo = buildFlatTransitRibbonGeometry(
       leg.polyline,
       width,
@@ -756,7 +725,6 @@ export function buildLineLoadOverlayGroup(
       });
     }
 
-    // 3. Crisp white directional V-chevrons pointing strictly fromStop -> toStop
     const chevGeo = buildDirectionalChevronGeometry(
       leg.polyline,
       ribbonY + 0.045,
@@ -781,7 +749,6 @@ export function buildLineLoadOverlayGroup(
       });
     }
 
-    // 4. Compact numbered stop sequence marker at the start of each leg
     const startKey = `${leg.fromStopId}:${leg.direction}`;
     if (!seenStartMarkers.has(startKey)) {
       seenStartMarkers.add(startKey);
@@ -829,7 +796,6 @@ export function buildLineLoadOverlayGroup(
       });
     }
 
-    // 5. Locate midpoint + tangent normal along the segment polyline for the directional pax/h badge
     const halfDist = leg.lengthMeters * 0.5;
     let midX = leg.polyline[0].x;
     let midY = leg.polyline[0].y;
@@ -851,11 +817,9 @@ export function buildLineLoadOverlayGroup(
 
     const nx = -Math.sin(segAngle);
     const ny = Math.cos(segAngle);
-    // Exact anchor directly on this leg's right-hand lane ribbon
     const anchorX = midX + nx * lateralOffset;
     const anchorZ = midY + ny * lateralOffset;
 
-    // Position badge further out on the leg's right-hand side + deconflict against nearby badges
     let bx = midX + nx * 17;
     let bz = midY + ny * 17;
     let by = 24 + (idx % 2) * 4;
@@ -870,7 +834,6 @@ export function buildLineLoadOverlayGroup(
     }
     placedBadges.push({ x: bx, z: bz, y: by });
 
-    // Anchor dot on the ribbon + leader stem linking ribbon midpoint to floating badge
     const dotGeo = new THREE.CircleGeometry(2.1, 14);
     dotGeo.rotateX(-Math.PI / 2);
     const dotMat = new THREE.MeshBasicMaterial({
@@ -905,7 +868,6 @@ export function buildLineLoadOverlayGroup(
       stemMat.dispose();
     });
 
-    // Crisp directional badge showing direction tag, target stop name, pax/h, load %, and travel time
     const canvas = document.createElement('canvas');
     canvas.width = 320;
     canvas.height = 108;
@@ -919,7 +881,6 @@ export function buildLineLoadOverlayGroup(
     ctx.fill();
     ctx.stroke();
 
-    // Top row: direction badge + destination stop name
     const dirLabel = analytics.isLoop
       ? `#${leg.legIndex + 1}`
       : leg.direction === 'outbound'
@@ -950,10 +911,8 @@ export function buildLineLoadOverlayGroup(
 
     ctx.font = '600 17px "Inter", system-ui, sans-serif';
     ctx.fillStyle = '#e2e8f0';
-    const destLabel = `→ ${truncate(leg.toStopName, 17)}`;
-    ctx.fillText(destLabel, 20 + dirW, 24);
+    ctx.fillText(`→ ${truncate(leg.toStopName, 17)}`, 20 + dirW, 24);
 
-    // Middle row: pax/h + load %
     ctx.font = '800 30px "JetBrains Mono", monospace';
     ctx.fillStyle = css;
     ctx.fillText(`${leg.paxPerHour} пас/ч`, 16, 60);
@@ -972,7 +931,6 @@ export function buildLineLoadOverlayGroup(
     ctx.fillStyle = css;
     ctx.fillText(pctText, 304 - pctW * 0.5, 59);
 
-    // Bottom row: travel time + distance
     ctx.textAlign = 'left';
     ctx.font = '600 16px "Inter", system-ui, sans-serif';
     ctx.fillStyle = '#94a3b8';
@@ -1027,85 +985,31 @@ export function buildLineEditDemandGroup(
     return { group, dispose: () => {} };
   }
 
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const c of overlay.cells) {
-    if (c.x < minX) minX = c.x;
-    if (c.x > maxX) maxX = c.x;
-    if (c.y < minY) minY = c.y;
-    if (c.y > maxY) maxY = c.y;
-  }
-  const pad = 220;
-  minX -= pad;
-  maxX += pad;
-  minY -= pad;
-  maxY += pad;
-
-  const worldW = Math.max(400, maxX - minX);
-  const worldH = Math.max(400, maxY - minY);
+  const bounds = computeCellsBounds(overlay.cells, 220);
   const res = 200;
+  const grid = createGaussianGrid(bounds, res, 130, 2.1);
   const desireGrid = new Float32Array(res * res);
   const directGrid = new Float32Array(res * res);
   const transferGrid = new Float32Array(res * res);
-  const wtGrid = new Float32Array(res * res);
 
-  const sigma = 130;
-  const rad = sigma * 2.1;
-  const inv2s2 = 1 / (2 * sigma * sigma);
-  const pxX = (res - 1) / worldW;
-  const pxY = (res - 1) / worldH;
-  const rx = Math.ceil(rad * pxX);
-  const ry = Math.ceil(rad * pxY);
-
-  for (const c of overlay.cells) {
-    const cx = Math.round((c.x - minX) * pxX);
-    const cy = Math.round((c.y - minY) * pxY);
-    const x0 = Math.max(0, cx - rx);
-    const x1 = Math.min(res - 1, cx + rx);
-    const y0 = Math.max(0, cy - ry);
-    const y1 = Math.min(res - 1, cy + ry);
-
-    for (let gy = y0; gy <= y1; gy++) {
-      const wy = minY + gy / pxY;
-      const dy = wy - c.y;
-      const dy2 = dy * dy;
-      const row = gy * res;
-      for (let gx = x0; gx <= x1; gx++) {
-        const wx = minX + gx / pxX;
-        const dx = wx - c.x;
-        const d2 = dx * dx + dy2;
-        if (d2 > rad * rad) continue;
-        const k = Math.exp(-d2 * inv2s2);
-        const idx = row + gx;
-        if (c.status === 'covered_direct') {
-          directGrid[idx] += k;
-        } else if (c.status === 'covered_transfer') {
-          transferGrid[idx] += k;
-          desireGrid[idx] += c.desireScore * k;
-        } else {
-          desireGrid[idx] += c.desireScore * k;
-        }
-        wtGrid[idx] += k;
-      }
+  grid.splatCells(overlay.cells, (c, idx, k) => {
+    if (c.status === 'covered_direct') {
+      directGrid[idx] += k;
+    } else if (c.status === 'covered_transfer') {
+      transferGrid[idx] += k;
+      desireGrid[idx] += c.desireScore * k;
+    } else {
+      desireGrid[idx] += c.desireScore * k;
     }
-  }
+  });
 
-  const fCanvas = document.createElement('canvas');
-  fCanvas.width = res;
-  fCanvas.height = res;
-  const fCtx = fCanvas.getContext('2d')!;
-  const imgData = fCtx.createImageData(res, res);
-  const data = imgData.data;
-
-  for (let i = 0; i < res * res; i++) {
-    const w = wtGrid[i];
-    if (w < 0.05) continue;
+  const outSize = 512;
+  const { outCanvas, ctx } = rasterizeAndUpscaleField(res, outSize, (i, data, o) => {
+    const w = grid.wtGrid[i];
+    if (w < 0.05) return;
     const edgeFade = Math.min(1, w / 0.5);
     const directRatio = directGrid[i] / w;
     const transferRatio = transferGrid[i] / w;
-    const o = i * 4;
 
     if (directRatio > 0.45) {
       data[o] = 16;
@@ -1125,71 +1029,18 @@ export function buildLineEditDemandGroup(
       data[o + 2] = b;
       data[o + 3] = Math.round(a * edgeFade);
     }
-  }
-  fCtx.putImageData(imgData, 0, 0);
-
-  const outSize = 512;
-  const outCanvas = document.createElement('canvas');
-  outCanvas.width = outSize;
-  outCanvas.height = outSize;
-  const ctx = outCanvas.getContext('2d')!;
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(fCanvas, 0, 0, outSize, outSize);
-
-  // Highlight high-desire unserved streets
-  if (roadGraph) {
-    const sx = outSize / worldW;
-    const sy = outSize / worldH;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (const edge of Object.values(roadGraph.edges)) {
-      if (edge.points.length < 2) continue;
-      const mid = edge.points[Math.floor(edge.points.length * 0.5)];
-      const gx = Math.round((mid.x - minX) * pxX);
-      const gy = Math.round((mid.y - minY) * pxY);
-      if (gx < 0 || gx >= res || gy < 0 || gy >= res) continue;
-      const idx = gy * res + gx;
-      const w = wtGrid[idx];
-      if (w < 0.1 || directGrid[idx] / w > 0.45 || transferGrid[idx] / w > 0.45) continue;
-      const score = desireGrid[idx] / Math.max(0.01, w - directGrid[idx]);
-      if (score < 0.4) continue;
-      const [r, g, b] = sampleRamp(DESIRE_RAMP, Math.min(1, score + 0.15));
-      ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.86, 0.3 + score * 0.6).toFixed(2)})`;
-      ctx.lineWidth = edge.roadClass === 'primary' || edge.roadClass === 'secondary' ? 4.0 : 2.4;
-      ctx.beginPath();
-      for (let k = 0; k < edge.points.length; k++) {
-        const px = (edge.points[k].x - minX) * sx;
-        const py = (edge.points[k].y - minY) * sy;
-        if (k === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.stroke();
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(outCanvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = maxAnisotropy;
-  tex.needsUpdate = true;
-
-  const pGeo = new THREE.PlaneGeometry(worldW, worldH);
-  pGeo.rotateX(-Math.PI / 2);
-  const pMat = new THREE.MeshBasicMaterial({
-    map: tex,
-    transparent: true,
-    opacity: 0.78,
-    depthWrite: false,
   });
-  const pMesh = new THREE.Mesh(pGeo, pMat);
-  pMesh.position.set((minX + maxX) * 0.5, 0.29, (minY + maxY) * 0.5);
-  pMesh.renderOrder = 4;
-  group.add(pMesh);
-  disposables.push(() => {
-    pGeo.dispose();
-    pMat.dispose();
-    tex.dispose();
+
+  strokeHighlightedRoads(ctx, roadGraph, bounds, grid, outSize, 4.0, 2.4, (idx) => {
+    const w = grid.wtGrid[idx];
+    if (w < 0.1 || directGrid[idx] / w > 0.45 || transferGrid[idx] / w > 0.45) return null;
+    const score = desireGrid[idx] / Math.max(0.01, w - directGrid[idx]);
+    if (score < 0.4) return null;
+    const [r, g, b] = sampleRamp(DESIRE_RAMP, Math.min(1, score + 0.15));
+    return `rgba(${r}, ${g}, ${b}, ${Math.min(0.86, 0.3 + score * 0.6).toFixed(2)})`;
   });
+
+  createOverlayPlane(outCanvas, bounds, 0.29, 0.78, 4, maxAnisotropy, group, disposables);
 
   return {
     group,
@@ -1198,4 +1049,3 @@ export function buildLineEditDemandGroup(
     },
   };
 }
-

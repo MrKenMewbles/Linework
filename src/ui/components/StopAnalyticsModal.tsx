@@ -15,6 +15,7 @@ import {
   type StopDetailedAnalytics,
 } from '../../core';
 import { InfoTip, ModeGlyph } from './InfoTip';
+import { POI_KIND_LABELS } from '../utils/format';
 
 interface StopAnalyticsModalProps {
   open: boolean;
@@ -23,25 +24,6 @@ interface StopAnalyticsModalProps {
   onSelectLine: (lineId: string) => void;
   onSelectStop: (stopId: string) => void;
 }
-
-const POI_KIND_LABELS: Record<string, string> = {
-  supermarket: 'Супермаркет',
-  shop: 'Магазин',
-  mall: 'ТЦ',
-  university: 'Университет',
-  school: 'Школа',
-  hospital: 'Больница',
-  station: 'Вокзал / Метро',
-  office: 'Офисы',
-  hotel: 'Отель',
-  cafe: 'Кафе',
-  food: 'Кафе / Еда',
-  museum: 'Музей',
-  park: 'Парк',
-  landmark: 'Достопримечательность',
-  culture: 'Культура',
-  generic: 'Объект',
-};
 
 export const StopAnalyticsModal: React.FC<StopAnalyticsModalProps> = ({
   open,

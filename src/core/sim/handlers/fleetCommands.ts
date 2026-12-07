@@ -1,0 +1,192 @@
+import type { CommandResult, GameCommand } from '../../commands';
+import {
+  BUS_MODELS,
+  TRANSIT_MODE_LABELS,
+  type CompanyState,
+} from '../../state';
+import { samplePolyline } from '../../map/roadGraph';
+import { repayCompanyLoanEarly, takeCompanyLoan } from '../../economy/loans';
+import type { CommandContext } from '../lineGeometry';
+import { getUnlockableNeighbors } from '../serialization';
+
+export function handleSetSpeed(
+  ctx: CommandContext,
+  cmd: Extract<GameCommand, { type: 'SET_SPEED' }>
+): CommandResult {
+  if (
+    typeof cmd.speed !== 'number' ||
+    !Number.isFinite(cmd.speed) ||
+    (cmd.speed !== 0 &&
+      cmd.speed !== 1 &&
+      cmd.speed !== 2 &&
+      cmd.speed !== 5 &&
+      cmd.speed !== 10)
+  ) {
+    return { ok: false, reason: 'Некорректная скорость симуляции' };
+  }
+  ctx.state.speed = cmd.speed;
+  return { ok: true };
+}
+
+export function handleBuyBus(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'BUY_BUS' }>
+): CommandResult {
+  const { state, finance, router, nextId } = ctx;
+  const spec = BUS_MODELS[cmd.modelId];
+  const line = state.lines[cmd.lineId];
+  if (!spec) return { ok: false, reason: 'Неизвестная модель транспорта' };
+  if (!line || line.companyId !== company.id) {
+    return { ok: false, reason: 'Выберите линию для выпуска транспорта' };
+  }
+  if (spec.mode !== line.mode) {
+    const lineModeLabel = TRANSIT_MODE_LABELS[line.mode].name.toLowerCase();
+    return {
+      ok: false,
+      reason: `На линию ${line.code} (${lineModeLabel}) нельзя выпустить другой вид транспорта`,
+    };
+  }
+  if (line.legs.length === 0) {
+    return { ok: false, reason: 'На линии должно быть минимум 2 остановки' };
+  }
+  if (company.starRating < spec.unlockStars) {
+    return {
+      ok: false,
+      reason: `Модель открывается на уровне ${spec.unlockStars}★`,
+    };
+  }
+  if (company.cashCents < spec.purchaseCostCents) {
+    return { ok: false, reason: 'Недостаточно средств на покупку транспорта' };
+  }
+
+  finance.recordTransaction(company, 'capexBus', spec.purchaseCostCents);
+
+  const existingOnLine = Object.values(state.buses).filter((b) => b.lineId === line.id).length;
+  const startLegIdx = existingOnLine % line.legs.length;
+  const startLeg = line.legs[startLegIdx];
+  const startDist = Math.min(
+    startLeg.lengthMeters * 0.35,
+    (existingOnLine * 40) % startLeg.lengthMeters
+  );
+  const pose = samplePolyline(startLeg.polyline, startDist);
+
+  const busId = nextId('bus');
+  state.buses[busId] = {
+    id: busId,
+    companyId: company.id,
+    modelId: cmd.modelId,
+    lineId: line.id,
+    direction: 1,
+    legIndex: startLegIdx,
+    distanceOnLeg: startDist,
+    x: pose.x,
+    y: pose.y,
+    angle: pose.angle,
+    speedMps: 0,
+    dwellRemainingSec: startDist > 0 ? 0 : 1.5,
+    holdingForHeadway: false,
+    passengers: [],
+    odometerMeters: 0,
+    occupancySamples: 0,
+    occupancySum: 0,
+    todayRevenueCents: 0,
+    todayFuelCents: 0,
+    todayUpkeepCents: 0,
+    todayBoardings: 0,
+  };
+  router.invalidate();
+  return { ok: true, createdId: busId };
+}
+
+export function handleAssignBus(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'ASSIGN_BUS' }>
+): CommandResult {
+  const { state, router } = ctx;
+  const bus = state.buses[cmd.busId];
+  const line = state.lines[cmd.lineId];
+  if (!bus || bus.companyId !== company.id) {
+    return { ok: false, reason: 'Транспорт не найден' };
+  }
+  if (!line || line.companyId !== company.id || line.legs.length === 0) {
+    return { ok: false, reason: 'Целевая линия не готова' };
+  }
+  const spec = BUS_MODELS[bus.modelId];
+  if (spec.mode !== line.mode) {
+    return { ok: false, reason: 'Тип транспорта не совпадает с типом линии' };
+  }
+  bus.lineId = line.id;
+  bus.direction = 1;
+  bus.legIndex = 0;
+  bus.distanceOnLeg = 0;
+  bus.passengers = [];
+  const pose = samplePolyline(line.legs[0].polyline, 0);
+  bus.x = pose.x;
+  bus.y = pose.y;
+  bus.angle = pose.angle;
+  router.invalidate();
+  return { ok: true };
+}
+
+export function handleSellBus(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'SELL_BUS' }>
+): CommandResult {
+  const { state, finance, router } = ctx;
+  const bus = state.buses[cmd.busId];
+  if (!bus || bus.companyId !== company.id) {
+    return { ok: false, reason: 'Транспорт не найден' };
+  }
+  const refund = Math.round(BUS_MODELS[bus.modelId].purchaseCostCents * 0.65);
+  finance.recordTransaction(company, 'busSale', refund);
+  delete state.buses[cmd.busId];
+  router.invalidate();
+  return { ok: true };
+}
+
+export function handleUnlockTile(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'UNLOCK_TILE' }>
+): CommandResult {
+  const { state, finance, pendingTileUnlocks } = ctx;
+  if (state.tiles[cmd.tileKey]) {
+    return { ok: false, reason: 'Этот сектор уже открыт' };
+  }
+  if (pendingTileUnlocks.has(cmd.tileKey)) {
+    return { ok: false, reason: 'Этот сектор уже загружается' };
+  }
+  const neighbors = getUnlockableNeighbors(state, company.id);
+  const target = neighbors.find((n) => n.tileKey === cmd.tileKey);
+  if (!target) {
+    return { ok: false, reason: 'Можно открывать только соседние сектора' };
+  }
+  if (company.cashCents < target.costCents) {
+    return { ok: false, reason: 'Недостаточно средств для открытия сектора' };
+  }
+  pendingTileUnlocks.set(cmd.tileKey, {
+    companyId: company.id,
+    costCents: target.costCents,
+  });
+  finance.recordTransaction(company, 'capexTile', target.costCents);
+  return { ok: true, tileKeyToLoad: cmd.tileKey };
+}
+
+export function handleTakeLoan(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'TAKE_LOAN' }>
+): CommandResult {
+  return takeCompanyLoan(company, cmd.tierId, ctx.state.day, () => ctx.nextId('loan'));
+}
+
+export function handleRepayLoan(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'REPAY_LOAN' }>
+): CommandResult {
+  return repayCompanyLoanEarly(company, cmd.loanId, ctx.finance);
+}
