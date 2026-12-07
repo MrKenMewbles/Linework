@@ -10,6 +10,8 @@ const WALK_SPEED_MPS = 1.35;
 const TRANSFER_PENALTY_SEC = 180;
 const INITIAL_WALK_FRICTION_SEC = 40;
 const MAX_TRANSIT_HOPS = 3; // 1 ride = 0 transfers, 2 rides = 1 transfer, 3 rides = 2 transfers
+const MAX_ALT_ROUTES = 3;
+const MAX_ALT_COST_RATIO = 1.75;
 
 export interface TransitRouteDecision {
   reachable: boolean;
@@ -103,19 +105,26 @@ class RouteMinHeap {
 
 /**
  * Cached 1-to-all stop transit routing graph supporting multi-hop transfers (<= 150m walking),
- * physical-scale vehicle speeds & headways, binary-heap Dijkstra over (stop, transfers, walk, company) state,
+ * top-K (K=3) distinct-first-line alternative routes per destination, physical-scale vehicle speeds & headways,
+ * binary-heap Dijkstra over (stop, transfers, walk, company, firstLineId) state,
  * separated generalized vs pure travel time, and cross-company competition & transfer rules.
  */
 export class TransitRouter {
   private dirty = true;
+  private version = 1;
   private lastAllowInterCompanyTransfers: boolean | null = null;
   private edgesByStop = new Map<string, TransitGraphEdge[]>();
   /** 1-to-all shortest-path trees cached per (originStopId, allowInitialWalk, restrictCompanyId) */
-  private treeCache = new Map<string, Map<string, TransitRouteDecision>>();
+  private treeCache = new Map<string, Map<string, TransitRouteDecision[]>>();
+
+  getVersion(): number {
+    return this.version;
+  }
 
   invalidate(): void {
     this.dirty = true;
     this.treeCache.clear();
+    this.version += 1;
   }
 
   private rebuild(state: WorldState): void {
@@ -236,12 +245,12 @@ export class TransitRouter {
     originStopId: string,
     allowInitialWalk: boolean,
     restrictCompanyId?: string
-  ): Map<string, TransitRouteDecision> {
-    const bestByDest = new Map<string, TransitRouteDecision>();
+  ): Map<string, TransitRouteDecision[]> {
+    const bestByDest = new Map<string, TransitRouteDecision[]>();
     const allowInterCompany = state.allowInterCompanyTransfers;
     const initCompany = !allowInterCompany && restrictCompanyId ? restrictCompanyId : null;
 
-    const makeStateKey = (
+    const makeBaseKey = (
       stopId: string,
       transitHops: number,
       lastWasWalk: boolean,
@@ -251,12 +260,16 @@ export class TransitRouter {
         ? `${stopId}|${transitHops}|${lastWasWalk ? 1 : 0}`
         : `${stopId}|${transitHops}|${lastWasWalk ? 1 : 0}|${companyId ?? ''}`;
 
+    // Track up to MAX_ALT_ROUTES distinct firstLineIds per base state so competing lines
+    // remain visible through shared corridors and transfers without unbounded search blowup
     const dist = new Map<string, number>();
-    const visited = new Set<string>();
+    const visitedFull = new Set<string>();
+    const settledLinesByBase = new Map<string, Set<string>>();
     const heap = new RouteMinHeap();
 
-    const startKey = makeStateKey(originStopId, 0, false, initCompany);
-    dist.set(startKey, 0);
+    const startBaseKey = makeBaseKey(originStopId, 0, false, initCompany);
+    const startFullKey = `${startBaseKey}|`;
+    dist.set(startFullKey, 0);
     heap.push({
       stopId: originStopId,
       transitHops: 0,
@@ -272,36 +285,71 @@ export class TransitRouter {
 
     while (heap.size > 0) {
       const curr = heap.pop()!;
-      const currKey = makeStateKey(curr.stopId, curr.transitHops, curr.lastWasWalk, curr.companyId);
-      if (visited.has(currKey)) continue;
-      visited.add(currKey);
+      const currBaseKey = makeBaseKey(
+        curr.stopId,
+        curr.transitHops,
+        curr.lastWasWalk,
+        curr.companyId
+      );
+      const currFullKey = `${currBaseKey}|${curr.firstLineId}`;
+      if (visitedFull.has(currFullKey)) continue;
 
-      // Record optimal route for each destination stop on first valid pop (global min generalizedCostSec)
-      if (curr.stopId !== originStopId && !bestByDest.has(curr.stopId)) {
-        if (curr.firstLineId !== '') {
-          bestByDest.set(curr.stopId, {
-            reachable: true,
-            firstLineId: curr.firstLineId,
-            firstBoardStopId: curr.firstBoardStopId,
-            firstAlightStopId: curr.firstAlightStopId,
-            totalTravelTimeSec: curr.pureTime,
-            generalizedCostSec: curr.cost,
-            transfers: Math.max(0, curr.transitHops - 1),
-            firstFareCents: curr.firstFareCents,
-            walkOnly: false,
-          });
-        } else if (allowInitialWalk) {
-          bestByDest.set(curr.stopId, {
-            reachable: true,
-            firstLineId: '',
-            firstBoardStopId: curr.stopId,
-            firstAlightStopId: curr.stopId,
-            totalTravelTimeSec: curr.pureTime,
-            generalizedCostSec: curr.cost,
-            transfers: 0,
-            firstFareCents: 0,
-            walkOnly: true,
-          });
+      let settledLines = settledLinesByBase.get(currBaseKey);
+      if (settledLines && settledLines.size >= MAX_ALT_ROUTES && !settledLines.has(curr.firstLineId)) {
+        continue;
+      }
+      visitedFull.add(currFullKey);
+      if (!settledLines) {
+        settledLines = new Set<string>();
+        settledLinesByBase.set(currBaseKey, settledLines);
+      }
+      settledLines.add(curr.firstLineId);
+
+      // Record up to K=3 best distinct-firstLineId routes per destination (in ascending generalizedCostSec)
+      if (curr.stopId !== originStopId) {
+        let destRoutes = bestByDest.get(curr.stopId);
+        const bestCost = destRoutes && destRoutes.length > 0 ? destRoutes[0].generalizedCostSec : Infinity;
+        const withinRatio =
+          !destRoutes || destRoutes.length === 0 || curr.cost <= bestCost * MAX_ALT_COST_RATIO;
+
+        if ((!destRoutes || destRoutes.length < MAX_ALT_ROUTES) && withinRatio) {
+          if (curr.firstLineId !== '') {
+            if (!destRoutes || !destRoutes.some((r) => !r.walkOnly && r.firstLineId === curr.firstLineId)) {
+              if (!destRoutes) {
+                destRoutes = [];
+                bestByDest.set(curr.stopId, destRoutes);
+              }
+              destRoutes.push({
+                reachable: true,
+                firstLineId: curr.firstLineId,
+                firstBoardStopId: curr.firstBoardStopId,
+                firstAlightStopId: curr.firstAlightStopId,
+                totalTravelTimeSec: curr.pureTime,
+                generalizedCostSec: curr.cost,
+                transfers: Math.max(0, curr.transitHops - 1),
+                firstFareCents: curr.firstFareCents,
+                walkOnly: false,
+              });
+            }
+          } else if (allowInitialWalk) {
+            if (!destRoutes || !destRoutes.some((r) => r.walkOnly)) {
+              if (!destRoutes) {
+                destRoutes = [];
+                bestByDest.set(curr.stopId, destRoutes);
+              }
+              destRoutes.push({
+                reachable: true,
+                firstLineId: '',
+                firstBoardStopId: curr.stopId,
+                firstAlightStopId: curr.stopId,
+                totalTravelTimeSec: curr.pureTime,
+                generalizedCostSec: curr.cost,
+                transfers: 0,
+                firstFareCents: 0,
+                walkOnly: true,
+              });
+            }
+          }
         }
       }
 
@@ -322,10 +370,16 @@ export class TransitRouter {
               : edge.weightSec;
           const nextCost = curr.cost + edgeCost;
           const nextPureTime = curr.pureTime + edge.pureTimeSec;
-          const nextKey = makeStateKey(edge.toStopId, curr.transitHops, true, curr.companyId);
+          const nextBaseKey = makeBaseKey(edge.toStopId, curr.transitHops, true, curr.companyId);
+          const nextFullKey = `${nextBaseKey}|${curr.firstLineId}`;
 
-          if (!visited.has(nextKey) && nextCost < (dist.get(nextKey) ?? Infinity)) {
-            dist.set(nextKey, nextCost);
+          if (visitedFull.has(nextFullKey)) continue;
+          const nextSettled = settledLinesByBase.get(nextBaseKey);
+          if (nextSettled && nextSettled.size >= MAX_ALT_ROUTES && !nextSettled.has(curr.firstLineId)) {
+            continue;
+          }
+          if (nextCost < (dist.get(nextFullKey) ?? Infinity)) {
+            dist.set(nextFullKey, nextCost);
             heap.push({
               stopId: edge.toStopId,
               transitHops: curr.transitHops,
@@ -352,16 +406,24 @@ export class TransitRouter {
         }
         const nextCompanyId = allowInterCompany ? null : (curr.companyId ?? edge.companyId);
 
+        const isFirstRide = curr.firstLineId === '';
+        const nextFirstLineId = isFirstRide ? edge.lineId! : curr.firstLineId;
+
         // Apply transfer penalty once on same-stop transfers (walk transfers already paid it on the walk edge)
         const sameStopTransferPenalty =
           curr.transitHops >= 1 && !curr.lastWasWalk ? TRANSFER_PENALTY_SEC : 0;
         const nextCost = curr.cost + edge.weightSec + sameStopTransferPenalty;
         const nextPureTime = curr.pureTime + edge.pureTimeSec;
-        const nextKey = makeStateKey(edge.toStopId, nextTransitHops, false, nextCompanyId);
+        const nextBaseKey = makeBaseKey(edge.toStopId, nextTransitHops, false, nextCompanyId);
+        const nextFullKey = `${nextBaseKey}|${nextFirstLineId}`;
 
-        if (!visited.has(nextKey) && nextCost < (dist.get(nextKey) ?? Infinity)) {
-          dist.set(nextKey, nextCost);
-          const isFirstRide = curr.firstLineId === '';
+        if (visitedFull.has(nextFullKey)) continue;
+        const nextSettled = settledLinesByBase.get(nextBaseKey);
+        if (nextSettled && nextSettled.size >= MAX_ALT_ROUTES && !nextSettled.has(nextFirstLineId)) {
+          continue;
+        }
+        if (nextCost < (dist.get(nextFullKey) ?? Infinity)) {
+          dist.set(nextFullKey, nextCost);
           heap.push({
             stopId: edge.toStopId,
             transitHops: nextTransitHops,
@@ -369,7 +431,7 @@ export class TransitRouter {
             companyId: nextCompanyId,
             cost: nextCost,
             pureTime: nextPureTime,
-            firstLineId: isFirstRide ? edge.lineId! : curr.firstLineId,
+            firstLineId: nextFirstLineId,
             firstBoardStopId: isFirstRide ? curr.stopId : curr.firstBoardStopId,
             firstAlightStopId: isFirstRide ? edge.toStopId : curr.firstAlightStopId,
             firstFareCents: isFirstRide ? edge.fareCents : curr.firstFareCents,
@@ -381,15 +443,22 @@ export class TransitRouter {
     return bestByDest;
   }
 
-  findRoute(
+  /**
+   * Returns up to K=3 best routes with distinct firstLineId (sorted by ascending generalizedCostSec),
+   * pruning alternatives worse than 1.75x the best option.
+   */
+  findRoutes(
     state: WorldState,
     originStopId: string,
     destinationStopId: string,
     allowInitialWalk = false,
     restrictCompanyId?: string
-  ): TransitRouteDecision | null {
-    if (originStopId === destinationStopId) return null;
+  ): TransitRouteDecision[] {
+    if (originStopId === destinationStopId) return [];
     if (this.dirty || this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers) {
+      if (!this.dirty && this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers) {
+        this.version += 1;
+      }
       this.rebuild(state);
     }
 
@@ -408,6 +477,19 @@ export class TransitRouter {
       this.treeCache.set(treeKey, tree);
     }
 
-    return tree.get(destinationStopId) ?? null;
+    return tree.get(destinationStopId) ?? [];
+  }
+
+  findRoute(
+    state: WorldState,
+    originStopId: string,
+    destinationStopId: string,
+    allowInitialWalk = false,
+    restrictCompanyId?: string
+  ): TransitRouteDecision | null {
+    return (
+      this.findRoutes(state, originStopId, destinationStopId, allowInitialWalk, restrictCompanyId)[0] ??
+      null
+    );
   }
 }

@@ -1,32 +1,67 @@
-import type { StopPassenger, WorldState } from '../state';
+import {
+  BUS_PHYSICAL_TIME_SCALE,
+  type StopPassenger,
+  type StopState,
+  type WorldState,
+} from '../state';
 import type { FinanceManager } from '../economy/finance';
 import {
   computePurposeAffinity,
   computeTransitModeShare,
   getTimeOfDayDemandMultiplier,
+  STOP_CATCHMENT_RADIUS_M,
   type StopCatchmentProfile,
 } from './demand';
-import type { TransitRouter } from './transitGraph';
+import type { TransitRouteDecision, TransitRouter } from './transitGraph';
 import type { SeededRng } from './prng';
 
 export const STOP_MAX_QUEUE = 120;
 const BASE_PATIENCE_SEC = 2200; // Matches physical bus headway scale (~36 sim min, ~2 min real-time at 1x)
+const MIN_CELL_TO_DEST_METERS = 120;
+const WALK_SPEED_SIM_MPS = 1.35 * BUS_PHYSICAL_TIME_SCALE;
+const CHOICE_LOGIT_BETA = 0.0032;
+const FLOW_CACHE_TTL_SIM_SEC = 600; // Refresh cached OD flows every 10 in-game minutes for 24h curve
+const CELL_CONCAVE_SCALE = 0.39; // Keeps cell-level pow(w, 0.66) calibrated to realistic urban stop ridership without stop-spam duplication
 
-/**
- * Generates passengers from urban demand cells using a purpose-segmented Gravity + Logit Mode-Split model
- * (Transit vs Walking vs Private Car) with fractional OD DemandReservoirs, routes them via TransitRouter,
- * and tracks queue patience & abandonment.
- */
-export function stepPassengers(
+export interface CachedFlowEntry {
+  resKey: string;
+  fromStopId: string;
+  toStopId: string;
+  firstLineId: string;
+  firstAlightStopId: string;
+  fareCents: number;
+  flowPerSec: number;
+}
+
+interface PassengerFlowCache {
+  router: TransitRouter;
+  routerVersion: number;
+  allowInterCompanyTransfers: boolean;
+  eventsSignature: string;
+  demandCellCount: number;
+  computedAtSimSec: number;
+  entries: CachedFlowEntry[];
+}
+
+/** In-memory per-WorldState flow cache (never serialized into save files). */
+const flowCacheByWorld = new WeakMap<WorldState, PassengerFlowCache>();
+
+function buildEventsSignature(state: WorldState): string {
+  if (state.activeEvents.length === 0) return '';
+  return state.activeEvents
+    .map(
+      (ev) =>
+        `${ev.id}:${ev.type}:${ev.demandMultiplier}:${ev.affectedStopIds.join(',')}`
+    )
+    .join('|');
+}
+
+function recomputePassengerFlows(
   state: WorldState,
-  dtSimSec: number,
-  router: TransitRouter,
-  finance: FinanceManager,
-  rng: SeededRng,
-  nextId: () => string
-): void {
+  router: TransitRouter
+): CachedFlowEntry[] {
   const stops = Object.values(state.stops);
-  if (stops.length < 2) return;
+  if (stops.length < 2 || state.demandCells.length === 0) return [];
 
   const timeCurve = getTimeOfDayDemandMultiplier(state.simTimeSec);
 
@@ -49,53 +84,64 @@ export function stepPassengers(
       for (const sid of line.stopIds) activeStopIds.add(sid);
     }
   }
-  if (activeStopIds.size < 2) return;
+  if (activeStopIds.size < 2) return [];
 
   const activeStops = stops.filter((s) => activeStopIds.has(s.id));
 
-  // Distribute each 120m demand cell's (residential, work, leisure) profile proportionally
-  // across active stops within 280m walking catchment without double-counting passengers.
-  const CATCHMENT_R = 280;
-  const stopProfiles = new Map<string, StopCatchmentProfile>();
+  // Build non-double-counted destination catchment profiles per active stop,
+  // and remember active stops within 280m of each demand cell for origin stop/route choice.
+  const destStopProfiles = new Map<string, StopCatchmentProfile>();
   for (const st of activeStops) {
-    stopProfiles.set(st.id, { res: 0, work: 0, fun: 0 });
+    destStopProfiles.set(st.id, { res: 0, work: 0, fun: 0 });
   }
 
+  const cellNearStopsList: Array<Array<{ stop: StopState; dist: number; accessWalkSec: number }>> =
+    new Array(state.demandCells.length);
   let totalCityDestWeight = 0;
 
-  for (const cell of state.demandCells) {
-    const dstW =
+  for (let ci = 0; ci < state.demandCells.length; ci++) {
+    const cell = state.demandCells[ci];
+    totalCityDestWeight +=
       cell.workWeight * (0.7 + timeCurve.morningCommuteBias * 1.2) +
       cell.residentialWeight * (0.45 + timeCurve.eveningReturnBias * 1.15) +
       cell.funWeight * 0.8;
-    totalCityDestWeight += dstW;
 
     let nearWeightSum = 0;
-    const nearStops: Array<{ id: string; w: number }> = [];
+    const near: Array<{ stop: StopState; dist: number; accessWalkSec: number; w: number }> = [];
     for (const st of activeStops) {
       const d = Math.hypot(st.x - cell.x, st.y - cell.y);
-      if (d <= CATCHMENT_R) {
-        const w = 1.25 - d / CATCHMENT_R; // 0.25 at edge -> 1.25 right at stop
-        nearStops.push({ id: st.id, w });
+      if (d <= STOP_CATCHMENT_RADIUS_M) {
+        const w = 1.25 - d / STOP_CATCHMENT_RADIUS_M;
+        near.push({ stop: st, dist: d, accessWalkSec: d / WALK_SPEED_SIM_MPS, w });
         nearWeightSum += w;
       }
     }
-    if (nearStops.length === 0) continue;
 
-    for (const ns of nearStops) {
+    if (near.length === 0) {
+      cellNearStopsList[ci] = [];
+      continue;
+    }
+
+    cellNearStopsList[ci] = near.map(({ stop, dist, accessWalkSec }) => ({
+      stop,
+      dist,
+      accessWalkSec,
+    }));
+
+    // Distribute destination attraction proportionally across nearby stops so destination spam never duplicates pull
+    for (const ns of near) {
       const frac = ns.w / nearWeightSum;
-      const prof = stopProfiles.get(ns.id)!;
+      const prof = destStopProfiles.get(ns.stop.id)!;
       prof.res += cell.residentialWeight * frac;
       prof.work += cell.workWeight * frac;
       prof.fun += cell.funWeight * frac;
     }
   }
 
-  // Ensure every active stop has a modest baseline even if placed on an open plaza
+  // Ensure every active destination stop has a modest baseline even if placed on an open plaza
   for (const st of activeStops) {
-    const prof = stopProfiles.get(st.id)!;
-    const sum = prof.res + prof.work + prof.fun;
-    if (sum < 4) {
+    const prof = destStopProfiles.get(st.id)!;
+    if (prof.res + prof.work + prof.fun < 4) {
       prof.res = Math.max(prof.res, 1.5);
       prof.work = Math.max(prof.work, 1.5);
       prof.fun = Math.max(prof.fun, 1.0);
@@ -103,132 +149,281 @@ export function stepPassengers(
   }
 
   // Boost stops caught in active surge events (e.g., stadium/concert)
-  const stopEventBonus = new Map<string, { demandMult: number; bonusFare: number }>();
+  const stopEventBonus = new Map<string, number>();
   for (const ev of state.activeEvents) {
     if (ev.type === 'concert') {
       for (const sid of ev.affectedStopIds) {
-        stopEventBonus.set(sid, {
-          demandMult: ev.demandMultiplier,
-          bonusFare: ev.bonusFareCents,
-        });
+        stopEventBonus.set(sid, Math.max(stopEventBonus.get(sid) ?? 1.0, ev.demandMultiplier));
       }
     }
   }
 
-  // Realistic urban passenger arrival rate calibrated for purpose-segmented gravity + Logit mode split:
-  //  - Short hops (<300m): mostly walk
-  //  - 1-2 km frequent corridor: ~20-55 pax/hr per stop, ~60-130 pax/hr at busy hubs
   const rateScale = 0.00064 * timeCurve.total * globalDemandMult;
   const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
 
-  for (const fromStop of activeStops) {
-    if (fromStop.waiting.length >= STOP_MAX_QUEUE) continue;
-    const fromProf = stopProfiles.get(fromStop.id)!;
-    const oWeight =
-      fromProf.res * (0.7 + timeCurve.morningCommuteBias * 1.1) +
-      fromProf.work * (0.45 + timeCurve.eveningReturnBias * 1.15) +
-      fromProf.fun * 0.6;
-    const evBoost = stopEventBonus.get(fromStop.id);
+  // Aggregated flat flow map keyed by (fromStopId > toStopId > firstLineId)
+  const flowMap = new Map<string, CachedFlowEntry>();
 
-    // Collect reachable destination stops scored by Purpose-Segmented Gravity x Logit Mode Split
-    const reachableDests: Array<{
+  for (let ci = 0; ci < state.demandCells.length; ci++) {
+    const nearStops = cellNearStopsList[ci];
+    if (nearStops.length === 0) continue;
+
+    const cell = state.demandCells[ci];
+    const cellProf: StopCatchmentProfile = {
+      res: cell.residentialWeight,
+      work: cell.workWeight,
+      fun: cell.funWeight,
+    };
+    const normCell = Math.max(1, cellProf.res + cellProf.work + cellProf.fun);
+    const cellOrigWeight =
+      cellProf.res * (0.7 + timeCurve.morningCommuteBias * 1.1) +
+      cellProf.work * (0.45 + timeCurve.eveningReturnBias * 1.15) +
+      cellProf.fun * 0.6;
+    if (cellOrigWeight <= 0.05) continue;
+
+    // Concave scaling applied ONCE at the cell level so placing extra stops never duplicates cell population
+    const cellEffOrig = Math.min(28, Math.pow(cellOrigWeight, 0.66)) * CELL_CONCAVE_SCALE;
+
+    interface CellDestChoice {
       toStopId: string;
-      firstLineId: string;
-      firstAlightStopId: string;
-      effectiveWeight: number;
-      modeShare: number;
-    }> = [];
+      destEffectiveWeight: number;
+      candidates: Array<{
+        fromStopId: string;
+        route: TransitRouteDecision;
+        prob: number;
+        modeShare: number;
+      }>;
+    }
+
+    const reachableDests: CellDestChoice[] = [];
     let effectiveReachableDestWeight = 0;
 
-    const normOrigin = Math.max(1, fromProf.res + fromProf.work + fromProf.fun);
-
     for (const toStop of activeStops) {
-      if (fromStop.id === toStop.id) continue;
-      // Primary spawn boards directly at the stop (allowInitialWalk = false)
-      const route = router.findRoute(state, fromStop.id, toStop.id, false);
-      if (!route || !route.reachable) continue;
+      const distCellToDest = Math.hypot(toStop.x - cell.x, toStop.y - cell.y);
+      // People walk ultra-short (<120m) hops rather than boarding a bus across the street
+      if (distCellToDest < MIN_CELL_TO_DEST_METERS) continue;
 
-      const toProf = stopProfiles.get(toStop.id)!;
-      const distMeters = Math.hypot(toStop.x - fromStop.x, toStop.y - fromStop.y);
+      // For each distinct firstLineId, pick the optimal boarding stop for this cell
+      // (prevents backwards detours on paired opposite-curb stops and avoids IIA distortion
+      // when one line has multiple stops within 280m of the same cell).
+      const bestByLine = new Map<
+        string,
+        {
+          fromStopId: string;
+          route: TransitRouteDecision;
+          totalCost: number;
+          modeShare: number;
+        }
+      >();
 
-      // 1. Purpose-matched directional gravity (Home->Work AM, Work->Home PM, Shop/Leisure)
-      const purposePull = computePurposeAffinity(fromProf, toProf, timeCurve) / normOrigin;
+      for (const ns of nearStops) {
+        if (ns.stop.id === toStop.id) continue;
+        // Primary boarding starts directly on a nearby stop (allowInitialWalk = false)
+        const routes = router.findRoutes(state, ns.stop.id, toStop.id, false);
+        for (const route of routes) {
+          if (!route.reachable || route.walkOnly || !route.firstLineId) continue;
+          const totalCost = ns.accessWalkSec + route.generalizedCostSec;
+          const prev = bestByLine.get(route.firstLineId);
+          if (prev && prev.totalCost <= totalCost) continue;
+          const modeShare = computeTransitModeShare(
+            distCellToDest,
+            route.totalTravelTimeSec,
+            route.transfers,
+            route.firstFareCents
+          );
+          bestByLine.set(route.firstLineId, {
+            fromStopId: ns.stop.id,
+            route,
+            totalCost,
+            modeShare,
+          });
+        }
+      }
 
-      // 2. Logit mode-choice share comparing Transit vs Walking vs Private Car
-      const modeShare = computeTransitModeShare(
-        distMeters,
-        route.totalTravelTimeSec,
-        route.transfers,
-        route.firstFareCents
-      );
+      if (bestByLine.size === 0) continue;
+      const rawCandidates = Array.from(bestByLine.values());
 
-      const effectiveWeight = purposePull * modeShare;
-      if (effectiveWeight <= 0.01) continue;
+      // Softmax (Multinomial Logit) across all (nearby stop x top-3 route) candidates for (cell -> toStop)
+      let minTotalCost = Infinity;
+      for (const c of rawCandidates) {
+        if (c.totalCost < minTotalCost) minTotalCost = c.totalCost;
+      }
+
+      let sumExpU = 0;
+      const expUs = new Array<number>(rawCandidates.length);
+      for (let k = 0; k < rawCandidates.length; k++) {
+        const u = Math.exp(-CHOICE_LOGIT_BETA * (rawCandidates[k].totalCost - minTotalCost));
+        expUs[k] = u;
+        sumExpU += u;
+      }
+      if (sumExpU <= 0) continue;
+
+      const chosenCandidates: CellDestChoice['candidates'] = [];
+      let keptProbSum = 0;
+      for (let k = 0; k < rawCandidates.length; k++) {
+        const prob = expUs[k] / sumExpU;
+        if (prob < 0.002) continue;
+        chosenCandidates.push({
+          fromStopId: rawCandidates[k].fromStopId,
+          route: rawCandidates[k].route,
+          prob,
+          modeShare: rawCandidates[k].modeShare,
+        });
+        keptProbSum += prob;
+      }
+      if (chosenCandidates.length === 0 || keptProbSum <= 0) continue;
+
+      let weightedModeShare = 0;
+      for (const c of chosenCandidates) {
+        c.prob /= keptProbSum;
+        weightedModeShare += c.prob * c.modeShare;
+      }
+
+      const toProf = destStopProfiles.get(toStop.id)!;
+      const purposePull = computePurposeAffinity(cellProf, toProf, timeCurve) / normCell;
+      const destEffectiveWeight = purposePull * weightedModeShare;
+      if (destEffectiveWeight <= 0.01) continue;
 
       reachableDests.push({
         toStopId: toStop.id,
-        firstLineId: route.firstLineId,
-        firstAlightStopId: route.firstAlightStopId,
-        effectiveWeight,
-        modeShare,
+        destEffectiveWeight,
+        candidates: chosenCandidates,
       });
-      effectiveReachableDestWeight += effectiveWeight;
+      effectiveReachableDestWeight += destEffectiveWeight;
     }
 
     if (reachableDests.length === 0 || effectiveReachableDestWeight <= 0) continue;
 
-    // Share of the unlocked city's destinations reachable via competitive transit from this stop
     const networkReachFactor = Math.min(
       1.0,
       Math.pow(effectiveReachableDestWeight / (effectiveReachableDestWeight + cityScale), 0.72)
     );
-    // Concave hub scaling so dense downtown blocks stay realistic instead of spawning stadium crowds
-    const effectiveOrigin = Math.min(115, Math.pow(Math.max(4, oWeight), 0.66));
 
     for (const dest of reachableDests) {
-      const line = state.lines[dest.firstLineId];
-      if (!line) continue;
+      const destShare = dest.destEffectiveWeight / effectiveReachableDestWeight;
+      const destBoost = stopEventBonus.get(dest.toStopId) ?? 1.0;
 
-      const share = dest.effectiveWeight / effectiveReachableDestWeight;
-      const destBoost = stopEventBonus.get(dest.toStopId)?.demandMult ?? 1.0;
-      const originBoost = evBoost?.demandMult ?? 1.0;
+      for (const cand of dest.candidates) {
+        const line = state.lines[cand.route.firstLineId];
+        if (!line) continue;
 
-      // Mode-quality lift: corridors where transit strongly beats cars (high modeShare) attract extra riders.
-      // Fare elasticity is applied strictly once inside computeTransitModeShare (no duplicate priceFactor).
-      const modeQualityFactor = 0.55 + dest.modeShare * 0.85;
+        const originBoost = stopEventBonus.get(cand.fromStopId) ?? 1.0;
+        const modeQualityFactor = 0.55 + cand.modeShare * 0.85;
+        const flowPerSec =
+          cellEffOrig *
+          destShare *
+          cand.prob *
+          networkReachFactor *
+          modeQualityFactor *
+          rateScale *
+          line.utilization *
+          Math.max(originBoost, destBoost);
 
-      const flowPerSec =
-        effectiveOrigin *
-        share *
-        networkReachFactor *
-        modeQualityFactor *
-        rateScale *
-        line.utilization *
-        Math.max(originBoost, destBoost);
+        if (flowPerSec <= 0) continue;
 
-      const resKey = `${fromStop.id}>${dest.toStopId}`;
-      let res = state.reservoirs[resKey];
-      if (!res) {
-        res = { fromStopId: fromStop.id, toStopId: dest.toStopId, accumulator: 0 };
-        state.reservoirs[resKey] = res;
+        const resKey = `${cand.fromStopId}>${dest.toStopId}>${cand.route.firstLineId}`;
+        const existing = flowMap.get(resKey);
+        if (existing) {
+          existing.flowPerSec += flowPerSec;
+        } else {
+          flowMap.set(resKey, {
+            resKey,
+            fromStopId: cand.fromStopId,
+            toStopId: dest.toStopId,
+            firstLineId: cand.route.firstLineId,
+            firstAlightStopId: cand.route.firstAlightStopId,
+            fareCents: cand.route.firstFareCents,
+            flowPerSec,
+          });
+        }
       }
+    }
+  }
 
-      res.accumulator += flowPerSec * dtSimSec;
-      while (res.accumulator >= 1.0 && fromStop.waiting.length < STOP_MAX_QUEUE) {
-        res.accumulator -= 1.0;
-        const p: StopPassenger = {
-          id: nextId(),
-          originStopId: fromStop.id,
-          destinationStopId: dest.toStopId,
-          nextLineId: dest.firstLineId,
-          nextAlighStopId: dest.firstAlightStopId,
-          waitTimeSec: 0,
-          maxPatienceSec: BASE_PATIENCE_SEC * rng.range(0.85, 1.25),
-          fareCents: line.fareCents,
-          isTransfer: false,
-        };
-        fromStop.waiting.push(p);
-      }
+  return Array.from(flowMap.values());
+}
+
+/**
+ * Returns the cached flat passenger arrival flow array, recomputing only when the transit graph
+ * version changes, active events change, or 600 sim-seconds (10 sim-minutes) have elapsed.
+ */
+export function getCachedPassengerFlows(
+  state: WorldState,
+  router: TransitRouter
+): CachedFlowEntry[] {
+  const eventsSig = buildEventsSignature(state);
+  const routerVersion = router.getVersion();
+  const cached = flowCacheByWorld.get(state);
+
+  if (
+    cached &&
+    cached.router === router &&
+    cached.routerVersion === routerVersion &&
+    cached.allowInterCompanyTransfers === state.allowInterCompanyTransfers &&
+    cached.eventsSignature === eventsSig &&
+    cached.demandCellCount === state.demandCells.length &&
+    Math.abs(state.simTimeSec - cached.computedAtSimSec) < FLOW_CACHE_TTL_SIM_SEC
+  ) {
+    return cached.entries;
+  }
+
+  const entries = recomputePassengerFlows(state, router);
+  flowCacheByWorld.set(state, {
+    router,
+    routerVersion: router.getVersion(),
+    allowInterCompanyTransfers: state.allowInterCompanyTransfers,
+    eventsSignature: eventsSig,
+    demandCellCount: state.demandCells.length,
+    computedAtSimSec: state.simTimeSec,
+    entries,
+  });
+  return entries;
+}
+
+/**
+ * Steps passenger arrivals using cached cell-level Logit flows over fractional OD reservoirs,
+ * and advances stop queue waiting timers & abandonment.
+ */
+export function stepPassengers(
+  state: WorldState,
+  dtSimSec: number,
+  router: TransitRouter,
+  finance: FinanceManager,
+  rng: SeededRng,
+  nextId: () => string
+): void {
+  const stops = Object.values(state.stops);
+  if (stops.length < 2) return;
+
+  const flows = getCachedPassengerFlows(state, router);
+
+  // Fast O(flows) tick loop: advance fractional reservoirs and spawn waiting passengers
+  for (let i = 0; i < flows.length; i++) {
+    const entry = flows[i];
+    const fromStop = state.stops[entry.fromStopId];
+    if (!fromStop || fromStop.waiting.length >= STOP_MAX_QUEUE) continue;
+
+    let res = state.reservoirs[entry.resKey];
+    if (!res) {
+      res = { fromStopId: entry.fromStopId, toStopId: entry.toStopId, accumulator: 0 };
+      state.reservoirs[entry.resKey] = res;
+    }
+
+    res.accumulator += entry.flowPerSec * dtSimSec;
+    while (res.accumulator >= 1.0 && fromStop.waiting.length < STOP_MAX_QUEUE) {
+      res.accumulator -= 1.0;
+      const p: StopPassenger = {
+        id: nextId(),
+        originStopId: entry.fromStopId,
+        destinationStopId: entry.toStopId,
+        nextLineId: entry.firstLineId,
+        nextAlighStopId: entry.firstAlightStopId,
+        waitTimeSec: 0,
+        maxPatienceSec: BASE_PATIENCE_SEC * rng.range(0.85, 1.25),
+        fareCents: entry.fareCents,
+        isTransfer: false,
+      };
+      fromStop.waiting.push(p);
     }
   }
 

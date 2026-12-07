@@ -37,6 +37,7 @@ import {
   computeTransitModeShare,
 } from '../src/core/sim/demand';
 import { TransitRouter } from '../src/core/sim/transitGraph';
+import { getCachedPassengerFlows } from '../src/core/sim/passengers';
 import { stepBuses } from '../src/core/sim/buses';
 import { FinanceManager } from '../src/core/economy/finance';
 import {
@@ -1486,6 +1487,356 @@ test('Inter-company transfer pays second company fare, intra-company transfer st
   assert(
     ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeFree,
     'Intra-company transfer must NOT charge fare twice'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 13. Regression: Paired / Neighboring Stops Pick Correct Side Without Terminal Detour
+// ---------------------------------------------------------------------------
+test('Cell-level Logit chooses the direct side of a paired opposite-curb stop without terminal detour', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  // Build paired corridor along y = 0: West (-320, 0) <-> Mid (-60, 0, bidirectional!) <-> East (320, 0)
+  const coords = [
+    { x: -320, y: 0, bidir: false, label: 'West' },
+    { x: -60, y: 0, bidir: true, label: 'Mid' },
+    { x: 320, y: 0, bidir: false, label: 'East' },
+  ];
+  const drafts: PlannedStopDraft[] = coords.map((c, i) => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, c.x, c.y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid spot for ${c.label}`);
+    return {
+      tempId: `p13_${i}`,
+      stopKind: 'bus',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      curbX: proj!.curbX,
+      curbY: proj!.curbY,
+      headingRad: proj!.headingRad,
+      bidirectional: c.bidir && !proj!.isOneWay,
+      isOneWay: proj!.isOneWay,
+      oppositeCurbX: proj!.oppositeCurbX,
+      oppositeCurbY: proj!.oppositeCurbY,
+      oppositeHeadingRad: proj!.oppositeHeadingRad,
+      label: c.label,
+    };
+  });
+
+  const buildRes = engine.dispatch({
+    type: 'BUILD_PLANNED_LINE',
+    companyId: 'company-1',
+    mode: 'bus',
+    isLoop: false,
+    stops: drafts,
+  });
+  assert(buildRes.ok && Boolean(buildRes.createdId), `BUILD_PLANNED_LINE failed: ${buildRes.reason}`);
+  const lineId = buildRes.createdId!;
+  assert(
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId }).ok,
+    'Bus bought for paired corridor'
+  );
+
+  const line = ws.lines[lineId];
+  // Circuit order is [West, MidEastbound, East, MidWestbound]
+  assert(line.stopIds.length === 4, `Expected 4 stops on paired corridor, got ${line.stopIds.length}`);
+  const [westId, midEastId, eastId, midWestId] = line.stopIds;
+  assert(
+    ws.stops[midEastId].pairedStopId === midWestId,
+    'Mid stops are paired across the street'
+  );
+
+  const router = new TransitRouter();
+  const flows = getCachedPassengerFlows(ws, router);
+  const flowOf = (from: string, to: string): number =>
+    flows
+      .filter((f) => f.fromStopId === from && f.toStopId === to)
+      .reduce((acc, f) => acc + f.flowPerSec, 0);
+
+  const directToEast = flowOf(midEastId, eastId);
+  const detourToEast = flowOf(midWestId, eastId);
+  assert(directToEast > 0, 'Direct eastbound mid-stop should have positive flow to East');
+  assert(
+    directToEast / (directToEast + detourToEast) > 0.85,
+    `Expected >85% of East-bound flow to use MidEastbound, got ${(
+      (directToEast / Math.max(1e-9, directToEast + detourToEast)) *
+      100
+    ).toFixed(1)}%`
+  );
+
+  const directToWest = flowOf(midWestId, westId);
+  const detourToWest = flowOf(midEastId, westId);
+  assert(directToWest > 0, 'Direct westbound mid-stop should have positive flow to West');
+  assert(
+    directToWest / (directToWest + detourToWest) > 0.85,
+    `Expected >85% of West-bound flow to use MidWestbound, got ${(
+      (directToWest / Math.max(1e-9, directToWest + detourToWest)) *
+      100
+    ).toFixed(1)}%`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 14. Regression: Two Competing Lines With Close Headways Split Flow (Not 100/0)
+// ---------------------------------------------------------------------------
+test('Top-3 TransitRouter + Logit splits demand between two competing lines with close headways', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+    return res.createdId!;
+  };
+
+  const stopA = buildStopAt(-320, 0, 'West Plaza');
+  const stopB = buildStopAt(320, 0, 'East Station');
+
+  const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: l1Id,
+      stopIds: [stopA, stopB],
+      isLoop: false,
+    }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId: l2Id,
+        stopIds: [stopA, stopB],
+        isLoop: false,
+      }).ok,
+    'Both parallel lines configured'
+  );
+
+  // Line 1: 2 minibuses (slightly faster), Line 2: 2 diesel buses (close headway)
+  assert(
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'minibus', lineId: l1Id }).ok &&
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'minibus', lineId: l1Id }).ok &&
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l2Id }).ok &&
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l2Id }).ok,
+    'Fleet purchased for both competing lines'
+  );
+
+  const router = new TransitRouter();
+  const v0 = router.getVersion();
+  router.invalidate();
+  assert(router.getVersion() === v0 + 1, 'TransitRouter.invalidate() increments version');
+
+  const alts = router.findRoutes(ws, stopA, stopB, false);
+  assert(alts.length === 2, `Expected 2 competing alternatives, got ${alts.length}`);
+  assert(alts[0].firstLineId !== alts[1].firstLineId, 'Alternatives have distinct firstLineId');
+  assert(
+    alts[0].generalizedCostSec <= alts[1].generalizedCostSec,
+    'Alternatives sorted by ascending generalizedCostSec'
+  );
+
+  const flows = getCachedPassengerFlows(ws, router);
+  const f1 = flows.find((f) => f.fromStopId === stopA && f.toStopId === stopB && f.firstLineId === l1Id);
+  const f2 = flows.find((f) => f.fromStopId === stopA && f.toStopId === stopB && f.firstLineId === l2Id);
+  assert(f1 !== undefined && f1.flowPerSec > 0, 'Line 1 receives positive flow');
+  assert(f2 !== undefined && f2.flowPerSec > 0, 'Line 2 receives positive flow');
+  const share1 = f1!.flowPerSec / (f1!.flowPerSec + f2!.flowPerSec);
+  assert(
+    share1 > 0.3 && share1 < 0.7,
+    `Expected balanced Logit split between close competing lines (30-70%), got ${(share1 * 100).toFixed(1)}%`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 15. Regression: Boarding Parallel Same-Direction Line at a Shared Stop
+// ---------------------------------------------------------------------------
+test('Waiting passenger boards arriving parallel bus if direction, inter-company rule, and fare (<=1.25x) match', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  engine.addCompany('company-2', 'ПремиумТранс', '#f97316', false);
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+    return res.createdId!;
+  };
+
+  const stopA = buildStopAt(-320, 0, 'Stop A');
+  const stopB = buildStopAt(-60, 0, 'Stop B');
+  const stopC = buildStopAt(320, 0, 'Stop C');
+
+  const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l3Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l4Co2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-2', mode: 'bus' }).createdId!;
+
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: l1Id,
+      stopIds: [stopA, stopB],
+      isLoop: false,
+    }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId: l2Id,
+        stopIds: [stopA, stopB, stopC],
+        isLoop: false,
+      }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId: l3Id,
+        stopIds: [stopA, stopB],
+        isLoop: false,
+      }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-2',
+        lineId: l4Co2Id,
+        stopIds: [stopA, stopB],
+        isLoop: false,
+      }).ok,
+    'Parallel test lines configured'
+  );
+
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 180 });
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l2Id, fareCents: 200 }); // <= 180 * 1.25 (225)
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l3Id, fareCents: 260 }); // > 225 (too pricey)
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l4Co2Id, fareCents: 180 });
+
+  const bus1 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
+  ];
+  const bus2 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l2Id }).createdId!
+  ];
+  const bus3 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l3Id }).createdId!
+  ];
+  const bus4 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-2', modelId: 'diesel', lineId: l4Co2Id }).createdId!
+  ];
+
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t15_${seq++}`;
+
+  for (const st of Object.values(ws.stops)) st.waiting = [];
+  ws.stops[stopA].waiting.push(
+    {
+      id: 'pax_to_B',
+      originStopId: stopA,
+      destinationStopId: stopB,
+      nextLineId: l1Id,
+      nextAlighStopId: stopB,
+      waitTimeSec: 0,
+      maxPatienceSec: 1800,
+      fareCents: 180,
+      isTransfer: false,
+    },
+    {
+      id: 'pax_to_C_via_B',
+      originStopId: stopA,
+      destinationStopId: stopC,
+      nextLineId: l1Id,
+      nextAlighStopId: stopB,
+      waitTimeSec: 0,
+      maxPatienceSec: 1800,
+      fareCents: 180,
+      isTransfer: true,
+      paidCompanyId: 'company-1',
+    }
+  );
+
+  // 1. Expensive parallel line 3 (€2.60 > €2.25) arrives at A -> nobody boards
+  bus1.dwellRemainingSec = 100;
+  bus2.dwellRemainingSec = 100;
+  bus4.dwellRemainingSec = 100;
+  bus3.direction = -1;
+  bus3.legIndex = ws.lines[l3Id].returnLegs.length - 1;
+  bus3.dwellRemainingSec = 0;
+  bus3.distanceOnLeg = ws.lines[l3Id].returnLegs[bus3.legIndex].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(bus3.passengers.length === 0, 'Passengers must reject parallel line with fare > 1.25x');
+  assert(ws.stops[stopA].waiting.length === 2, 'Both passengers remain waiting');
+
+  // 2. With allowInterCompanyTransfers = false, Company 2 parallel bus must NOT board passenger who already paid Company 1
+  ws.allowInterCompanyTransfers = false;
+  bus3.dwellRemainingSec = 100;
+  bus4.direction = -1;
+  bus4.legIndex = ws.lines[l4Co2Id].returnLegs.length - 1;
+  bus4.dwellRemainingSec = 0;
+  bus4.distanceOnLeg = ws.lines[l4Co2Id].returnLegs[bus4.legIndex].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    bus4.passengers.length === 1 && bus4.passengers[0].destinationStopId === stopB,
+    'Unpaid pax_to_B can board Company 2 parallel line, but paid Company 1 transfer pax must stay'
+  );
+  assert(
+    ws.stops[stopA].waiting.length === 1 && ws.stops[stopA].waiting[0].id === 'pax_to_C_via_B',
+    'Company 1 transfer passenger respects allowInterCompanyTransfers=false'
+  );
+
+  // Re-add pax_to_B to also verify normal parallel boarding + direct-to-destination upgrade on Line 2
+  ws.stops[stopA].waiting.push({
+    id: 'pax_to_B_2',
+    originStopId: stopA,
+    destinationStopId: stopB,
+    nextLineId: l1Id,
+    nextAlighStopId: stopB,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+
+  // 3. Affordable same-company parallel Line 2 (€2.00 <= €2.25, A -> B -> C) arrives at A
+  bus4.dwellRemainingSec = 100;
+  bus2.direction = -1;
+  bus2.legIndex = ws.lines[l2Id].returnLegs.length - 1;
+  bus2.dwellRemainingSec = 0;
+  bus2.distanceOnLeg = ws.lines[l2Id].returnLegs[bus2.legIndex].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+  assert(ws.stops[stopA].waiting.length === 0, 'Both passengers boarded parallel Line 2');
+  assert(bus2.passengers.length === 2, 'Bus 2 now carries both passengers');
+  const upgraded = bus2.passengers.find((p) => p.destinationStopId === stopC);
+  const directB = bus2.passengers.find((p) => p.destinationStopId === stopB);
+  assert(
+    upgraded !== undefined && upgraded.alightStopId === stopC,
+    'Passenger boarding parallel line that reaches final destination upgrades alightStopId to destinationStopId (C)'
+  );
+  assert(
+    directB !== undefined && directB.alightStopId === stopB,
+    'Parallel passenger headed to B keeps alightStopId = B'
   );
 });
 

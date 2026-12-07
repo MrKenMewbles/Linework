@@ -266,7 +266,10 @@ function handleBusStopArrival(
     }
   }
 
-  // 2. Board passengers waiting for this line (and matching upcoming travel direction on non-loop lines)
+  // Stops reachable directly from this stop on this bus's current direction
+  const reachableOnThisBus = upcomingToStopIds ?? lineStopSet;
+
+  // 2. Board passengers waiting for this line OR any parallel same-direction line reaching their target
   let boardedCount = 0;
   let fareSumCents = 0;
   let bonusSumCents = 0;
@@ -274,14 +277,49 @@ function handleBusStopArrival(
   const stillWaiting: StopPassenger[] = [];
 
   for (const pax of stop.waiting) {
-    const directionMatches =
-      upcomingToStopIds === null || upcomingToStopIds.has(pax.nextAlighStopId);
-    if (pax.nextLineId === line.id && directionMatches && bus.passengers.length < spec.capacity) {
+    if (bus.passengers.length >= spec.capacity) {
+      stillWaiting.push(pax);
+      continue;
+    }
+
+    let canBoard = false;
+    let chosenAlightStopId = pax.nextAlighStopId;
+
+    if (pax.nextLineId === line.id) {
+      // Planned line: verify direction on non-loop lines
+      const directionMatches =
+        upcomingToStopIds === null || upcomingToStopIds.has(pax.nextAlighStopId);
+      if (directionMatches) {
+        canBoard = true;
+        chosenAlightStopId = pax.nextAlighStopId;
+      }
+    } else {
+      // Parallel / duplicate line at a shared stop:
+      // 1) reaches destinationStopId or nextAlighStopId directly in this bus's current direction
+      // 2) respects allowInterCompanyTransfers if passenger already paid another company
+      // 3) fare is within +25% of planned line's fare
+      const reachesFinal =
+        pax.destinationStopId !== stopId && reachableOnThisBus.has(pax.destinationStopId);
+      const reachesNextAlight =
+        pax.nextAlighStopId !== stopId && reachableOnThisBus.has(pax.nextAlighStopId);
+      const companyAllowed =
+        state.allowInterCompanyTransfers ||
+        !pax.paidCompanyId ||
+        pax.paidCompanyId === line.companyId;
+      const fareAcceptable = line.fareCents <= pax.fareCents * 1.25;
+
+      if ((reachesFinal || reachesNextAlight) && companyAllowed && fareAcceptable) {
+        canBoard = true;
+        chosenAlightStopId = reachesFinal ? pax.destinationStopId : pax.nextAlighStopId;
+      }
+    }
+
+    if (canBoard) {
       // Intra-company transfers are included in the ticket; transferring to another company requires paying their fare
       const mustPayFare = !pax.isTransfer || pax.paidCompanyId !== line.companyId;
       bus.passengers.push({
         destinationStopId: pax.destinationStopId,
-        alightStopId: pax.nextAlighStopId,
+        alightStopId: chosenAlightStopId,
         paidCompanyId: mustPayFare ? line.companyId : pax.paidCompanyId,
       });
       boardedCount += 1;
