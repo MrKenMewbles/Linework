@@ -1840,6 +1840,242 @@ test('Waiting passenger boards arriving parallel bus if direction, inter-company
   );
 });
 
+// ---------------------------------------------------------------------------
+// 16. Regression: Opposite-Direction Loop Line Detour Rejected on Parallel Boarding
+// ---------------------------------------------------------------------------
+test('Passenger waiting for short clockwise loop leg does not board counter-clockwise detour loop bus', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+    return res.createdId!;
+  };
+
+  // 4 mid-block stops on two-way roads forming a wide square loop
+  const s0 = buildStopAt(-105, 0, 'Loop N');
+  const s1 = buildStopAt(210, -105, 'Loop E');
+  const s2 = buildStopAt(-105, -420, 'Loop S');
+  const s3 = buildStopAt(-420, -105, 'Loop W');
+
+  const cwLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const ccwLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: cwLineId,
+      stopIds: [s0, s1, s2, s3],
+      isLoop: true,
+    }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId: ccwLineId,
+        stopIds: [s0, s3, s2, s1],
+        isLoop: true,
+      }).ok,
+    'CW and CCW loop lines created'
+  );
+
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: cwLineId, fareCents: 180 });
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: ccwLineId, fareCents: 180 });
+
+  // 2 buses on CW line so planned CW travel time (wait + 1 leg) is much faster than CCW 3-leg detour
+  const cwBus1 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: cwLineId }).createdId!
+  ];
+  const cwBus2 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: cwLineId }).createdId!
+  ];
+  const ccwBus = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: ccwLineId }).createdId!
+  ];
+
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t16_${seq++}`;
+
+  const routes = router.findRoutes(ws, s0, s1, false);
+  const cwRoute = routes.find((r) => r.firstLineId === cwLineId);
+  assert(cwRoute !== undefined && cwRoute.reachable, 'CW route from s0 to s1 is reachable');
+
+  for (const st of Object.values(ws.stops)) st.waiting = [];
+  ws.stops[s0].waiting.push({
+    id: 'pax_cw_1hop',
+    originStopId: s0,
+    destinationStopId: s1,
+    nextLineId: cwLineId,
+    nextAlighStopId: s1,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+
+  // Bring CCW bus into s0 (leg whose toStopId === s0)
+  const ccwLine = ws.lines[ccwLineId];
+  const ccwArriveIdx = ccwLine.legs.findIndex((l) => l.toStopId === s0);
+  assert(ccwArriveIdx >= 0, 'Found CCW leg arriving at s0');
+  cwBus1.dwellRemainingSec = 100;
+  cwBus2.dwellRemainingSec = 100;
+  ccwBus.direction = 1;
+  ccwBus.legIndex = ccwArriveIdx;
+  ccwBus.dwellRemainingSec = 0;
+  ccwBus.distanceOnLeg = ccwLine.legs[ccwArriveIdx].lengthMeters - 0.5;
+
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    ccwBus.passengers.length === 0,
+    'Passenger must NOT board counter-clockwise loop bus that takes a long 3-leg detour around the loop'
+  );
+  assert(ws.stops[s0].waiting.length === 1, 'Passenger remains waiting at s0 for CW loop bus');
+
+  // Now bring planned CW bus into s0 -> passenger boards it directly
+  const cwLine = ws.lines[cwLineId];
+  const cwArriveIdx = cwLine.legs.findIndex((l) => l.toStopId === s0);
+  assert(cwArriveIdx >= 0, 'Found CW leg arriving at s0');
+  ccwBus.dwellRemainingSec = 100;
+  cwBus1.direction = 1;
+  cwBus1.legIndex = cwArriveIdx;
+  cwBus1.dwellRemainingSec = 0;
+  cwBus1.distanceOnLeg = cwLine.legs[cwArriveIdx].lengthMeters - 0.5;
+
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    cwBus1.passengers.length === 1 && cwBus1.passengers[0].alightStopId === s1,
+    'Passenger boards planned clockwise loop bus heading directly to s1'
+  );
+  assert(ws.stops[s0].waiting.length === 0, 'Stop queue cleared after CW bus picks up passenger');
+});
+
+// ---------------------------------------------------------------------------
+// 17. Regression: Free Intra-Company Transfer Protected Against Paid Parallel Competitor
+// ---------------------------------------------------------------------------
+test('Transferring passenger waiting for free own-company line skips paid parallel competitor even when inter-company transfers are allowed', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  engine.addCompany('company-2', 'КонкурентЭкспресс', '#22c55e', false);
+  ws.allowInterCompanyTransfers = true;
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+    assert(proj !== null && proj.isValidStopSpot, `Valid spot for ${name}`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      name,
+    });
+    assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+    return res.createdId!;
+  };
+
+  const stopA = buildStopAt(-320, 0, 'Hub West');
+  const stopB = buildStopAt(-60, 0, 'Transfer Hub');
+  const stopC = buildStopAt(320, 0, 'Hub East');
+
+  const line1bId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const line2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-2', mode: 'bus' }).createdId!;
+
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: line1bId,
+      stopIds: [stopB, stopC],
+      isLoop: false,
+    }).ok &&
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-2',
+        lineId: line2Id,
+        stopIds: [stopB, stopC],
+        isLoop: false,
+      }).ok,
+    'Parallel Company 1 and Company 2 transfer legs configured'
+  );
+
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: line1bId, fareCents: 180 });
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: line2Id, fareCents: 180 });
+
+  const bus1b = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line1bId }).createdId!
+  ];
+  const bus2 = ws.buses[
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-2', modelId: 'diesel', lineId: line2Id }).createdId!
+  ];
+
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t17_${seq++}`;
+
+  for (const st of Object.values(ws.stops)) st.waiting = [];
+  ws.stops[stopB].waiting.push({
+    id: 'pax_free_c1_transfer',
+    originStopId: stopA,
+    destinationStopId: stopC,
+    nextLineId: line1bId,
+    nextAlighStopId: stopC,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: true,
+    paidCompanyId: 'company-1',
+  });
+
+  // Company 2's parallel bus arrives at stopB heading to stopC -> must NOT steal Company 1's free transfer
+  bus1b.dwellRemainingSec = 100;
+  bus2.direction = -1;
+  bus2.legIndex = ws.lines[line2Id].returnLegs.length - 1;
+  bus2.dwellRemainingSec = 0;
+  bus2.distanceOnLeg = ws.lines[line2Id].returnLegs[bus2.legIndex].lengthMeters - 0.5;
+
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    bus2.passengers.length === 0 && bus2.todayRevenueCents === 0,
+    'Free intra-company transfer passenger must NOT board paid competitor parallel bus'
+  );
+  assert(
+    ws.stops[stopB].waiting.length === 1 && ws.stops[stopB].waiting[0].id === 'pax_free_c1_transfer',
+    'Transferring passenger remains waiting for their free Company 1 line'
+  );
+
+  // Company 1's planned line arrives -> passenger boards free
+  bus2.dwellRemainingSec = 100;
+  bus1b.direction = -1;
+  bus1b.legIndex = ws.lines[line1bId].returnLegs.length - 1;
+  bus1b.dwellRemainingSec = 0;
+  bus1b.distanceOnLeg = ws.lines[line1bId].returnLegs[bus1b.legIndex].lengthMeters - 0.5;
+
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    bus1b.passengers.length === 1 && bus1b.passengers[0].alightStopId === stopC,
+    'Passenger boards Company 1 planned line'
+  );
+  assert(bus1b.todayRevenueCents === 0, 'Intra-company transfer remains free (0 additional fare)');
+  assert(ws.stops[stopB].waiting.length === 0, 'Stop queue empty after boarding Company 1 line');
+});
+
 runAsyncTests().then(() => {
   console.log(`\nSelf-test summary: ${passed} passed, ${failed} failed.`);
   if (failed > 0) {

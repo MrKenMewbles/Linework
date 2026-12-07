@@ -249,9 +249,32 @@ function handleBusStopArrival(
   }
   bus.passengers = remainingOnBus;
 
-  // For non-loop lines, only board passengers whose alight stop lies along this bus's upcoming direction
+  // Build map of downstream stops reachable from this stop along this bus's upcoming path with estimated ride time
+  const modeReliabilityBonus =
+    line.mode === 'tram' ? 1.12 : line.mode === 'trolleybus' ? 1.04 : 1.0;
+  const cruiseMps = (spec.maxSpeedKmh / 3.6) * 0.72;
+  const effectiveSpeedMps = Math.max(
+    1.8,
+    cruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+  );
+
   let upcomingToStopIds: Set<string> | null = null;
-  if (!line.isLoop && line.returnLegs.length > 0) {
+  const upcomingRideSecByStop = new Map<string, number>();
+
+  if (line.isLoop) {
+    const n = line.legs.length;
+    let accDist = 0;
+    for (let step = 0; step < n; step++) {
+      const uLeg = line.legs[(bus.legIndex + 1 + step) % n];
+      if (uLeg.toStopId === stopId) break;
+      accDist += uLeg.lengthMeters;
+      const rideSec = accDist / effectiveSpeedMps + step * 10;
+      const prev = upcomingRideSecByStop.get(uLeg.toStopId);
+      if (prev === undefined || rideSec < prev) {
+        upcomingRideSecByStop.set(uLeg.toStopId, rideSec);
+      }
+    }
+  } else {
     const currentLegs = getActiveLegs(line, bus.direction);
     let upcomingLegs: LineLeg[];
     if (bus.legIndex + 1 < currentLegs.length) {
@@ -260,14 +283,24 @@ function handleBusStopArrival(
       const nextDir: 1 | -1 = bus.direction === 1 ? -1 : 1;
       upcomingLegs = getActiveLegs(line, nextDir);
     }
-    upcomingToStopIds = new Set<string>();
-    for (const uLeg of upcomingLegs) {
-      upcomingToStopIds.add(uLeg.toStopId);
+    if (line.returnLegs.length > 0) {
+      upcomingToStopIds = new Set<string>();
+    }
+    let accDist = 0;
+    for (let step = 0; step < upcomingLegs.length; step++) {
+      const uLeg = upcomingLegs[step];
+      if (upcomingToStopIds) {
+        upcomingToStopIds.add(uLeg.toStopId);
+      }
+      if (uLeg.toStopId === stopId) break;
+      accDist += uLeg.lengthMeters;
+      const rideSec = accDist / effectiveSpeedMps + step * 10;
+      const prev = upcomingRideSecByStop.get(uLeg.toStopId);
+      if (prev === undefined || rideSec < prev) {
+        upcomingRideSecByStop.set(uLeg.toStopId, rideSec);
+      }
     }
   }
-
-  // Stops reachable directly from this stop on this bus's current direction
-  const reachableOnThisBus = upcomingToStopIds ?? lineStopSet;
 
   // 2. Board passengers waiting for this line OR any parallel same-direction line reaching their target
   let boardedCount = 0;
@@ -295,22 +328,43 @@ function handleBusStopArrival(
       }
     } else {
       // Parallel / duplicate line at a shared stop:
-      // 1) reaches destinationStopId or nextAlighStopId directly in this bus's current direction
-      // 2) respects allowInterCompanyTransfers if passenger already paid another company
+      // 1) protect free intra-company transfer: do not switch from an active free same-company line to a paid competitor
+      // 2) respect allowInterCompanyTransfers if passenger already paid another company
       // 3) fare is within +25% of planned line's fare
-      const reachesFinal =
-        pax.destinationStopId !== stopId && reachableOnThisBus.has(pax.destinationStopId);
-      const reachesNextAlight =
-        pax.nextAlighStopId !== stopId && reachableOnThisBus.has(pax.nextAlighStopId);
+      // 4) ride time on this arriving bus (0 wait) is <= planned route's total travel time (wait + ride)
+      const plannedLine = state.lines[pax.nextLineId];
+      const preservesFreeTransfer =
+        Boolean(pax.isTransfer && pax.paidCompanyId) &&
+        Boolean(plannedLine && !plannedLine.isBroken && plannedLine.companyId === pax.paidCompanyId) &&
+        line.companyId !== pax.paidCompanyId;
+
       const companyAllowed =
         state.allowInterCompanyTransfers ||
         !pax.paidCompanyId ||
         pax.paidCompanyId === line.companyId;
       const fareAcceptable = line.fareCents <= pax.fareCents * 1.25;
 
-      if ((reachesFinal || reachesNextAlight) && companyAllowed && fareAcceptable) {
-        canBoard = true;
-        chosenAlightStopId = reachesFinal ? pax.destinationStopId : pax.nextAlighStopId;
+      if (!preservesFreeTransfer && companyAllowed && fareAcceptable) {
+        const isParallelCompetitive = (targetStopId: string): boolean => {
+          if (targetStopId === stopId) return false;
+          const thisBusRideSec = upcomingRideSecByStop.get(targetStopId);
+          if (thisBusRideSec === undefined) return false;
+          const routes = router.findRoutes(state, stopId, targetStopId, false);
+          const plannedRoute =
+            routes.find((r) => r.firstLineId === pax.nextLineId) ?? routes[0];
+          return !plannedRoute || thisBusRideSec <= plannedRoute.totalTravelTimeSec;
+        };
+
+        if (isParallelCompetitive(pax.destinationStopId)) {
+          canBoard = true;
+          chosenAlightStopId = pax.destinationStopId;
+        } else if (
+          pax.nextAlighStopId !== pax.destinationStopId &&
+          isParallelCompetitive(pax.nextAlighStopId)
+        ) {
+          canBoard = true;
+          chosenAlightStopId = pax.nextAlighStopId;
+        }
       }
     }
 
