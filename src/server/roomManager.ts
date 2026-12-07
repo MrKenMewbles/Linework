@@ -81,6 +81,7 @@ interface SocketBinding {
   companyId: string | null;
   windowStartMs: number;
   msgCountInWindow: number;
+  inFlightRoomAction: boolean;
 }
 
 function generateRoomCode(): string {
@@ -288,6 +289,7 @@ export class MultiplayerRoomManager {
       companyId: null,
       windowStartMs: Date.now(),
       msgCountInWindow: 0,
+      inFlightRoomAction: false,
     };
     this.socketBindings.set(ws, binding);
 
@@ -332,21 +334,23 @@ export class MultiplayerRoomManager {
     });
   }
 
-  private detachSocket(ws: WebSocket): void {
-    const binding = this.socketBindings.get(ws);
-    this.socketBindings.delete(ws);
-    if (!binding?.roomCode || !binding.companyId) return;
+  private detachFromCurrentRoom(ws: WebSocket, binding: SocketBinding): void {
+    if (!binding.roomCode || !binding.companyId) return;
+    const prevRoomCode = binding.roomCode;
+    const prevCompanyId = binding.companyId;
+    binding.roomCode = null;
+    binding.companyId = null;
 
-    const room = this.rooms.get(binding.roomCode);
+    const room = this.rooms.get(prevRoomCode);
     if (!room) return;
-    const player = room.players.get(binding.companyId);
+    const player = room.players.get(prevCompanyId);
     if (player && player.socket === ws) {
       player.socket = null;
       player.lastSeenMs = Date.now();
     }
 
     // Transfer host role automatically if host went offline and another player is online
-    if (room.hostCompanyId === binding.companyId) {
+    if (room.hostCompanyId === prevCompanyId) {
       for (const candidate of room.players.values()) {
         if (candidate.socket && candidate.socket.readyState === 1) {
           room.hostCompanyId = candidate.companyId;
@@ -356,6 +360,13 @@ export class MultiplayerRoomManager {
     }
 
     this.broadcastPlayers(room);
+  }
+
+  private detachSocket(ws: WebSocket): void {
+    const binding = this.socketBindings.get(ws);
+    this.socketBindings.delete(ws);
+    if (!binding) return;
+    this.detachFromCurrentRoom(ws, binding);
   }
 
   private async handleMessage(
@@ -370,6 +381,14 @@ export class MultiplayerRoomManager {
 
     if (msg.type === 'room:create') {
       const reqId = typeof msg.reqId === 'string' ? msg.reqId.slice(0, 48) : 'create';
+      if (binding.inFlightRoomAction) {
+        sendJson(ws, {
+          type: 'room:error',
+          reqId,
+          message: 'Создание комнаты уже выполняется, подождите',
+        });
+        return;
+      }
       if (this.rooms.size >= MAX_ROOMS) {
         sendJson(ws, {
           type: 'room:error',
@@ -385,6 +404,7 @@ export class MultiplayerRoomManager {
         return;
       }
       const playerName = sanitizePlayerName(msg.playerName);
+      binding.inFlightRoomAction = true;
 
       try {
         const initialTile = await this.loadNormalizedTile(
@@ -392,6 +412,23 @@ export class MultiplayerRoomManager {
           city.originLat,
           city.originLon
         );
+
+        // Abort cleanly if the client disconnected while the initial tile was loading
+        if (!this.socketBindings.has(ws) || ws.readyState !== 1) {
+          return;
+        }
+        if (this.rooms.size >= MAX_ROOMS) {
+          sendJson(ws, {
+            type: 'room:error',
+            reqId,
+            message: 'На сервере достигнут лимит активных комнат — попробуйте позже',
+          });
+          return;
+        }
+
+        if (binding.roomCode) {
+          this.detachFromCurrentRoom(ws, binding);
+        }
 
         let code = generateRoomCode();
         while (this.rooms.has(code)) {
@@ -454,12 +491,22 @@ export class MultiplayerRoomManager {
           reqId,
           message: 'Не удалось создать комнату — попробуйте ещё раз',
         });
+      } finally {
+        binding.inFlightRoomAction = false;
       }
       return;
     }
 
     if (msg.type === 'room:join') {
       const reqId = typeof msg.reqId === 'string' ? msg.reqId.slice(0, 48) : 'join';
+      if (binding.inFlightRoomAction) {
+        sendJson(ws, {
+          type: 'room:error',
+          reqId,
+          message: 'Подключение к комнате уже выполняется, подождите',
+        });
+        return;
+      }
       const code = sanitizeRoomCode(msg.roomCode);
       const room = this.rooms.get(code);
       if (!room) {
@@ -525,6 +572,10 @@ export class MultiplayerRoomManager {
       const currentHost = room.players.get(room.hostCompanyId);
       if (!currentHost?.socket || currentHost.socket.readyState !== 1) {
         room.hostCompanyId = session.companyId;
+      }
+
+      if (binding.roomCode && binding.roomCode !== room.code) {
+        this.detachFromCurrentRoom(ws, binding);
       }
 
       room.lastActiveMs = Date.now();
@@ -604,7 +655,7 @@ export class MultiplayerRoomManager {
       }
 
       room.lastActiveMs = Date.now();
-      const result: CommandResult = room.engine.dispatch(safeCmd);
+      let result: CommandResult = room.engine.dispatch(safeCmd);
 
       // Load newly unlocked OSM tile server-side so all clients share the exact expanded city
       if (result.ok && result.tileKeyToLoad) {
@@ -619,6 +670,9 @@ export class MultiplayerRoomManager {
               room.city.originLon
             );
             room.engine.addLoadedTile(tile, binding.companyId);
+          } catch {
+            room.engine.cancelPendingTileUnlock(key);
+            result = { ok: false, reason: 'Не удалось загрузить новый сектор карты' };
           } finally {
             room.pendingTileLoads.delete(key);
           }

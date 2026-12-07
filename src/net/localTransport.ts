@@ -80,15 +80,22 @@ export class LocalGameTransport implements IGameTransport {
     const result = this.engine.dispatch(cmd);
 
     if (result.ok && result.tileKeyToLoad) {
+      const keyToLoad = result.tileKeyToLoad;
       const state = this.engine.getState();
-      const tileId = parseTileKey(result.tileKeyToLoad);
-      const tile = await this.tileProvider.loadTile(
-        tileId,
-        state.city.originLat,
-        state.city.originLon
-      );
-      this.engine.addLoadedTile(tile, cmd.companyId);
-      for (const fn of this.tileAddedListeners) fn(tile);
+      const tileId = parseTileKey(keyToLoad);
+      try {
+        const tile = await this.tileProvider.loadTile(
+          tileId,
+          state.city.originLat,
+          state.city.originLon
+        );
+        this.engine.addLoadedTile(tile, cmd.companyId);
+        for (const fn of this.tileAddedListeners) fn(tile);
+      } catch {
+        this.engine.cancelPendingTileUnlock(keyToLoad);
+        this.emitSnapshot();
+        return { ok: false, reason: 'Не удалось загрузить новый сектор карты' };
+      }
     }
 
     const events = this.engine.drainVisualEvents();

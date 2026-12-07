@@ -359,32 +359,35 @@ export function computeOverlayAnalytics(
     topDests.reduce((acc, c) => acc + c.totalWeight, 0)
   );
 
-  // Precompute which active stops are within catchment of each cell
+  // Precompute which active stops are within catchment of each cell,
+  // and attribute each cell's demand weight to its nearest ACTIVE stop within catchment
   const cellCatchmentActiveStops = new Map<string, string[]>();
   const cellHasAnyStop = new Map<string, boolean>();
+  const demandByStop = new Map<string, number>();
   for (const cell of cells) {
     const activeNear: string[] = [];
     let hasAny = false;
+    let nearestActiveId: string | null = null;
+    let nearestActiveDist = Infinity;
     for (const st of stops) {
       const d = Math.hypot(st.x - cell.x, st.y - cell.y);
       if (d <= STOP_CATCHMENT_RADIUS_M) {
         hasAny = true;
         if (activeStopIds.has(st.id)) {
           activeNear.push(st.id);
+          if (d < nearestActiveDist) {
+            nearestActiveDist = d;
+            nearestActiveId = st.id;
+          }
         }
       }
     }
     cellCatchmentActiveStops.set(cell.id, activeNear);
     cellHasAnyStop.set(cell.id, hasAny);
-  }
-
-  // For each stop, compute weighted city demand it serves so accessibility is exact
-  const demandByStop = new Map<string, number>();
-  for (const cell of cells) {
-    if (cell.nearestStopId && activeStopIds.has(cell.nearestStopId)) {
+    if (nearestActiveId) {
       demandByStop.set(
-        cell.nearestStopId,
-        (demandByStop.get(cell.nearestStopId) ?? 0) + cell.totalWeight
+        nearestActiveId,
+        (demandByStop.get(nearestActiveId) ?? 0) + cell.totalWeight
       );
     }
   }

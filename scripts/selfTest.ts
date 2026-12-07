@@ -14,7 +14,9 @@
 
 import * as THREE from 'three';
 import {
+  buildStitchedRoadGraph,
   CoreEngine,
+  findShortestRoadPath,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
   projectPointToRoadGraph,
@@ -33,13 +35,21 @@ import {
   resolveLegEdgeDirections,
 } from '../src/scene/builders/buildRoads';
 import {
+  computeOverlayAnalytics,
   computePurposeAffinity,
   computeTransitModeShare,
 } from '../src/core/sim/demand';
 import { TransitRouter } from '../src/core/sim/transitGraph';
 import { getCachedPassengerFlows } from '../src/core/sim/passengers';
 import { stepBuses } from '../src/core/sim/buses';
+import { stepCityEvents } from '../src/core/sim/events';
+import { SeededRng } from '../src/core/sim/prng';
+import {
+  computeLineDetailedAnalytics,
+  computeStopDetailedAnalytics,
+} from '../src/core/sim/analytics';
 import { FinanceManager } from '../src/core/economy/finance';
+import { processDailyLoanPayments, takeCompanyLoan } from '../src/core/economy/loans';
 import {
   MultiplayerRoomManager,
   sanitizeCityConfig,
@@ -2074,6 +2084,670 @@ test('Transferring passenger waiting for free own-company line skips paid parall
   );
   assert(bus1b.todayRevenueCents === 0, 'Intra-company transfer remains free (0 additional fare)');
   assert(ws.stops[stopB].waiting.length === 0, 'Stop queue empty after boarding Company 1 line');
+});
+
+// ---------------------------------------------------------------------------
+// 18. Regression: BUILD_PLANNED_LINE Atomicity & Tram Rail Cost / Track Reuse
+// ---------------------------------------------------------------------------
+test('BUILD_PLANNED_LINE is atomic on draft errors/low cash, and tram rails mark tramTrack without double-charge', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const company = ws.companies['company-1'];
+
+  const mkDraft = (x: number, y: number, idx: number, stopKind: 'bus' | 'tram' = 'bus'): PlannedStopDraft => {
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, stopKind === 'tram');
+    assert(proj !== null && proj.isValidStopSpot, `Valid spot at (${x},${y})`);
+    return {
+      tempId: `d18_${idx}`,
+      stopKind,
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+      curbX: proj!.curbX,
+      curbY: proj!.curbY,
+      headingRad: proj!.headingRad,
+      bidirectional: false,
+      isOneWay: proj!.isOneWay,
+      oppositeCurbX: proj!.oppositeCurbX,
+      oppositeCurbY: proj!.oppositeCurbY,
+      oppositeHeadingRad: proj!.oppositeHeadingRad,
+      label: `Stop ${idx}`,
+    };
+  };
+
+  // 1) Draft #1 valid, draft #2 at intersection (0, 0) -> MUST fail atomically with 0 stops & 0 cash spent
+  const cashBeforeFail = company.cashCents;
+  const badDraft2: PlannedStopDraft = {
+    ...mkDraft(-320, 0, 1),
+    tempId: 'd18_bad',
+    snapX: 0,
+    snapY: 0,
+    cursorX: 0,
+    cursorY: 0,
+  };
+  const failRes = engine.dispatch({
+    type: 'BUILD_PLANNED_LINE',
+    companyId: 'company-1',
+    mode: 'bus',
+    isLoop: false,
+    stops: [mkDraft(-320, 0, 0), badDraft2],
+  });
+  assert(!failRes.ok, 'BUILD_PLANNED_LINE must fail when draft #2 is on an intersection');
+  assert(Object.keys(ws.stops).length === 0, 'Failed BUILD_PLANNED_LINE must not leak draft #1 stop');
+  assert(Object.keys(ws.lines).length === 0, 'Failed BUILD_PLANNED_LINE must not create a line');
+  assert(company.cashCents === cashBeforeFail, 'Failed BUILD_PLANNED_LINE must not deduct cash');
+
+  // 2) Tram rail affordability check & edge.tramTrack reuse in APPEND_STOP_TO_LINE and SET_LINE_STOPS
+  const tramStopA = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    stopKind: 'tram',
+    ...(() => {
+      const p = projectPointToRoadGraph(ws.roadGraph, -320, 0, 60, true)!;
+      return { edgeId: p.edgeId, distAlongEdge: p.distAlongEdge, snapX: p.snapX, snapY: p.snapY };
+    })(),
+    name: 'Tram A',
+  }).createdId!;
+  const tramStopB = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    stopKind: 'tram',
+    ...(() => {
+      const p = projectPointToRoadGraph(ws.roadGraph, 320, 0, 60, true)!;
+      return { edgeId: p.edgeId, distAlongEdge: p.distAlongEdge, snapX: p.snapX, snapY: p.snapY };
+    })(),
+    name: 'Tram B',
+  }).createdId!;
+
+  const t1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'tram' }).createdId!;
+  assert(
+    engine.dispatch({ type: 'APPEND_STOP_TO_LINE', companyId: 'company-1', lineId: t1Id, stopId: tramStopA }).ok,
+    'Append first tram stop'
+  );
+
+  // Set cash too low for rail laying -> APPEND_STOP_TO_LINE and SET_LINE_STOPS must reject without negative balance
+  company.cashCents = 100;
+  const lowCashAppend = engine.dispatch({
+    type: 'APPEND_STOP_TO_LINE',
+    companyId: 'company-1',
+    lineId: t1Id,
+    stopId: tramStopB,
+  });
+  assert(!lowCashAppend.ok, 'APPEND_STOP_TO_LINE must reject tram rails when cash is insufficient');
+  assert(company.cashCents === 100, 'Rejected APPEND_STOP_TO_LINE leaves cash untouched');
+  assert(ws.lines[t1Id].stopIds.length === 1, 'Rejected APPEND_STOP_TO_LINE reverts stopIds');
+
+  const lowCashSet = engine.dispatch({
+    type: 'SET_LINE_STOPS',
+    companyId: 'company-1',
+    lineId: t1Id,
+    stopIds: [tramStopA, tramStopB],
+  });
+  assert(!lowCashSet.ok, 'SET_LINE_STOPS must reject tram rails when cash is insufficient');
+  assert(company.cashCents === 100, 'Rejected SET_LINE_STOPS leaves cash untouched');
+
+  // Give sufficient funds: APPEND_STOP_TO_LINE charges rail once and marks edges tramTrack = true
+  company.cashCents = 500_000;
+  const okAppend = engine.dispatch({
+    type: 'APPEND_STOP_TO_LINE',
+    companyId: 'company-1',
+    lineId: t1Id,
+    stopId: tramStopB,
+  });
+  assert(okAppend.ok, `APPEND_STOP_TO_LINE with sufficient funds should succeed: ${okAppend.reason}`);
+  assert(company.cashCents < 500_000, 'Laying new tram rails deducts rail CAPEX');
+  const allMarked = ws.lines[t1Id].legs.every((leg) =>
+    leg.edgeIds.every((eid) => Boolean(ws.roadGraph.edges[eid]?.tramTrack))
+  );
+  assert(allMarked, 'APPEND_STOP_TO_LINE must mark traversed edges with tramTrack = true');
+
+  // Building a second tram line along the exact same rails must cost €0 in rail CAPEX
+  const cashBeforeSecondTram = company.cashCents;
+  const t2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'tram' }).createdId!;
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: t2Id,
+      stopIds: [tramStopA, tramStopB],
+    }).ok,
+    'Second tram line on existing tracks succeeds'
+  );
+  assert(
+    company.cashCents === cashBeforeSecondTram,
+    'Second tram line reusing already-laid tramTrack edges must not be charged again'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 19. Regression: 2-Stop Loop Reset, Waiting Cleanup on Delete & Unique Line Codes
+// ---------------------------------------------------------------------------
+test('REMOVE_STOP resets 2-stop loop with returnLegs, cleans waiting passengers, and line codes stay unique', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false)!;
+    return engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+    }).createdId!;
+  };
+
+  const sA = buildStopAt(-320, 0, 'A');
+  const sB = buildStopAt(0, -110, 'B');
+  const sC = buildStopAt(320, 0, 'C');
+
+  const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  assert(ws.lines[l1Id].code === 'M1' && ws.lines[l2Id].code === 'M2', 'Initial codes M1 and M2');
+
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: l1Id,
+      stopIds: [sA, sB, sC],
+      isLoop: true,
+    }).ok,
+    '3-stop loop created'
+  );
+  assert(ws.lines[l1Id].isLoop === true && ws.lines[l1Id].legs.length === 3, 'Loop has 3 legs');
+
+  // Seed waiting passenger for l2Id at sA -> DELETE_LINE l2Id must clean them up without abandonment
+  ws.stops[sA].waiting.push({
+    id: 'orphan_pax',
+    originStopId: sA,
+    destinationStopId: sC,
+    nextLineId: l2Id,
+    nextAlighStopId: sC,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+  ws.reservoirs[`${sA}>${sC}>${l2Id}`] = { fromStopId: sA, toStopId: sC, accumulator: 0.7 };
+
+  assert(engine.dispatch({ type: 'DELETE_LINE', companyId: 'company-1', lineId: l1Id }).ok, 'Delete M1');
+  const l3Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  assert(
+    ws.lines[l3Id].code === 'M1',
+    `New line after deleting M1 while M2 exists must get unused code M1 (not duplicate M2), got ${ws.lines[l3Id].code}`
+  );
+
+  assert(engine.dispatch({ type: 'DELETE_LINE', companyId: 'company-1', lineId: l2Id }).ok, 'Delete M2');
+  assert(ws.stops[sA].waiting.length === 0, 'DELETE_LINE clears waiting passengers for deleted line');
+  assert(
+    ws.reservoirs[`${sA}>${sC}>${l2Id}`] === undefined,
+    'DELETE_LINE removes stale reservoir entries for deleted line'
+  );
+
+  // Now put 3-stop loop on l3Id and REMOVE_STOP sB -> must reset isLoop=false and build returnLegs!
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: l3Id,
+      stopIds: [sA, sB, sC],
+      isLoop: true,
+    }).ok,
+    'Set 3-stop loop on l3'
+  );
+  assert(engine.dispatch({ type: 'REMOVE_STOP', companyId: 'company-1', stopId: sB }).ok, 'Remove sB');
+  assert(
+    ws.lines[l3Id].isLoop === false && ws.lines[l3Id].returnLegs.length > 0,
+    'REMOVE_STOP dropping loop below 3 stops must set isLoop=false and generate returnLegs'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 20. Regression: UNLOCK_TILE Pending Guard/Refund, addLoadedTile Tram Sync & Save/Load Broken Line Buses
+// ---------------------------------------------------------------------------
+test('UNLOCK_TILE prevents double-charge and refunds on cancel; loadSerialized keeps buses on broken lines', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const company = ws.companies['company-1'];
+
+  const neighbors = engine.getUnlockableNeighbors('company-1');
+  assert(neighbors.length > 0, 'Has unlockable neighbor tiles');
+  const target = neighbors[0];
+  const cashStart = company.cashCents;
+
+  const unlock1 = engine.dispatch({ type: 'UNLOCK_TILE', companyId: 'company-1', tileKey: target.tileKey });
+  assert(unlock1.ok && unlock1.tileKeyToLoad === target.tileKey, 'First UNLOCK_TILE succeeds');
+  assert(company.cashCents === cashStart - target.costCents, 'First UNLOCK_TILE charges once');
+
+  const unlock2 = engine.dispatch({ type: 'UNLOCK_TILE', companyId: 'company-1', tileKey: target.tileKey });
+  assert(!unlock2.ok, 'Duplicate UNLOCK_TILE while pending must be rejected');
+  assert(company.cashCents === cashStart - target.costCents, 'Duplicate UNLOCK_TILE must not double-charge');
+
+  engine.cancelPendingTileUnlock(target.tileKey);
+  assert(company.cashCents === cashStart, 'cancelPendingTileUnlock refunds full tile cost');
+
+  // Save/load must preserve a bus attached to a temporarily broken line (legs.length === 0)
+  const pA = projectPointToRoadGraph(ws.roadGraph, -320, 0, 60, false)!;
+  const pB = projectPointToRoadGraph(ws.roadGraph, 320, 0, 60, false)!;
+  const sA = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pA.edgeId,
+    distAlongEdge: pA.distAlongEdge,
+    snapX: pA.snapX,
+    snapY: pA.snapY,
+    name: 'West',
+  }).createdId!;
+  const sB = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pB.edgeId,
+    distAlongEdge: pB.distAlongEdge,
+    snapX: pB.snapX,
+    snapY: pB.snapY,
+    name: 'East',
+  }).createdId!;
+  const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: [sA, sB] });
+  const busId = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId }).createdId!;
+
+  // Temporarily break line by removing sB
+  engine.dispatch({ type: 'REMOVE_STOP', companyId: 'company-1', stopId: sB });
+  assert(ws.lines[lineId].isBroken && ws.lines[lineId].legs.length === 0, 'Line is temporarily broken');
+
+  const saved = engine.serialize();
+  const engine2 = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  engine2.loadSerialized(saved, [tile]);
+  assert(
+    Boolean(engine2.getState().buses[busId]),
+    'loadSerialized must preserve buses on temporarily broken lines instead of deleting them'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 21. Regression: RoadGraph Layer Isolation (Bridge Over Ground Road) + Portal Stitching
+// ---------------------------------------------------------------------------
+test('buildStitchedRoadGraph isolates mid-span bridge vertices from ground road underneath while connecting portals', () => {
+  const tile: NormalizedTileData = {
+    tileKey: '14/8845/5564',
+    tileId: { z: 14, x: 8845, y: 5564 },
+    originLat: 50.0875,
+    originLon: 14.4213,
+    source: 'fallback',
+    boundsMeters: { minX: -200, maxX: 200, minY: -200, maxY: 200 },
+    roads: [
+      // Ground north-south road with explicit vertex at (0, 0) passing under bridge
+      {
+        id: 'ground_ns',
+        roadClass: 'primary',
+        widthMeters: 10,
+        speedKmh: 50,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 0,
+        name: 'Underpass St',
+        points: [
+          { x: 0, y: -150 },
+          { x: 0, y: 0 },
+          { x: 0, y: 150 },
+        ],
+      },
+      // Ground east-west approaches at (-150..-100) and (100..150) connecting to bridge portals
+      {
+        id: 'ground_w',
+        roadClass: 'primary',
+        widthMeters: 10,
+        speedKmh: 50,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 0,
+        name: 'West Approach',
+        points: [
+          { x: -150, y: 0 },
+          { x: -100, y: 0 },
+        ],
+      },
+      {
+        id: 'ground_e',
+        roadClass: 'primary',
+        widthMeters: 10,
+        speedKmh: 50,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 0,
+        name: 'East Approach',
+        points: [
+          { x: 100, y: 0 },
+          { x: 150, y: 0 },
+        ],
+      },
+      // Ground perimeter connector at y = -150 so both ground roads share one component
+      {
+        id: 'ground_south_link',
+        roadClass: 'secondary',
+        widthMeters: 8,
+        speedKmh: 40,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 0,
+        name: 'South Ring',
+        points: [
+          { x: -150, y: 0 },
+          { x: -150, y: -150 },
+          { x: 0, y: -150 },
+          { x: 150, y: -150 },
+          { x: 150, y: 0 },
+        ],
+      },
+      // Bridge (layer = 1) from (-100, 0) -> (0, 0) -> (100, 0) sharing (0, 0) XY with ground_ns!
+      {
+        id: 'bridge_ew',
+        roadClass: 'primary',
+        widthMeters: 10,
+        speedKmh: 50,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 1,
+        name: 'Overpass Bridge',
+        points: [
+          { x: -100, y: 0 },
+          { x: 0, y: 0 },
+          { x: 100, y: 0 },
+        ],
+      },
+    ],
+    buildings: [],
+    landcover: [],
+    pois: [],
+    streetLabels: [],
+    densityFactor: 1,
+  };
+
+  const graph = buildStitchedRoadGraph([tile]);
+  const groundMid = graph.nodes['n_0_0'];
+  const bridgeMid = graph.nodes['n_0_0_l1'];
+  assert(Boolean(groundMid), 'Ground node n_0_0 exists');
+  assert(
+    !bridgeMid || groundMid.id !== bridgeMid.id,
+    'Bridge mid-span must NOT merge into ground node n_0_0'
+  );
+  // All edges incident to ground n_0_0 must have layer === 0
+  const groundIncidentLayers = (graph.adjacency['n_0_0'] ?? []).map((eid) => graph.edges[eid]?.layer);
+  assert(
+    groundIncidentLayers.length > 0 && groundIncidentLayers.every((l) => l === 0),
+    `Ground node n_0_0 must only connect to layer 0 edges, got layers: ${groundIncidentLayers.join(',')}`
+  );
+
+  // Portals at (-100, 0) and (100, 0) MUST remain connected so routing across the bridge works!
+  const acrossBridge = findShortestRoadPath(graph, 'n_-300_0', 'n_300_0');
+  assert(
+    acrossBridge.found && acrossBridge.lengthMeters < 350,
+    `Routing across bridge portals (-150,0 -> 150,0) must succeed directly (~300m), got found=${acrossBridge.found} len=${acrossBridge.lengthMeters}`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 22. Regression: No Same-Tick Transfer Re-Boarding, Direction-Aware Headway & Mid-Leg Bus Dwell
+// ---------------------------------------------------------------------------
+test('Alighting transfer passenger does not re-board same bus; non-loop departures separate directions; mid-leg BUY_BUS has 0 dwell', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  const buildStopAt = (x: number, y: number, name: string): string => {
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false)!;
+    return engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+    }).createdId!;
+  };
+
+  const sA = buildStopAt(-320, 0, 'A');
+  const sB = buildStopAt(-60, 0, 'B');
+  const sC = buildStopAt(320, 0, 'C');
+
+  const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: [sA, sB, sC], isLoop: false });
+  const bus1Id = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId }).createdId!;
+  const bus2Id = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId }).createdId!;
+
+  const bus1 = ws.buses[bus1Id];
+  const bus2 = ws.buses[bus2Id];
+  assert(bus1.distanceOnLeg === 0 && bus1.dwellRemainingSec > 0, 'Bus spawned at stop starts dwelling');
+  assert(bus2.distanceOnLeg > 0 && bus2.dwellRemainingSec === 0, 'Bus spawned mid-leg must start with dwellRemainingSec = 0');
+
+  // Test non-loop direction-aware lastDepartureByLine at shared stop sB
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  let seq = 1;
+  const nextId = () => `t22_${seq++}`;
+
+  ws.simTimeSec = 30_000;
+  bus1.direction = 1;
+  bus1.legIndex = 1; // from sB -> sC
+  bus1.distanceOnLeg = 0;
+  bus1.dwellRemainingSec = 0.01;
+  bus2.dwellRemainingSec = 100;
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    ws.stops[sB].lastDepartureByLine[`${lineId}:1`] === 30_000,
+    'Outbound departure from sB records direction-keyed timestamp lineId:1'
+  );
+  assert(
+    ws.stops[sB].lastDepartureByLine[`${lineId}:-1`] === undefined,
+    'Return direction key lineId:-1 remains independent'
+  );
+
+  // Test no same-tick re-boarding: passenger alights at sB with destination sC (re-routing onto same line)
+  ws.stops[sB].waiting = [];
+  bus1.direction = 1;
+  bus1.legIndex = 0; // sA -> sB
+  bus1.dwellRemainingSec = 0;
+  bus1.distanceOnLeg = ws.lines[lineId].legs[0].lengthMeters - 0.5;
+  bus1.passengers = [
+    { destinationStopId: sC, alightStopId: sB, paidCompanyId: 'company-1' },
+  ];
+  stepBuses(ws, 1.0, router, finance, nextId, () => {});
+  assert(
+    bus1.passengers.length === 0,
+    'Transferring passenger alighting at sB must NOT immediately re-board the exact same bus in the same tick'
+  );
+  assert(
+    ws.stops[sB].waiting.length === 1 && ws.stops[sB].waiting[0].destinationStopId === sC,
+    'Alighted transfer passenger waits at sB for the next bus'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 23. Regression: getHudSnapshot Is Read-Only and Does Not Swallow Milestone Visual Events
+// ---------------------------------------------------------------------------
+test('getHudSnapshot does not mutate completedMilestones or swallow milestone visual events', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const company = ws.companies['company-1'];
+
+  // Satisfy 'first_hundred' milestone (>= 150 passengers carried)
+  company.totalPassengersCarried = 160;
+  assert(company.completedMilestones.length === 0, 'No milestones completed initially');
+
+  // Calling getHudSnapshot repeatedly must NOT mutate completedMilestones or starRating
+  const hud = engine.getHudSnapshot('company-1');
+  assert(
+    company.completedMilestones.length === 0,
+    'getHudSnapshot must NOT push into company.completedMilestones'
+  );
+  assert(company.starRating === 1, 'getHudSnapshot must NOT mutate company.starRating');
+  assert(
+    hud.milestones.some((m) => m.id === 'first_hundred' && m.completed),
+    'HUD still reports accurate milestone progress'
+  );
+
+  // Now advance simulation past 30 sim-sec (3.2 real sec at 1x) -> stepFixed MUST award milestone & emit visual event!
+  engine.drainVisualEvents();
+  for (let i = 0; i < 65; i++) {
+    engine.advanceRealTime(0.05);
+  }
+  const events = engine.drainVisualEvents();
+  assert(
+    company.completedMilestones.includes('first_hundred') && company.starRating === 2,
+    'stepFixed awards milestone and increments starRating'
+  );
+  assert(
+    events.some((ev) => ev.kind === 'milestone'),
+    'stepFixed emits visual milestone event without being swallowed by getHudSnapshot'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 24. Regression: City Events Startup Cooldown Relative to 07:30 Start
+// ---------------------------------------------------------------------------
+test('stepCityEvents enforces 1 sim-hour grace period from 07:30 start', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const ws = engine.getState();
+  const rng = new SeededRng(42);
+  let seq = 1;
+  const nextId = () => `ev24_${seq++}`;
+
+  // At 07:45 (27,900 sim-sec, < 27,000 + 3600), even huge dtSimSec (spawnChance > 1) must NOT spawn an event
+  ws.simTimeSec = 27_900;
+  ws.activeEvents = [];
+  stepCityEvents(ws, 50_000, rng, nextId, () => {});
+  assert(ws.activeEvents.length === 0, 'No city events may spawn during startup grace period');
+
+  // At 08:35 (30,900 sim-sec, >= 30,600), events can spawn normally
+  ws.simTimeSec = 30_900;
+  stepCityEvents(ws, 50_000, rng, nextId, () => {});
+  assert(ws.activeEvents.length === 1, 'City event spawns cleanly after startup grace period');
+});
+
+// ---------------------------------------------------------------------------
+// 25. Regression: Analytics (Non-Loop Leg Split, Multiplayer Headway, Active Transfer Filter) & Overlay Accessibility
+// ---------------------------------------------------------------------------
+test('Analytics respects non-loop boundaries, multiplayer stop owner, active transfers, and empty-stop overlay stability', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  engine.addCompany('company-2', 'Оператор 2', '#f97316', false);
+
+  const buildStopAt = (companyId: string, x: number, y: number, name: string): string => {
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false)!;
+    return engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId,
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+    }).createdId!;
+  };
+
+  const sA = buildStopAt('company-1', -320, 0, 'A');
+  const sB = buildStopAt('company-1', -60, 0, 'B');
+  const sC = buildStopAt('company-1', 320, 0, 'C');
+  const sD = buildStopAt('company-2', 320, -210, 'D');
+
+  const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: l1Id, stopIds: [sA, sB, sC], isLoop: false });
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id });
+
+  // Company 2 runs a line using Company 1's stop sC (with NO buses yet -> must NOT count as transfer line!)
+  const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-2', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-2', lineId: l2Id, stopIds: [sC, sD], isLoop: false });
+
+  const router = new TransitRouter();
+  const analyticsBeforeBus = computeLineDetailedAnalytics(ws, router, l1Id)!;
+  assert(
+    !analyticsBeforeBus.transferLineCodes.includes(ws.lines[l2Id].code),
+    'Unserved connecting line (0 buses) must NOT appear in transferLineCodes'
+  );
+  assert(
+    analyticsBeforeBus.legs.every((l) => l.loadFactorPct >= 0 && l.loadFactorPct <= 100),
+    'All leg loadFactorPct values stay within 0..100%'
+  );
+
+  // Give Company 2 a bus and set its headwayMin -> computeStopDetailedAnalytics on Company 1's stop sC must read Company 2's headway!
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-2', modelId: 'diesel', lineId: l2Id });
+  ws.companies['company-2'].linePerformance[l2Id].headwayMin = 4.5;
+  const stopAnalytics = computeStopDetailedAnalytics(ws, sC)!;
+  const co2Serving = stopAnalytics.servingLines.find((sl) => sl.lineId === l2Id);
+  assert(
+    co2Serving !== undefined && co2Serving.headwayMin === 4.5,
+    `Multiplayer stop analytics must read line owner headwayMin=4.5, got ${co2Serving?.headwayMin}`
+  );
+
+  // Overlay accessibility stability: adding an empty stop right next to active stop sB must NOT drop accessibilityPct!
+  const overlayBefore = computeOverlayAnalytics(ws, router);
+  const avgAccessBefore =
+    overlayBefore.reduce((acc, c) => acc + c.accessibilityPct, 0) / Math.max(1, overlayBefore.length);
+
+  buildStopAt('company-1', -60, -100, 'Empty Decoy Stop');
+  const overlayAfter = computeOverlayAnalytics(ws, router);
+  const avgAccessAfter =
+    overlayAfter.reduce((acc, c) => acc + c.accessibilityPct, 0) / Math.max(1, overlayAfter.length);
+
+  assert(
+    avgAccessAfter >= avgAccessBefore - 0.01,
+    `Placing an empty stop must NOT reduce network accessibilityPct (before=${avgAccessBefore.toFixed(2)}, after=${avgAccessAfter.toFixed(2)})`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 26. Regression: Even Loan Principal Amortization & Stale Reservoir Pruning
+// ---------------------------------------------------------------------------
+test('Loan daily amortization spans the full term evenly and passenger flow cache prunes stale reservoirs', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const ws = engine.getState();
+  const company = ws.companies['company-1'];
+  const finance = new FinanceManager();
+
+  // Take a 20-day starter loan (€5,000 = 500,000 cents)
+  const loanRes = takeCompanyLoan(company, 'starter', 1, () => 'loan_test');
+  assert(loanRes.ok, 'Loan granted');
+  const loan = company.loans[0];
+  const expectedDailyPrincipal = Math.ceil(loan.originalPrincipalCents / loan.daysRemaining);
+
+  for (let d = 1; d <= 10; d++) {
+    const before = loan.remainingPrincipalCents;
+    processDailyLoanPayments(company, finance);
+    const paid = before - loan.remainingPrincipalCents;
+    assert(
+      paid === expectedDailyPrincipal,
+      `Day ${d} principal payment must stay constant (${expectedDailyPrincipal}), got ${paid}`
+    );
+  }
+  assert(
+    company.loans.length === 1 && company.loans[0].daysRemaining === 10 && company.loans[0].remainingPrincipalCents === 250_000,
+    'After 10 of 20 days, exactly half the principal and 10 days remain'
+  );
+
+  // Stale reservoir pruning in getCachedPassengerFlows
+  ws.reservoirs['stale_from>stale_to>stale_line'] = {
+    fromStopId: 'stale_from',
+    toStopId: 'stale_to',
+    accumulator: 0.9,
+  };
+  const router = new TransitRouter();
+  getCachedPassengerFlows(ws, router);
+  assert(
+    ws.reservoirs['stale_from>stale_to>stale_line'] === undefined,
+    'getCachedPassengerFlows must prune obsolete keys from state.reservoirs'
+  );
 });
 
 runAsyncTests().then(() => {

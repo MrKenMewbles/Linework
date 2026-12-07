@@ -13,13 +13,59 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const CACHE_TTL_MS = 1000 * 60 * 60 * 6;
+const MAX_CACHE_ENTRIES = 256;
 const USER_AGENT = 'LineworkTransitWebGame/2.0 (OpenFreeMap MVT & OSM 3D Engine)';
+
+function setBoundedCache<V>(
+  cache: Map<string, V>,
+  key: string,
+  value: V,
+  maxSize = MAX_CACHE_ENTRIES
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function validateBbox(
+  south: number,
+  west: number,
+  north: number,
+  east: number,
+  maxLatSpan: number,
+  maxLonSpan: number
+): string | null {
+  if (
+    !Number.isFinite(south) ||
+    !Number.isFinite(west) ||
+    !Number.isFinite(north) ||
+    !Number.isFinite(east) ||
+    south < -90 ||
+    north > 90 ||
+    west < -180 ||
+    east > 180 ||
+    south >= north ||
+    west >= east
+  ) {
+    return 'Invalid bounding box coordinates';
+  }
+  const latSpan = north - south;
+  const lonSpan = east - west;
+  if (latSpan <= 0 || lonSpan <= 0 || latSpan > maxLatSpan || lonSpan > maxLonSpan) {
+    return 'Bounding box span out of bounds';
+  }
+  return null;
+}
 
 // In-memory binary cache for MVT vector tiles (6-hour TTL, max 256 tiles)
 const tileCache = new Map<string, { timestamp: number; buf: Buffer }>();
 let tileTemplateCache: { timestamp: number; template: string } | null = null;
 
-// Secondary Overpass cache for fallback queries
+// Secondary Overpass cache for fallback queries (bounded to MAX_CACHE_ENTRIES)
 const osmCache = new Map<string, { timestamp: number; data: unknown }>();
 
 const OVERPASS_ENDPOINTS = [
@@ -80,7 +126,7 @@ async function fetchVectorTilePbf(z: number, x: number, y: number): Promise<Buff
     if (res.status === 204 || res.status === 404) {
       // Empty ocean/rural tile
       const empty = Buffer.alloc(0);
-      tileCache.set(key, { timestamp: Date.now(), buf: empty });
+      setBoundedCache(tileCache, key, { timestamp: Date.now(), buf: empty });
       return empty;
     }
     if (!res.ok) {
@@ -89,11 +135,7 @@ async function fetchVectorTilePbf(z: number, x: number, y: number): Promise<Buff
 
     const arrBuf = await res.arrayBuffer();
     const buf = Buffer.from(arrBuf);
-    if (tileCache.size >= 256) {
-      const oldestKey = tileCache.keys().next().value;
-      if (oldestKey) tileCache.delete(oldestKey);
-    }
-    tileCache.set(key, { timestamp: Date.now(), buf });
+    setBoundedCache(tileCache, key, { timestamp: Date.now(), buf });
     return buf;
   } catch (err) {
     clearTimeout(timer);
@@ -234,20 +276,9 @@ async function startServer() {
     const north = Number(req.query.north);
     const east = Number(req.query.east);
 
-    if (
-      !Number.isFinite(south) ||
-      !Number.isFinite(west) ||
-      !Number.isFinite(north) ||
-      !Number.isFinite(east)
-    ) {
-      res.status(400).json({ error: 'Invalid bounding box coordinates' });
-      return;
-    }
-
-    const latSpan = Math.abs(north - south);
-    const lonSpan = Math.abs(east - west);
-    if (latSpan <= 0 || lonSpan <= 0 || latSpan > 0.05 || lonSpan > 0.08) {
-      res.status(400).json({ error: 'Bounding box span out of bounds' });
+    const bboxError = validateBbox(south, west, north, east, 0.05, 0.08);
+    if (bboxError) {
+      res.status(400).json({ error: bboxError });
       return;
     }
 
@@ -260,7 +291,7 @@ async function startServer() {
 
     try {
       const data = await fetchFromOverpass(south, west, north, east);
-      osmCache.set(cacheKey, { timestamp: Date.now(), data });
+      setBoundedCache(osmCache, cacheKey, { timestamp: Date.now(), data });
       res.json({ source: 'overpass', payload: data });
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Unknown OSM error';
@@ -276,20 +307,9 @@ async function startServer() {
     const north = Number(req.query.north);
     const east = Number(req.query.east);
 
-    if (
-      !Number.isFinite(south) ||
-      !Number.isFinite(west) ||
-      !Number.isFinite(north) ||
-      !Number.isFinite(east)
-    ) {
-      res.status(400).json({ error: 'Invalid bounding box coordinates' });
-      return;
-    }
-
-    const latSpan = Math.abs(north - south);
-    const lonSpan = Math.abs(east - west);
-    if (latSpan <= 0 || lonSpan <= 0 || latSpan > 0.04 || lonSpan > 0.06) {
-      res.status(400).json({ error: 'Bounding box span out of bounds' });
+    const bboxError = validateBbox(south, west, north, east, 0.04, 0.06);
+    if (bboxError) {
+      res.status(400).json({ error: bboxError });
       return;
     }
 
@@ -389,8 +409,10 @@ out center 650;
           })
           .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-        osmCache.set(cacheKey, { timestamp: Date.now(), data: pois });
-        res.setHeader('Cache-Control', 'public, max-age=21600');
+        if (pois.length > 0) {
+          setBoundedCache(osmCache, cacheKey, { timestamp: Date.now(), data: pois });
+          res.setHeader('Cache-Control', 'public, max-age=21600');
+        }
         res.json({ source: 'overpass', pois });
         return;
       } catch {

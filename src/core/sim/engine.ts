@@ -111,6 +111,7 @@ export class CoreEngine {
   private visualEventQueue: VisualEvent[] = [];
   private surplusTickAccum = 0;
   private stopCatchmentCache = new Map<string, { tileCount: number; summary: StopCatchmentSummary }>();
+  private pendingTileUnlocks = new Map<TileKey, { companyId: string; costCents: number }>();
 
   constructor(
     city: CityConfig,
@@ -626,11 +627,113 @@ export class CoreEngine {
     return `Узел ${fallbackIdx}`;
   }
 
+  private nextLineCode(companyId: string, mode: TransitMode): string {
+    const used = new Set<string>();
+    for (const l of Object.values(this.state.lines)) {
+      if (l.companyId === companyId) used.add(l.code);
+    }
+    const prefix = TRANSIT_MODE_LABELS[mode].prefix;
+    let n = 1;
+    while (used.has(`${prefix}${n}`)) n++;
+    return `${prefix}${n}`;
+  }
+
+  private computeNewTramRailCost(legs: LineLeg[]): { costCents: number; edgeIds: string[] } {
+    let newRailMeters = 0;
+    const seen = new Set<string>();
+    const edgeIds: string[] = [];
+    for (const leg of legs) {
+      for (const eid of leg.edgeIds) {
+        if (seen.has(eid)) continue;
+        seen.add(eid);
+        const e = this.state.roadGraph.edges[eid];
+        if (e && !e.tramTrack && e.roadClass !== 'tram') {
+          newRailMeters += e.lengthMeters;
+          edgeIds.push(eid);
+        }
+      }
+    }
+    const costCents = Math.round((newRailMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS);
+    return { costCents, edgeIds };
+  }
+
+  private markTramTrackEdges(edgeIds: string[]): void {
+    for (const eid of edgeIds) {
+      const e = this.state.roadGraph.edges[eid];
+      if (e) e.tramTrack = true;
+    }
+  }
+
+  private pruneOrRerouteWaitingPassengers(deletedLineId?: string, deletedStopId?: string): void {
+    for (const stop of Object.values(this.state.stops)) {
+      if (stop.waiting.length === 0) continue;
+      const kept = [];
+      for (const pax of stop.waiting) {
+        if (
+          deletedStopId &&
+          (pax.destinationStopId === deletedStopId || pax.originStopId === deletedStopId)
+        ) {
+          continue;
+        }
+        const needsReroute =
+          (deletedLineId !== undefined && pax.nextLineId === deletedLineId) ||
+          !this.state.lines[pax.nextLineId] ||
+          (deletedStopId !== undefined && pax.nextAlighStopId === deletedStopId);
+        if (!needsReroute) {
+          kept.push(pax);
+          continue;
+        }
+        const alt = this.router.findRoute(
+          this.state,
+          stop.id,
+          pax.destinationStopId,
+          false,
+          this.state.allowInterCompanyTransfers ? undefined : pax.paidCompanyId
+        );
+        if (alt && !alt.walkOnly && alt.firstLineId && alt.firstBoardStopId === stop.id) {
+          pax.nextLineId = alt.firstLineId;
+          pax.nextAlighStopId = alt.firstAlightStopId;
+          pax.fareCents = alt.firstFareCents;
+          kept.push(pax);
+        }
+      }
+      stop.waiting = kept;
+    }
+
+    for (const key of Object.keys(this.state.reservoirs)) {
+      const parts = key.split('>');
+      if (
+        (deletedStopId && (parts[0] === deletedStopId || parts[1] === deletedStopId)) ||
+        (deletedLineId && parts[2] === deletedLineId)
+      ) {
+        delete this.state.reservoirs[key];
+      }
+    }
+  }
+
+  cancelPendingTileUnlock(tileKey: TileKey): void {
+    const pending = this.pendingTileUnlocks.get(tileKey);
+    if (!pending) return;
+    this.pendingTileUnlocks.delete(tileKey);
+    const company = this.state.companies[pending.companyId];
+    if (company && pending.costCents > 0) {
+      company.cashCents += pending.costCents;
+      company.todayLedger.capexCents = Math.max(
+        0,
+        company.todayLedger.capexCents - pending.costCents
+      );
+    }
+  }
+
   private recomputeLineGeometry(line: TransitLineState): void {
     line.legs = [];
     line.returnLegs = [];
     line.totalLengthMeters = 0;
     const issues: LineValidationIssue[] = [];
+
+    if (line.isLoop && line.stopIds.length < 3) {
+      line.isLoop = false;
+    }
 
     if (line.stopIds.length < 2) {
       issues.push({
@@ -842,6 +945,7 @@ export class CoreEngine {
    * and recalculating all demand cells and transit lines cleanly.
    */
   addLoadedTile(tile: NormalizedTileData, _companyId: string): void {
+    this.pendingTileUnlocks.delete(tile.tileKey);
     this.state.tiles[tile.tileKey] = tile;
     this.stopCatchmentCache.clear();
     // Shared city expansion: every company in the world gains access to the newly loaded map sector
@@ -891,6 +995,11 @@ export class CoreEngine {
           stop.roadNodeId = bestId;
         }
       }
+      const snappedNode = this.state.roadGraph.nodes[stop.roadNodeId];
+      if (snappedNode) {
+        stop.x = snappedNode.x;
+        stop.y = snappedNode.y;
+      }
       const placement = computeNodeLanePlacement(
         this.state.roadGraph,
         stop.roadNodeId,
@@ -904,6 +1013,11 @@ export class CoreEngine {
 
     for (const line of Object.values(this.state.lines)) {
       this.recomputeLineGeometry(line);
+      if (line.mode === 'tram') {
+        for (const leg of [...line.legs, ...line.returnLegs]) {
+          this.markTramTrackEdges(leg.edgeIds);
+        }
+      }
     }
     assignDemandCellsToStops(this.state);
     this.router.invalidate();
@@ -946,6 +1060,7 @@ export class CoreEngine {
         let headingRad = 0;
         let resolvedNodeId: string | null = null;
         let splitEdgeId: string | null = null;
+        let splitDistAlongEdge: number | undefined;
 
         if (
           cmd.edgeId &&
@@ -973,6 +1088,7 @@ export class CoreEngine {
           curbY = proj?.curbY ?? cmd.snapY;
           headingRad = proj?.headingRad ?? 0;
           splitEdgeId = proj?.edgeId ?? cmd.edgeId;
+          splitDistAlongEdge = proj?.distAlongEdge ?? cmd.distAlongEdge;
         } else if (cmd.roadNodeId && this.state.roadGraph.nodes[cmd.roadNodeId]) {
           const existing = this.state.roadGraph.nodes[cmd.roadNodeId];
           if (existing.degree >= 3) {
@@ -1017,14 +1133,14 @@ export class CoreEngine {
           splitEdgeId &&
           cmd.snapX !== undefined &&
           cmd.snapY !== undefined &&
-          cmd.distAlongEdge !== undefined
+          splitDistAlongEdge !== undefined
         ) {
           resolvedNodeId = splitRoadEdgeAtPoint(
             this.state.roadGraph,
             splitEdgeId,
             targetX,
             targetY,
-            cmd.distAlongEdge
+            splitDistAlongEdge
           );
           if (!resolvedNodeId) {
             return { ok: false, reason: 'Не удалось привязать остановку к сегменту дороги' };
@@ -1108,6 +1224,7 @@ export class CoreEngine {
         }
         assignDemandCellsToStops(this.state);
         this.router.invalidate();
+        this.pruneOrRerouteWaitingPassengers(undefined, cmd.stopId);
         return { ok: true };
       }
 
@@ -1116,9 +1233,7 @@ export class CoreEngine {
         const companyLines = Object.values(this.state.lines).filter(
           (l) => l.companyId === company.id
         );
-        const sameModeCount = companyLines.filter((l) => l.mode === mode).length + 1;
-        const prefix = TRANSIT_MODE_LABELS[mode].prefix;
-        const code = `${prefix}${sameModeCount}`;
+        const code = this.nextLineCode(company.id, mode);
         const lineId = this.nextId('line');
         const color =
           cmd.color || LINE_PALETTE[companyLines.length % LINE_PALETTE.length];
@@ -1172,13 +1287,18 @@ export class CoreEngine {
         const stopCost =
           expectedStopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
 
-        interface DraftResolved {
-          fwdId: string;
-          revId?: string;
+        // Phase 1: pre-validate every draft and verify >= 2 distinct stops + stop capex BEFORE mutating world state
+        interface SimDraftEntry {
+          fwdKey: string;
+          revKey?: string;
         }
-        const entries: DraftResolved[] = [];
+        const simEntries: SimDraftEntry[] = [];
+        const plannedNewCurbs: Array<{ key: string; curbX: number; curbY: number; revKey?: string }> = [];
+        const plannedNewPairForExisting = new Set<string>();
+        let plannedStopCapexCents = 0;
 
-        for (const draft of cmd.stops) {
+        for (let di = 0; di < cmd.stops.length; di++) {
+          const draft = cmd.stops[di];
           if (draft.existingStopId && this.state.stops[draft.existingStopId]) {
             const ex = this.state.stops[draft.existingStopId];
             if (ex.stopKind !== expectedStopKind) {
@@ -1190,17 +1310,141 @@ export class CoreEngine {
                     : `Станция «${ex.name}» трамвайная — выберите автобусную`,
               };
             }
+            let revKey: string | undefined;
+            if (draft.bidirectional && !draft.isOneWay) {
+              if (ex.pairedStopId && this.state.stops[ex.pairedStopId]) {
+                revKey = ex.pairedStopId;
+              } else {
+                revKey = `pair:${ex.id}`;
+                if (!plannedNewPairForExisting.has(ex.id)) {
+                  plannedNewPairForExisting.add(ex.id);
+                  plannedStopCapexCents += stopCost;
+                }
+              }
+            }
+            simEntries.push({ fwdKey: ex.id, revKey });
+            continue;
+          }
+
+          const proj = projectPointToRoadGraph(
+            this.state.roadGraph,
+            draft.cursorX ?? draft.snapX,
+            draft.cursorY ?? draft.snapY,
+            56,
+            expectedStopKind === 'tram'
+          );
+          if (!proj) {
+            return { ok: false, reason: 'Не удалось привязать запланированную станцию к дороге' };
+          }
+          if (!proj.isValidStopSpot) {
+            return {
+              ok: false,
+              reason: proj.invalidReason ?? 'Нельзя ставить остановку на перекрёстке или повороте',
+            };
+          }
+
+          const veryCloseExisting = Object.values(this.state.stops).find(
+            (s) =>
+              s.stopKind === expectedStopKind &&
+              Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY) < 16
+          );
+          if (veryCloseExisting) {
+            simEntries.push({
+              fwdKey: veryCloseExisting.id,
+              revKey:
+                draft.bidirectional && veryCloseExisting.pairedStopId
+                  ? veryCloseExisting.pairedStopId
+                  : undefined,
+            });
+            continue;
+          }
+
+          const veryClosePlanned = plannedNewCurbs.find(
+            (p) => Math.hypot(p.curbX - proj.curbX, p.curbY - proj.curbY) < 16
+          );
+          if (veryClosePlanned) {
+            simEntries.push({
+              fwdKey: veryClosePlanned.key,
+              revKey: draft.bidirectional ? veryClosePlanned.revKey : undefined,
+            });
+            continue;
+          }
+
+          const fwdKey = `new:${di}`;
+          const revKey = draft.bidirectional && !proj.isOneWay ? `new_rev:${di}` : undefined;
+          plannedStopCapexCents += revKey ? stopCost * 2 : stopCost;
+          plannedNewCurbs.push({ key: fwdKey, curbX: proj.curbX, curbY: proj.curbY, revKey });
+          simEntries.push({ fwdKey, revKey });
+        }
+
+        const simHasBidirectional = simEntries.some((e) => Boolean(e.revKey));
+        const simResolved: string[] = [];
+        const pushSimSeq = (k: string) => {
+          if (simResolved[simResolved.length - 1] !== k) simResolved.push(k);
+        };
+        if (simHasBidirectional && !cmd.isLoop) {
+          for (const e of simEntries) pushSimSeq(e.fwdKey);
+          const last = simEntries[simEntries.length - 1];
+          if (last?.revKey) pushSimSeq(last.revKey);
+          for (let i = simEntries.length - 2; i >= 1; i--) {
+            pushSimSeq(simEntries[i].revKey ?? simEntries[i].fwdKey);
+          }
+          const first = simEntries[0];
+          if (first?.revKey) pushSimSeq(first.revKey);
+        } else {
+          for (const e of simEntries) {
+            if (!simResolved.includes(e.fwdKey)) simResolved.push(e.fwdKey);
+          }
+        }
+        if (simResolved.length < 2) {
+          return { ok: false, reason: 'Нужно минимум 2 разные станции для создания линии' };
+        }
+        if (company.cashCents < plannedStopCapexCents) {
+          return {
+            ok: false,
+            reason: `Недостаточно средств (нужно €${Math.round(plannedStopCapexCents / 100)})`,
+          };
+        }
+
+        // Phase 2: materialize stops & line with rollback protection (no cash deducted until full cost verified)
+        interface DraftResolved {
+          fwdId: string;
+          revId?: string;
+        }
+        const entries: DraftResolved[] = [];
+        const createdStopIds: string[] = [];
+        const modifiedPairedStops: Array<{ stopId: string; prevPairedStopId?: string }> = [];
+        let pendingStopCostCents = 0;
+
+        const rollbackCreated = (createdLineId?: string) => {
+          if (createdLineId) {
+            delete this.state.lines[createdLineId];
+            delete company.linePerformance[createdLineId];
+          }
+          for (const sid of createdStopIds) {
+            delete this.state.stops[sid];
+          }
+          for (const m of modifiedPairedStops) {
+            const st = this.state.stops[m.stopId];
+            if (st) st.pairedStopId = m.prevPairedStopId;
+          }
+        };
+
+        for (const draft of cmd.stops) {
+          if (draft.existingStopId && this.state.stops[draft.existingStopId]) {
+            const ex = this.state.stops[draft.existingStopId];
             let revId: string | undefined;
             if (draft.bidirectional && !draft.isOneWay) {
               if (ex.pairedStopId && this.state.stops[ex.pairedStopId]) {
                 revId = ex.pairedStopId;
               } else {
-                // Build opposite-side paired stop right across the road
                 const oppHeading = Math.atan2(-Math.sin(ex.headingRad), -Math.cos(ex.headingRad));
                 const oppCurbX = ex.x - (ex.curbX - ex.x);
                 const oppCurbY = ex.y - (ex.curbY - ex.y);
                 const pairId = this.nextId('stop');
-                this.finance.recordTransaction(company, 'capexStop', stopCost);
+                pendingStopCostCents += stopCost;
+                modifiedPairedStops.push({ stopId: ex.id, prevPairedStopId: ex.pairedStopId });
+                createdStopIds.push(pairId);
                 this.state.stops[pairId] = {
                   id: pairId,
                   companyId: company.id,
@@ -1238,17 +1482,14 @@ export class CoreEngine {
             56,
             expectedStopKind === 'tram'
           );
-          if (!proj) {
-            return { ok: false, reason: 'Не удалось привязать запланированную станцию к дороге' };
-          }
-          if (!proj.isValidStopSpot) {
+          if (!proj || !proj.isValidStopSpot) {
+            rollbackCreated();
             return {
               ok: false,
-              reason: proj.invalidReason ?? 'Нельзя ставить остановку на перекрёстке или повороте',
+              reason: proj?.invalidReason ?? 'Не удалось привязать запланированную станцию к дороге',
             };
           }
 
-          // Reuse an existing compatible stop on the same curb if player planned right on top of it
           const veryClose = Object.values(this.state.stops).find(
             (s) =>
               s.stopKind === expectedStopKind &&
@@ -1275,6 +1516,7 @@ export class CoreEngine {
               proj.distAlongEdge
             );
             if (!splitId) {
+              rollbackCreated();
               return { ok: false, reason: 'Не удалось встроить станцию в сегмент дороги' };
             }
             nodeId = splitId;
@@ -1289,9 +1531,10 @@ export class CoreEngine {
           const node = this.state.roadGraph.nodes[nodeId];
           if (!node) continue;
 
-          this.finance.recordTransaction(company, 'capexStop', stopCost);
+          pendingStopCostCents += stopCost;
 
           const fwdId = this.nextId('stop');
+          createdStopIds.push(fwdId);
           const stopCount = Object.keys(this.state.stops).length + 1;
           const baseName = draft.label || this.deriveStopName(node.id, stopCount);
           const tileKey = this.findTileKeyForPoint(node.x, node.y);
@@ -1319,8 +1562,9 @@ export class CoreEngine {
 
           let revId: string | undefined;
           if (draft.bidirectional && !proj.isOneWay) {
-            this.finance.recordTransaction(company, 'capexStop', stopCost);
+            pendingStopCostCents += stopCost;
             revId = this.nextId('stop');
+            createdStopIds.push(revId);
             this.state.stops[fwdId].pairedStopId = revId;
             this.state.stops[revId] = {
               id: revId,
@@ -1375,15 +1619,14 @@ export class CoreEngine {
         }
 
         if (resolvedStopIds.length < 2) {
+          rollbackCreated();
           return { ok: false, reason: 'Нужно минимум 2 разные станции для создания линии' };
         }
 
         const companyLines = Object.values(this.state.lines).filter(
           (l) => l.companyId === company.id
         );
-        const sameModeCount = companyLines.filter((l) => l.mode === cmd.mode).length + 1;
-        const prefix = TRANSIT_MODE_LABELS[cmd.mode].prefix;
-        const code = `${prefix}${sameModeCount}`;
+        const code = this.nextLineCode(company.id, cmd.mode);
         const lineId = this.nextId('line');
         const color = LINE_PALETTE[companyLines.length % LINE_PALETTE.length];
 
@@ -1414,25 +1657,27 @@ export class CoreEngine {
         company.linePerformance[lineId] = createEmptyLinePerformance(lineId);
         this.recomputeLineGeometry(line);
 
-        // Charge tram track laying for non-OSM rail edges
-        if (cmd.mode === 'tram') {
-          let newRailMeters = 0;
-          const seen = new Set<string>();
-          for (const leg of [...line.legs, ...line.returnLegs]) {
-            for (const eid of leg.edgeIds) {
-              if (seen.has(eid)) continue;
-              seen.add(eid);
-              const e = this.state.roadGraph.edges[eid];
-              if (e && !e.tramTrack && e.roadClass !== 'tram') {
-                newRailMeters += e.lengthMeters;
-                e.tramTrack = true;
-              }
-            }
-          }
-          const railCost = Math.round((newRailMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS);
-          if (railCost > 0) {
-            this.finance.recordTransaction(company, 'capexStop', railCost);
-          }
+        const rail =
+          cmd.mode === 'tram'
+            ? this.computeNewTramRailCost([...line.legs, ...line.returnLegs])
+            : { costCents: 0, edgeIds: [] };
+        const totalActualCostCents = pendingStopCostCents + rail.costCents;
+        if (company.cashCents < totalActualCostCents) {
+          rollbackCreated(lineId);
+          return {
+            ok: false,
+            reason: `Недостаточно средств (нужно €${Math.round(totalActualCostCents / 100)})`,
+          };
+        }
+
+        if (pendingStopCostCents > 0) {
+          this.finance.recordTransaction(company, 'capexStop', pendingStopCostCents);
+        }
+        if (rail.costCents > 0) {
+          this.finance.recordTransaction(company, 'capexStop', rail.costCents);
+        }
+        if (rail.edgeIds.length > 0) {
+          this.markTramTrackEdges(rail.edgeIds);
         }
 
         assignDemandCellsToStops(this.state);
@@ -1467,15 +1712,30 @@ export class CoreEngine {
         }
         if (line.stopIds.includes(stop.id)) {
           if (line.stopIds[0] === stop.id && line.stopIds.length >= 3) {
+            const prevIsLoop = line.isLoop;
             line.isLoop = true;
             this.recomputeLineGeometry(line);
+            if (line.mode === 'tram' && !line.isBroken) {
+              const rail = this.computeNewTramRailCost([...line.legs, ...line.returnLegs]);
+              if (rail.costCents > 0 && company.cashCents < rail.costCents) {
+                line.isLoop = prevIsLoop;
+                this.recomputeLineGeometry(line);
+                return {
+                  ok: false,
+                  reason: `Нужно €${Math.round(rail.costCents / 100)} на укладку трамвайных рельсов`,
+                };
+              }
+              if (rail.costCents > 0) {
+                this.finance.recordTransaction(company, 'capexStop', rail.costCents);
+              }
+              this.markTramTrackEdges(rail.edgeIds);
+            }
             this.router.invalidate();
             return { ok: true };
           }
           return { ok: false, reason: 'Остановка уже входит в эту линию' };
         }
 
-        let tramTrackBuildCost = 0;
         if (line.stopIds.length > 0) {
           const prevStop = this.state.stops[line.stopIds[line.stopIds.length - 1]];
           if (prevStop) {
@@ -1496,37 +1756,31 @@ export class CoreEngine {
             if (!test.found) {
               return { ok: false, reason: 'Нет дорожного проезда между остановками' };
             }
-
-            // Laying new tram rails on streets without existing OSM tram tracks costs modest CAPEX
-            if (line.mode === 'tram') {
-              let nonTramMeters = 0;
-              for (const eid of test.edgeIds) {
-                const edge = this.state.roadGraph.edges[eid];
-                if (edge && !edge.tramTrack && edge.roadClass !== 'tram') {
-                  nonTramMeters += edge.lengthMeters;
-                }
-              }
-              if (nonTramMeters > 10) {
-                tramTrackBuildCost = Math.round(
-                  (nonTramMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS
-                );
-                if (company.cashCents < tramTrackBuildCost) {
-                  return {
-                    ok: false,
-                    reason: `Нужно €${Math.round(tramTrackBuildCost / 100)} на укладку трамвайных рельсов`,
-                  };
-                }
-              }
-            }
           }
         }
 
-        if (tramTrackBuildCost > 0) {
-          this.finance.recordTransaction(company, 'capexStop', tramTrackBuildCost);
-        }
-
+        const prevStopIds = [...line.stopIds];
+        const prevIsLoop = line.isLoop;
         line.stopIds.push(stop.id);
         this.recomputeLineGeometry(line);
+
+        if (line.mode === 'tram') {
+          const rail = this.computeNewTramRailCost([...line.legs, ...line.returnLegs]);
+          if (rail.costCents > 0 && company.cashCents < rail.costCents) {
+            line.stopIds = prevStopIds;
+            line.isLoop = prevIsLoop;
+            this.recomputeLineGeometry(line);
+            return {
+              ok: false,
+              reason: `Нужно €${Math.round(rail.costCents / 100)} на укладку трамвайных рельсов`,
+            };
+          }
+          if (rail.costCents > 0) {
+            this.finance.recordTransaction(company, 'capexStop', rail.costCents);
+          }
+          this.markTramTrackEdges(rail.edgeIds);
+        }
+
         this.router.invalidate();
         return { ok: true };
       }
@@ -1536,6 +1790,8 @@ export class CoreEngine {
         if (!line || line.companyId !== company.id) {
           return { ok: false, reason: 'Линия не найдена' };
         }
+        const prevStopIds = [...line.stopIds];
+        const prevIsLoop = line.isLoop;
         const cleanedIds = cmd.stopIds.filter((sid) => Boolean(this.state.stops[sid]));
         line.stopIds = cleanedIds;
         if (cmd.isLoop !== undefined) {
@@ -1546,23 +1802,20 @@ export class CoreEngine {
         this.recomputeLineGeometry(line);
 
         if (line.mode === 'tram' && !line.isBroken) {
-          let newRailMeters = 0;
-          const seen = new Set<string>();
-          for (const leg of [...line.legs, ...line.returnLegs]) {
-            for (const eid of leg.edgeIds) {
-              if (seen.has(eid)) continue;
-              seen.add(eid);
-              const e = this.state.roadGraph.edges[eid];
-              if (e && !e.tramTrack && e.roadClass !== 'tram') {
-                newRailMeters += e.lengthMeters;
-                e.tramTrack = true;
-              }
-            }
+          const rail = this.computeNewTramRailCost([...line.legs, ...line.returnLegs]);
+          if (rail.costCents > 0 && company.cashCents < rail.costCents) {
+            line.stopIds = prevStopIds;
+            line.isLoop = prevIsLoop;
+            this.recomputeLineGeometry(line);
+            return {
+              ok: false,
+              reason: `Нужно €${Math.round(rail.costCents / 100)} на укладку трамвайных рельсов`,
+            };
           }
-          const railCost = Math.round((newRailMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS);
-          if (railCost > 0) {
-            this.finance.recordTransaction(company, 'capexStop', railCost);
+          if (rail.costCents > 0) {
+            this.finance.recordTransaction(company, 'capexStop', rail.costCents);
           }
+          this.markTramTrackEdges(rail.edgeIds);
         }
 
         this.router.invalidate();
@@ -1580,6 +1833,8 @@ export class CoreEngine {
           expectedStopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
 
         let insertedStopId: string | null = null;
+        let pendingStopCostCents = 0;
+        const createdStopIds: string[] = [];
 
         if (cmd.existingStopId) {
           const ex = this.state.stops[cmd.existingStopId];
@@ -1650,8 +1905,9 @@ export class CoreEngine {
               const node = this.state.roadGraph.nodes[nodeId];
               if (!node) return { ok: false, reason: 'Узел дороги не найден' };
 
-              this.finance.recordTransaction(company, 'capexStop', stopCost);
+              pendingStopCostCents += stopCost;
               const fwdId = this.nextId('stop');
+              createdStopIds.push(fwdId);
               const stopCount = Object.keys(this.state.stops).length + 1;
               const baseName = draft.label || this.deriveStopName(node.id, stopCount);
               const tileKey = this.findTileKeyForPoint(node.x, node.y);
@@ -1678,8 +1934,9 @@ export class CoreEngine {
               };
 
               if (pairNeeded) {
-                this.finance.recordTransaction(company, 'capexStop', stopCost);
+                pendingStopCostCents += stopCost;
                 const revId = this.nextId('stop');
+                createdStopIds.push(revId);
                 this.state.stops[fwdId].pairedStopId = revId;
                 this.state.stops[revId] = {
                   id: revId,
@@ -1705,7 +1962,6 @@ export class CoreEngine {
               }
 
               insertedStopId = fwdId;
-              assignDemandCellsToStops(this.state);
             }
           }
         }
@@ -1714,29 +1970,42 @@ export class CoreEngine {
           return { ok: false, reason: 'Не указана остановка для вставки' };
         }
 
+        const prevStopIds = [...line.stopIds];
+        const prevIsLoop = line.isLoop;
         const nextStops = [...line.stopIds];
         nextStops.splice(insertAt, 0, insertedStopId);
         line.stopIds = nextStops;
         this.recomputeLineGeometry(line);
 
-        if (line.mode === 'tram' && !line.isBroken) {
-          let newRailMeters = 0;
-          const seen = new Set<string>();
-          for (const leg of [...line.legs, ...line.returnLegs]) {
-            for (const eid of leg.edgeIds) {
-              if (seen.has(eid)) continue;
-              seen.add(eid);
-              const e = this.state.roadGraph.edges[eid];
-              if (e && !e.tramTrack && e.roadClass !== 'tram') {
-                newRailMeters += e.lengthMeters;
-                e.tramTrack = true;
-              }
-            }
+        const rail =
+          line.mode === 'tram' && !line.isBroken
+            ? this.computeNewTramRailCost([...line.legs, ...line.returnLegs])
+            : { costCents: 0, edgeIds: [] };
+        const totalCostCents = pendingStopCostCents + rail.costCents;
+        if (totalCostCents > 0 && company.cashCents < totalCostCents) {
+          line.stopIds = prevStopIds;
+          line.isLoop = prevIsLoop;
+          for (const sid of createdStopIds) {
+            delete this.state.stops[sid];
           }
-          const railCost = Math.round((newRailMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS);
-          if (railCost > 0) {
-            this.finance.recordTransaction(company, 'capexStop', railCost);
-          }
+          this.recomputeLineGeometry(line);
+          return {
+            ok: false,
+            reason: `Недостаточно средств (нужно €${Math.round(totalCostCents / 100)})`,
+          };
+        }
+
+        if (pendingStopCostCents > 0) {
+          this.finance.recordTransaction(company, 'capexStop', pendingStopCostCents);
+        }
+        if (rail.costCents > 0) {
+          this.finance.recordTransaction(company, 'capexStop', rail.costCents);
+        }
+        if (rail.edgeIds.length > 0) {
+          this.markTramTrackEdges(rail.edgeIds);
+        }
+        if (createdStopIds.length > 0) {
+          assignDemandCellsToStops(this.state);
         }
 
         this.router.invalidate();
@@ -1808,6 +2077,7 @@ export class CoreEngine {
         delete this.state.lines[cmd.lineId];
         delete company.linePerformance[cmd.lineId];
         this.router.invalidate();
+        this.pruneOrRerouteWaitingPassengers(cmd.lineId, undefined);
         return { ok: true };
       }
 
@@ -1864,7 +2134,7 @@ export class CoreEngine {
           y: pose.y,
           angle: pose.angle,
           speedMps: 0,
-          dwellRemainingSec: 1.5,
+          dwellRemainingSec: startDist > 0 ? 0 : 1.5,
           holdingForHeadway: false,
           passengers: [],
           odometerMeters: 0,
@@ -1920,6 +2190,9 @@ export class CoreEngine {
         if (this.state.tiles[cmd.tileKey]) {
           return { ok: false, reason: 'Этот сектор уже открыт' };
         }
+        if (this.pendingTileUnlocks.has(cmd.tileKey)) {
+          return { ok: false, reason: 'Этот сектор уже загружается' };
+        }
         const neighbors = this.getUnlockableNeighbors(company.id);
         const target = neighbors.find((n) => n.tileKey === cmd.tileKey);
         if (!target) {
@@ -1928,6 +2201,10 @@ export class CoreEngine {
         if (company.cashCents < target.costCents) {
           return { ok: false, reason: 'Недостаточно средств для открытия сектора' };
         }
+        this.pendingTileUnlocks.set(cmd.tileKey, {
+          companyId: company.id,
+          costCents: target.costCents,
+        });
         this.finance.recordTransaction(company, 'capexTile', target.costCents);
         return { ok: true, tileKeyToLoad: cmd.tileKey };
       }
@@ -2256,7 +2533,7 @@ export class CoreEngine {
           b.totalPassengersCarried - a.totalPassengersCarried || b.cashCents - a.cashCents
       );
 
-    const { milestones } = evaluateCompanyMilestones(this.state, company);
+    const { milestones } = evaluateCompanyMilestones(this.state, company, false);
     const unlockableNeighbors = this.getUnlockableNeighbors(company.id);
 
     return {
@@ -2371,6 +2648,8 @@ export class CoreEngine {
   }
 
   loadSerialized(save: SerializedSaveData, loadedTiles: NormalizedTileData[]): void {
+    this.finance.reset();
+    this.pendingTileUnlocks.clear();
     const tileMap: Record<TileKey, NormalizedTileData> = {};
     for (const t of loadedTiles) {
       tileMap[t.tileKey] = t;
@@ -2482,8 +2761,16 @@ export class CoreEngine {
 
     for (const b of save.buses) {
       const line = this.state.lines[b.lineId];
-      if (!line || line.legs.length === 0) continue;
-      const pose = samplePolyline(line.legs[0].polyline, 0);
+      if (!line) continue;
+      let pose: { x: number; y: number; angle: number };
+      if (line.legs.length > 0) {
+        pose = samplePolyline(line.legs[0].polyline, 0);
+      } else {
+        const firstStop = line.stopIds[0] ? this.state.stops[line.stopIds[0]] : undefined;
+        pose = firstStop
+          ? { x: firstStop.x, y: firstStop.y, angle: firstStop.headingRad }
+          : { x: 0, y: 0, angle: 0 };
+      }
       this.state.buses[b.id] = {
         id: b.id,
         companyId: b.companyId,
@@ -2496,7 +2783,7 @@ export class CoreEngine {
         y: pose.y,
         angle: pose.angle,
         speedMps: 0,
-        dwellRemainingSec: 1,
+        dwellRemainingSec: line.legs.length > 0 ? 1 : 0,
         holdingForHeadway: false,
         passengers: [],
         odometerMeters: b.odometerMeters,

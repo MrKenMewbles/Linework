@@ -95,7 +95,8 @@ const MILESTONE_RULES: MilestoneRule[] = [
 
 export function evaluateCompanyMilestones(
   state: WorldState,
-  company: CompanyState
+  company: CompanyState,
+  mutate = true
 ): { milestones: MilestoneProgress[]; newlyCompleted: MilestoneProgress[] } {
   const milestones: MilestoneProgress[] = [];
   const newlyCompleted: MilestoneProgress[] = [];
@@ -115,13 +116,17 @@ export function evaluateCompanyMilestones(
     milestones.push(item);
 
     if (!already && res.done) {
-      company.completedMilestones.push(rule.id);
+      if (mutate) {
+        company.completedMilestones.push(rule.id);
+      }
       newlyCompleted.push(item);
     }
   }
 
-  // Base 1 star + up to 4 stars earned from milestones (clamped 1..5)
-  company.starRating = Math.min(5, 1 + company.completedMilestones.length);
+  if (mutate) {
+    // Base 1 star + up to 4 stars earned from milestones (clamped 1..5)
+    company.starRating = Math.min(5, 1 + company.completedMilestones.length);
+  }
 
   return { milestones, newlyCompleted };
 }

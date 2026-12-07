@@ -217,9 +217,10 @@ function estimateLineLegModelPaxPerHour(
     const walked: number[] = [];
     let accDist = 0;
 
+    const startDirection = allLegs[i].direction;
     for (let step = 0; step < allLegs.length; step++) {
       const idx = (i + step) % allLegs.length;
-      if (!line.isLoop && idx < i) break;
+      if (!line.isLoop && (idx < i || allLegs[idx].direction !== startDirection)) break;
       const curLeg = allLegs[idx].leg;
       if (step > 0 && curLeg.fromStopId !== allLegs[(i + step - 1) % allLegs.length].leg.toStopId) {
         break;
@@ -389,7 +390,7 @@ export function computeLineDetailedAnalytics(
 
     const loadFactorPct =
       hourlySeatSupply > 0
-        ? Math.min(130, Math.round((paxPerHour / Math.max(12, hourlySeatSupply)) * 100))
+        ? Math.min(100, Math.round((paxPerHour / Math.max(12, hourlySeatSupply)) * 100))
         : Math.min(100, Math.round((paxPerHour / 60) * 100));
 
     return {
@@ -464,11 +465,27 @@ export function computeLineDetailedAnalytics(
     }
   }
 
-  // Find other lines sharing a stop or within 150m walking transfer distance
+  // Find other active, non-broken lines sharing a stop or within 150m walking transfer distance
+  const activeLineIds = new Set<string>();
+  for (const b of Object.values(state.buses)) {
+    const l = state.lines[b.lineId];
+    if (l && !l.isBroken && l.legs.length > 0) {
+      activeLineIds.add(l.id);
+    }
+  }
+  const restrictCompanyId = state.allowInterCompanyTransfers ? undefined : line.companyId;
   const transferStopIds = new Set<string>();
   const transferLineCodesSet = new Set<string>();
   for (const otherLine of Object.values(state.lines)) {
-    if (otherLine.id === line.id || otherLine.stopIds.length < 2) continue;
+    if (
+      otherLine.id === line.id ||
+      otherLine.stopIds.length < 2 ||
+      otherLine.isBroken ||
+      !activeLineIds.has(otherLine.id)
+    ) {
+      continue;
+    }
+    if (restrictCompanyId && otherLine.companyId !== restrictCompanyId) continue;
     let connects = false;
     for (const oSid of otherLine.stopIds) {
       const oSt = state.stops[oSid];
@@ -493,7 +510,7 @@ export function computeLineDetailedAnalytics(
   for (const sid of line.stopIds) {
     for (const candidate of Object.values(state.stops)) {
       if (lineStopSet.has(candidate.id) || transferStopIds.has(candidate.id)) continue;
-      const r = router.findRoute(state, sid, candidate.id);
+      const r = router.findRoute(state, sid, candidate.id, false, restrictCompanyId);
       if (r && r.reachable) {
         transferStopIds.add(candidate.id);
       }
@@ -688,7 +705,8 @@ export function computeStopDetailedAnalytics(
     const idx = line.stopIds.indexOf(stop.id);
     if (idx === -1) continue;
     const busCount = Object.values(state.buses).filter((b) => b.lineId === line.id).length;
-    const perf = company?.linePerformance[line.id];
+    const lineOwner = state.companies[line.companyId] ?? company;
+    const perf = lineOwner?.linePerformance[line.id];
     const nextIdx =
       idx + 1 < line.stopIds.length
         ? idx + 1

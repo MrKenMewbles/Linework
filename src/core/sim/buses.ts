@@ -86,6 +86,8 @@ export function stepBuses(
         const leg = legs[bus.legIndex];
         const currentStop = leg ? state.stops[leg.fromStopId] : undefined;
         const lineBusCount = busesPerLine.get(line.id) ?? 1;
+        const depKey =
+          line.isLoop || line.returnLegs.length === 0 ? line.id : `${line.id}:${bus.direction}`;
 
         if (line.headwayHoldEnabled && lineBusCount >= 2 && currentStop) {
           const cycleLength = line.isLoop ? line.totalLengthMeters : line.totalLengthMeters * 2;
@@ -93,7 +95,7 @@ export function stepBuses(
             60,
             cycleLength / (9.2 * BUS_PHYSICAL_TIME_SCALE) / lineBusCount
           );
-          const lastDep = currentStop.lastDepartureByLine[line.id] ?? -Infinity;
+          const lastDep = currentStop.lastDepartureByLine[depKey] ?? -Infinity;
           const gapSec = state.simTimeSec - lastDep;
           if (gapSec < targetHeadwaySec * 0.55) {
             bus.holdingForHeadway = true;
@@ -104,7 +106,7 @@ export function stepBuses(
 
         bus.holdingForHeadway = false;
         if (currentStop) {
-          const prevDep = currentStop.lastDepartureByLine[line.id];
+          const prevDep = currentStop.lastDepartureByLine[depKey];
           if (prevDep !== undefined && company) {
             const actualHeadwayMin = Math.max(0.5, (state.simTimeSec - prevDep) / 60);
             const perf = finance.ensureLinePerf(company, line.id);
@@ -114,7 +116,7 @@ export function stepBuses(
                 : perf.headwayMin * 0.75 + actualHeadwayMin * 0.25;
             perf.headwayMin = Math.round(smoothed * 10) / 10;
           }
-          currentStop.lastDepartureByLine[line.id] = state.simTimeSec;
+          currentStop.lastDepartureByLine[depKey] = state.simTimeSec;
         }
       }
       continue;
@@ -211,6 +213,7 @@ function handleBusStopArrival(
   // 1. Alight passengers whose alightStopId === stopId (or whose alight stop was removed during line editing)
   let alightedCount = 0;
   const remainingOnBus = [];
+  const newlyTransferredHere: StopPassenger[] = [];
   for (const pax of bus.passengers) {
     if (pax.alightStopId === stopId || !lineStopSet.has(pax.alightStopId)) {
       alightedCount += 1;
@@ -226,7 +229,7 @@ function handleBusStopArrival(
         // If only a short walk remains (walkOnly), the passenger finishes on foot without queuing anywhere
         if (nextRoute && nextRoute.reachable && !nextRoute.walkOnly && nextRoute.firstLineId) {
           const boardStop = state.stops[nextRoute.firstBoardStopId];
-          if (boardStop && boardStop.waiting.length < STOP_MAX_QUEUE) {
+          if (boardStop) {
             const transferPax: StopPassenger = {
               id: nextId(),
               originStopId: nextRoute.firstBoardStopId,
@@ -239,7 +242,12 @@ function handleBusStopArrival(
               isTransfer: true,
               paidCompanyId: pax.paidCompanyId,
             };
-            boardStop.waiting.push(transferPax);
+            if (boardStop.id === stopId) {
+              // Defer queuing at the current stop until after boarding so the passenger cannot immediately re-board this same bus
+              newlyTransferredHere.push(transferPax);
+            } else if (boardStop.waiting.length < STOP_MAX_QUEUE) {
+              boardStop.waiting.push(transferPax);
+            }
           }
         }
       }
@@ -386,6 +394,11 @@ function handleBusStopArrival(
     }
   }
   stop.waiting = stillWaiting;
+  for (const transferPax of newlyTransferredHere) {
+    if (stop.waiting.length < STOP_MAX_QUEUE) {
+      stop.waiting.push(transferPax);
+    }
+  }
 
   if (alightedCount > 0) {
     stop.todayAlightings += alightedCount;

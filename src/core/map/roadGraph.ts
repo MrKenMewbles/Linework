@@ -13,10 +13,10 @@ import { dist2D } from './projection';
 /**
  * Quantizes world coordinates to 0.5m grid so road intersections and cross-tile borders stitch seamlessly.
  */
-function quantizeKey(x: number, y: number): string {
+function quantizeKey(x: number, y: number, layer = 0): string {
   const qx = Math.round(x * 2);
   const qy = Math.round(y * 2);
-  return `n_${qx}_${qy}`;
+  return layer === 0 ? `n_${qx}_${qy}` : `n_${qx}_${qy}_l${layer}`;
 }
 
 interface WorkingRoad {
@@ -114,6 +114,7 @@ function nodeIntersectingRoads(roads: WorkingRoad[]): void {
   };
 
   const testedPairs = new Set<number>();
+  const pairStride = Math.max(1, flat.length);
 
   for (const cellList of grid.values()) {
     const len = cellList.length;
@@ -127,7 +128,7 @@ function nodeIntersectingRoads(roads: WorkingRoad[]): void {
         if (A.roadIdx === B.roadIdx) continue;
         if (A.maxX < B.minX || B.maxX < A.minX || A.maxY < B.minY || B.maxY < A.minY) continue;
 
-        const pairKey = idxA < idxB ? idxA * 100000 + idxB : idxB * 100000 + idxA;
+        const pairKey = idxA < idxB ? idxA * pairStride + idxB : idxB * pairStride + idxA;
         if (testedPairs.has(pairKey)) continue;
         testedPairs.add(pairKey);
 
@@ -287,11 +288,51 @@ export function buildStitchedRoadGraph(tiles: NormalizedTileData[]): RoadGraph {
   // Critical fix: ensure mid-segment crossings and T-junctions share topological vertices
   nodeIntersectingRoads(working);
 
+  // Track which layers appear at each 0.5m ground cell so true bridge/tunnel portals
+  // still stitch seamlessly onto ground roads while mid-span vertices stay layer-isolated.
+  const layersAtBase = new Map<string, Set<number>>();
+  const endpointCountByBaseLayer = new Map<string, number>();
+  for (const w of working) {
+    const layer = w.seg.layer;
+    const pts = w.points;
+    for (let i = 0; i < pts.length; i++) {
+      const base = quantizeKey(pts[i].x, pts[i].y, 0);
+      let set = layersAtBase.get(base);
+      if (!set) {
+        set = new Set<number>();
+        layersAtBase.set(base, set);
+      }
+      set.add(layer);
+      if (i === 0 || i === pts.length - 1) {
+        const epKey = `${base}|${layer}`;
+        endpointCountByBaseLayer.set(epKey, (endpointCountByBaseLayer.get(epKey) ?? 0) + 1);
+      }
+    }
+  }
+
+  const resolveNodeKey = (pt: Vec2, layer: number, isEndpoint: boolean): string => {
+    const base = quantizeKey(pt.x, pt.y, 0);
+    if (layer === 0) return base;
+    if (isEndpoint) {
+      const layersHere = layersAtBase.get(base);
+      if (layersHere && layersHere.has(0)) {
+        const sameLayerEps = endpointCountByBaseLayer.get(`${base}|${layer}`) ?? 0;
+        const groundEps = endpointCountByBaseLayer.get(`${base}|0`) ?? 0;
+        if (sameLayerEps === 1 || groundEps >= 1) {
+          return base;
+        }
+      }
+    }
+    return quantizeKey(pt.x, pt.y, layer);
+  };
+
   const vertexCounts = new Map<string, number>();
   for (const w of working) {
+    const layer = w.seg.layer;
     for (let i = 0; i < w.points.length; i++) {
-      const k = quantizeKey(w.points[i].x, w.points[i].y);
-      const inc = i === 0 || i === w.points.length - 1 ? 2 : 1;
+      const isEndpoint = i === 0 || i === w.points.length - 1;
+      const k = resolveNodeKey(w.points[i], layer, isEndpoint);
+      const inc = isEndpoint ? 2 : 1;
       vertexCounts.set(k, (vertexCounts.get(k) ?? 0) + inc);
     }
   }
@@ -300,8 +341,14 @@ export function buildStitchedRoadGraph(tiles: NormalizedTileData[]): RoadGraph {
   const rawEdges: Record<string, RoadEdge> = {};
   const rawAdj: Record<string, string[]> = {};
 
-  const ensureNode = (pt: Vec2, width: number, layer: number, streetName?: string): string => {
-    const id = quantizeKey(pt.x, pt.y);
+  const ensureNode = (
+    pt: Vec2,
+    width: number,
+    layer: number,
+    isEndpoint: boolean,
+    streetName?: string
+  ): string => {
+    const id = resolveNodeKey(pt, layer, isEndpoint);
     if (!rawNodes[id]) {
       rawNodes[id] = {
         id,
@@ -331,15 +378,21 @@ export function buildStitchedRoadGraph(tiles: NormalizedTileData[]): RoadGraph {
 
     for (let i = 1; i < points.length; i++) {
       accum += dist2D(points[i - 1], points[i]);
-      const k = quantizeKey(points[i].x, points[i].y);
       const isEnd = i === points.length - 1;
+      const k = resolveNodeKey(points[i], seg.layer, isEnd);
       const isJunction = (vertexCounts.get(k) ?? 0) >= 2;
       const isLongSpan = accum >= 150;
 
       if (isEnd || isJunction || isLongSpan) {
         const slice = points.slice(startIdx, i + 1);
-        const fromId = ensureNode(slice[0], seg.widthMeters, seg.layer, seg.name);
-        const toId = ensureNode(slice[slice.length - 1], seg.widthMeters, seg.layer, seg.name);
+        const fromId = ensureNode(slice[0], seg.widthMeters, seg.layer, startIdx === 0, seg.name);
+        const toId = ensureNode(
+          slice[slice.length - 1],
+          seg.widthMeters,
+          seg.layer,
+          isEnd,
+          seg.name
+        );
 
         if (fromId !== toId && accum > 0.35) {
           const smoothed = smoothPolyline(slice, 2.6);

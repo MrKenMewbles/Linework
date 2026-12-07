@@ -78,7 +78,7 @@ export function processDailyLoanPayments(
     const interest = Math.round(loan.remainingPrincipalCents * loan.dailyInterestRate);
     const scheduledPrincipal = Math.min(
       loan.remainingPrincipalCents,
-      Math.ceil(loan.originalPrincipalCents / Math.max(1, loan.daysRemaining))
+      Math.ceil(loan.remainingPrincipalCents / Math.max(1, loan.daysRemaining))
     );
 
     if (interest > 0) {
@@ -91,6 +91,11 @@ export function processDailyLoanPayments(
     loan.daysRemaining = Math.max(0, loan.daysRemaining - 1);
 
     if (loan.remainingPrincipalCents > 0) {
+      const nextPrincipal = Math.ceil(
+        loan.remainingPrincipalCents / Math.max(1, loan.daysRemaining)
+      );
+      const nextInterest = Math.round(loan.remainingPrincipalCents * loan.dailyInterestRate);
+      loan.dailyPaymentCents = nextPrincipal + nextInterest;
       surviving.push(loan);
     }
   }

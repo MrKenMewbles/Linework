@@ -55,6 +55,10 @@ export function computeLedgerOperatingSurplusCents(ledger: DailyLedger): number 
 export class FinanceManager {
   private fractionalAccum = new Map<string, number>();
 
+  reset(): void {
+    this.fractionalAccum.clear();
+  }
+
   /**
    * Accumulates sub-cent costs (continuous upkeep, per-meter fuel) and flushes whole cents
    * so finances are 100% speed-independent across 1x, 2x, 5x, and 10x.

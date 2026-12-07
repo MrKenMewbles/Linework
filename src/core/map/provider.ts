@@ -360,9 +360,7 @@ export class HttpMvtTileProvider implements MapTileProvider {
       this.cache.set(cacheKey, parsed);
       return parsed;
     } catch {
-      const fb = generateFallbackTile(tileId, originLat, originLon);
-      this.cache.set(cacheKey, fb);
-      return fb;
+      return generateFallbackTile(tileId, originLat, originLon);
     }
   }
 }

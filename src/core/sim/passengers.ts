@@ -368,6 +368,16 @@ export function getCachedPassengerFlows(
   }
 
   const entries = recomputePassengerFlows(state, router);
+  const activeFlowKeys = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    activeFlowKeys.add(entries[i].resKey);
+  }
+  for (const existingKey of Object.keys(state.reservoirs)) {
+    if (!activeFlowKeys.has(existingKey)) {
+      delete state.reservoirs[existingKey];
+    }
+  }
+
   flowCacheByWorld.set(state, {
     router,
     routerVersion: router.getVersion(),
@@ -442,8 +452,10 @@ export function stepPassengers(
           company.totalPassengersAbandoned += 1;
           company.todayLedger.passengersAbandoned += 1;
           company.satisfaction = Math.max(20, company.satisfaction - 0.35);
-          const perf = finance.ensureLinePerf(company, pax.nextLineId);
-          perf.todayAbandoned += 1;
+          if (state.lines[pax.nextLineId]) {
+            const perf = finance.ensureLinePerf(company, pax.nextLineId);
+            perf.todayAbandoned += 1;
+          }
         }
       } else {
         kept.push(pax);

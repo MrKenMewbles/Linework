@@ -930,7 +930,7 @@ export function parseMvtTile(
         const area = polygonAreaMeters(poly.outer);
         if (area < 18 || area > 120000) continue;
 
-        const id = `${key}_b_${f.id ?? bSeq++}_${bSeq}`;
+        const id = `${key}_b_${f.id ?? 'x'}_${bSeq++}`;
         const rawH = Number(f.properties.render_height ?? f.properties.height ?? 0);
         const rawLevels = Number(f.properties.levels ?? f.properties['building:levels'] ?? 0);
 
