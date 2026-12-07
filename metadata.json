@@ -1,0 +1,6 @@
+{
+  "name": "Remix Linework",
+  "description": "Модульная веб-игра о планировании городского транспорта на реальных картах OpenStreetMap с одиночным режимом и архитектурой под будущий мультиплеер.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

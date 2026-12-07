@@ -1,0 +1,1104 @@
+import type { BuildingFootprint, NormalizedTileData } from '../types/map';
+import type { PlannedStopDraft, TransitMode } from '../commands';
+import {
+  BUS_MODELS,
+  DEFAULT_FARE_CENTS,
+  STOP_BUILD_COST_CENTS,
+  TRAM_STOP_BUILD_COST_CENTS,
+  TRAM_TRACK_COST_PER_100M_CENTS,
+  type BlueprintDemandCell,
+  type BlueprintLegForecast,
+  type BlueprintLineForecast,
+  type DemandCell,
+  type DemandCellAnalytics,
+  type DemandLevel,
+  type LineEditDemandCell,
+  type LineEditDemandOverlay,
+  type StopDesireTarget,
+  type WorldState,
+} from '../state';
+import { findShortestRoadPath } from '../map/roadGraph';
+import type { TransitRouter } from './transitGraph';
+
+export const DEMAND_CELL_SIZE_M = 120;
+export const STOP_CATCHMENT_RADIUS_M = 280;
+
+/**
+ * Realistic urban walking-vs-transit mode split by trip distance:
+ *  - <=100m: ~4% (almost everyone walks)
+ *  - 300m:   ~27% (most walk, but elderly / hurried / tourists still hop on for 1-2 stops)
+ *  - 420m:   50%
+ *  - 650m:   ~85%
+ *  - 900m+:  ~97-100%, with gentle gravity decay beyond 2.4 km
+ */
+export function computeTransitDistanceFactor(distMeters: number): number {
+  if (distMeters < 100) return 0.04;
+  const walkDeterrence = 1 / (1 + Math.exp(-(distMeters - 420) / 120));
+  const longDecay =
+    distMeters <= 2400 ? 1.0 : 1 / (1 + Math.pow((distMeters - 2400) / 3400, 1.15));
+  return Math.max(0.04, walkDeterrence * longDecay);
+}
+
+export interface StopCatchmentProfile {
+  res: number;
+  work: number;
+  fun: number;
+}
+
+/**
+ * Purpose-segmented gravity affinity between an origin stop and destination stop,
+ * dynamically shifted by the 24-hour urban rhythm:
+ *  - Morning rush: strong Home -> Work commuter pull
+ *  - Midday: balanced Shop/Leisure & Business inter-office travel
+ *  - Evening rush: strong Work -> Home return + Home/Work -> Dining/Culture
+ */
+export function computePurposeAffinity(
+  orig: StopCatchmentProfile,
+  dest: StopCatchmentProfile,
+  timeCurve: { morningCommuteBias: number; eveningReturnBias: number }
+): number {
+  const m = timeCurve.morningCommuteBias;
+  const e = timeCurve.eveningReturnBias;
+
+  const homeToWork = orig.res * dest.work * (0.45 + 1.45 * m);
+  const workToHome = orig.work * dest.res * (0.4 + 1.5 * e);
+  const toLeisure =
+    (orig.res * 0.55 + orig.work * 0.45 + orig.fun * 0.3) * dest.fun * (0.65 + 0.45 * e);
+  const leisureReturn = orig.fun * dest.res * (0.45 + 0.65 * e);
+  const business = orig.work * dest.work * 0.25;
+
+  return Math.max(0.01, homeToWork + workToHome + toLeisure + leisureReturn + business);
+}
+
+/**
+ * Multinomial Logit mode-split model comparing Public Transit vs Walking vs Private Car.
+ * Evaluates generalized travel cost (access/egress walk, wait + ride time, transfer friction, fare)
+ * so fast, frequent, reasonably priced lines win mode share from cars while short hops mostly walk.
+ */
+export function computeTransitModeShare(
+  distMeters: number,
+  transitTimeSec: number,
+  transfers: number,
+  fareCents: number
+): number {
+  if (distMeters < 90) return 0.03;
+
+  // 1. Walking generalized cost (1.35 m/s + steep fatigue penalty past 650m)
+  const walkFatigueSec =
+    distMeters > 650 ? Math.pow((distMeters - 650) / 140, 1.85) * 90 : 0;
+  const costWalk = distMeters / 1.35 + walkFatigueSec;
+
+  // 2. Private car generalized cost (~26 km/h urban traffic + parking/congestion + fuel equiv)
+  const costCar = distMeters / 7.2 + 600;
+
+  // 3. Public transit generalized cost (access/egress walk + wait/ride + transfer friction + fare)
+  const accessEgressSec = 170;
+  const transferFrictionSec = transfers * 95;
+  const fareTimeEquivSec = (Math.max(40, fareCents) / DEFAULT_FARE_CENTS) * 145;
+  const costTransit = Math.max(
+    180,
+    transitTimeSec + accessEgressSec + transferFrictionSec + fareTimeEquivSec
+  );
+
+  // Softmax / Logit choice probability (shift by minCost for numerical stability)
+  const beta = 0.0045;
+  const minCost = Math.min(costWalk, costCar, costTransit);
+  const uTransit = Math.exp(-beta * (costTransit - minCost));
+  const uWalk = Math.exp(-beta * (costWalk - minCost));
+  const uCar = Math.exp(-beta * (costCar - minCost));
+  const logitShare = uTransit / (uTransit + uWalk + uCar);
+
+  // Short-hop minimum deterrence (people rarely board a bus for <250m) + gentle long-distance gravity decay
+  const shortRamp = Math.min(1.0, Math.max(0.14, (distMeters - 70) / 280));
+  const longDecay =
+    distMeters <= 2400 ? 1.0 : 1 / (1 + Math.pow((distMeters - 2400) / 3400, 1.15));
+
+  return Math.max(0.03, Math.min(0.96, logitShare * shortRamp * longDecay));
+}
+
+function polygonAreaMeters2(pts: Array<{ x: number; y: number }>): number {
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(sum) * 0.5;
+}
+
+function buildingCentroid(b: BuildingFootprint): { x: number; y: number } {
+  let sx = 0;
+  let sy = 0;
+  for (const p of b.points) {
+    sx += p.x;
+    sy += p.y;
+  }
+  const n = Math.max(1, b.points.length);
+  return { x: sx / n, y: sy / n };
+}
+
+/**
+ * Generates a 120m×120m urban demand grid across all unlocked tiles weighted by
+ * building floor area (footprint * floors) + strong OSM POI weights (stations, hospitals, universities, landmarks).
+ */
+export function buildDemandCells(tiles: NormalizedTileData[]): DemandCell[] {
+  const cellMap = new Map<string, DemandCell>();
+  const strongestPoiByCell = new Map<string, { weight: number; name: string }>();
+
+  const ensureCell = (x: number, y: number, tileKey: NormalizedTileData['tileKey']): DemandCell => {
+    const gx = Math.floor(x / DEMAND_CELL_SIZE_M);
+    const gy = Math.floor(y / DEMAND_CELL_SIZE_M);
+    const id = `${gx}_${gy}`;
+    let cell = cellMap.get(id);
+    if (!cell) {
+      cell = {
+        id,
+        gx,
+        gy,
+        x: (gx + 0.5) * DEMAND_CELL_SIZE_M,
+        y: (gy + 0.5) * DEMAND_CELL_SIZE_M,
+        tileKey,
+        residentialWeight: 0,
+        workWeight: 0,
+        funWeight: 0,
+        totalWeight: 0,
+        level: 'low',
+      };
+      cellMap.set(id, cell);
+    }
+    return cell;
+  };
+
+  for (const tile of tiles) {
+    for (const b of tile.buildings) {
+      if (b.points.length < 3) continue;
+      const c = buildingCentroid(b);
+      const area = Math.min(8000, polygonAreaMeters2(b.points));
+      const floors = Math.max(1, Math.min(18, b.heightMeters / 3.4));
+      const floorScore = (area * floors) / 900;
+      const cell = ensureCell(c.x, c.y, tile.tileKey);
+
+      if (b.kind === 'residential') {
+        cell.residentialWeight += floorScore * 1.1;
+        cell.workWeight += floorScore * 0.15;
+      } else if (b.kind === 'commercial') {
+        cell.workWeight += floorScore * 1.15;
+        cell.funWeight += floorScore * 0.35;
+      } else if (b.kind === 'civic') {
+        cell.workWeight += floorScore * 0.85;
+        cell.funWeight += floorScore * 0.65;
+      } else {
+        cell.residentialWeight += floorScore * 0.55;
+        cell.workWeight += floorScore * 0.45;
+      }
+    }
+
+    for (const poi of tile.pois) {
+      const cell = ensureCell(poi.x, poi.y, tile.tileKey);
+      // POIs shape city generators/attractors without letting a cluster of small boutiques outweigh a rail hub
+      const bonus = poi.weight * 3.8;
+      if (poi.kind === 'station') {
+        cell.workWeight += bonus * 0.85;
+        cell.funWeight += bonus * 0.75;
+        cell.residentialWeight += bonus * 0.55;
+      } else if (poi.kind === 'hospital' || poi.kind === 'school' || poi.kind === 'office') {
+        cell.workWeight += bonus * 1.15;
+        cell.funWeight += bonus * 0.25;
+      } else if (poi.kind === 'shop') {
+        cell.workWeight += bonus * 0.55;
+        cell.funWeight += bonus * 0.85;
+      } else if (poi.kind === 'food' || poi.kind === 'culture' || poi.kind === 'park') {
+        cell.funWeight += bonus * 1.2;
+        cell.workWeight += bonus * 0.2;
+      } else if (poi.kind === 'hotel') {
+        cell.residentialWeight += bonus * 0.75;
+        cell.funWeight += bonus * 0.65;
+      } else {
+        cell.workWeight += bonus * 0.5;
+        cell.funWeight += bonus * 0.5;
+      }
+
+      if (poi.name) {
+        const prev = strongestPoiByCell.get(cell.id);
+        if (!prev || poi.weight > prev.weight) {
+          strongestPoiByCell.set(cell.id, { weight: poi.weight, name: poi.name });
+        }
+      }
+    }
+  }
+
+  const cells = Array.from(cellMap.values());
+  let maxWeight = 1;
+  for (const cell of cells) {
+    cell.totalWeight = cell.residentialWeight + cell.workWeight + cell.funWeight;
+    const poiInfo = strongestPoiByCell.get(cell.id);
+    if (poiInfo) cell.poiLabel = poiInfo.name;
+    if (cell.totalWeight > maxWeight) maxWeight = cell.totalWeight;
+  }
+
+  // Classify each cell into low / medium / high
+  const sorted = [...cells].sort((a, b) => a.totalWeight - b.totalWeight);
+  const p55 = sorted[Math.floor(sorted.length * 0.55)]?.totalWeight ?? maxWeight * 0.35;
+  const p82 = sorted[Math.floor(sorted.length * 0.82)]?.totalWeight ?? maxWeight * 0.7;
+
+  for (const cell of cells) {
+    let level: DemandLevel = 'low';
+    if (cell.totalWeight >= p82) level = 'high';
+    else if (cell.totalWeight >= p55) level = 'medium';
+    cell.level = level;
+  }
+
+  return cells;
+}
+
+/**
+ * Recomputes nearestStopId for every demand cell within walking catchment radius.
+ */
+export function assignDemandCellsToStops(state: WorldState): void {
+  const stops = Object.values(state.stops);
+  for (const cell of state.demandCells) {
+    let bestStopId: string | undefined;
+    let bestDist = STOP_CATCHMENT_RADIUS_M;
+    for (const st of stops) {
+      const d = Math.hypot(st.x - cell.x, st.y - cell.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestStopId = st.id;
+      }
+    }
+    cell.nearestStopId = bestStopId;
+  }
+}
+
+/**
+ * Computes all 3 analytical map overlays across demand cells:
+ *  - potentialScore (0..1): high where dense passengers want destinations NOT covered by lines / capacity / frequency
+ *  - coverageStatus: 'served' | 'unserved_stop' | 'uncovered'
+ *  - accessibilityPct (0..100): % of citywide demand reachable via the transit network (including transfers)
+ */
+export function computeOverlayAnalytics(
+  state: WorldState,
+  router: TransitRouter
+): DemandCellAnalytics[] {
+  const cells = state.demandCells;
+  if (cells.length === 0) return [];
+
+  const stops = Object.values(state.stops);
+
+  // 1. Compute effective hourly seat capacity per line & per stop (accounts for vehicle capacity + frequency)
+  const lineBusSpecs = new Map<string, { count: number; totalCap: number; avgSpeedMps: number }>();
+  for (const bus of Object.values(state.buses)) {
+    const spec = BUS_MODELS[bus.modelId];
+    if (!spec) continue;
+    const entry = lineBusSpecs.get(bus.lineId) ?? { count: 0, totalCap: 0, avgSpeedMps: 0 };
+    entry.count += 1;
+    entry.totalCap += spec.capacity;
+    entry.avgSpeedMps += (spec.maxSpeedKmh / 3.6) * 0.72;
+    lineBusSpecs.set(bus.lineId, entry);
+  }
+
+  const activeStopIds = new Set<string>();
+  const stopSeatCapPerHour = new Map<string, number>();
+
+  for (const line of Object.values(state.lines)) {
+    const info = lineBusSpecs.get(line.id);
+    if (!info || info.count === 0 || line.stopIds.length < 2) continue;
+
+    const avgSpeed = info.avgSpeedMps / info.count;
+    const cycleLen = Math.max(
+      250,
+      line.isLoop ? line.totalLengthMeters : line.totalLengthMeters * 2
+    );
+    const cycleSec = cycleLen / Math.max(4, avgSpeed) + line.stopIds.length * 8;
+    const tripsPerHourPerVehicle = 3600 / Math.max(90, cycleSec);
+    const lineCapPerHour = info.totalCap * tripsPerHourPerVehicle;
+
+    for (const sid of line.stopIds) {
+      activeStopIds.add(sid);
+      stopSeatCapPerHour.set(sid, (stopSeatCapPerHour.get(sid) ?? 0) + lineCapPerHour);
+    }
+  }
+
+  // 2. Build stop-to-stop reachability cache among active stops for fast analytics
+  const activeStopList = Array.from(activeStopIds);
+  const reachableFromStop = new Map<string, Set<string>>();
+  for (const a of activeStopList) {
+    const set = new Set<string>([a]);
+    for (const b of activeStopList) {
+      if (a === b) continue;
+      const route = router.findRoute(state, a, b);
+      if (route && route.reachable) {
+        set.add(b);
+      }
+    }
+    reachableFromStop.set(a, set);
+  }
+
+  // 3. Pick top 48 city destination cells to evaluate unmet desire & accessibility cleanly in <2ms
+  const totalCityWeight = Math.max(
+    1,
+    cells.reduce((acc, c) => acc + c.totalWeight, 0)
+  );
+  const topDests = [...cells]
+    .sort((a, b) => b.totalWeight - a.totalWeight)
+    .slice(0, 48);
+  const topDestWeightSum = Math.max(
+    1,
+    topDests.reduce((acc, c) => acc + c.totalWeight, 0)
+  );
+
+  // Precompute which active stops are within catchment of each cell
+  const cellCatchmentActiveStops = new Map<string, string[]>();
+  const cellHasAnyStop = new Map<string, boolean>();
+  for (const cell of cells) {
+    const activeNear: string[] = [];
+    let hasAny = false;
+    for (const st of stops) {
+      const d = Math.hypot(st.x - cell.x, st.y - cell.y);
+      if (d <= STOP_CATCHMENT_RADIUS_M) {
+        hasAny = true;
+        if (activeStopIds.has(st.id)) {
+          activeNear.push(st.id);
+        }
+      }
+    }
+    cellCatchmentActiveStops.set(cell.id, activeNear);
+    cellHasAnyStop.set(cell.id, hasAny);
+  }
+
+  // For each stop, compute weighted city demand it serves so accessibility is exact
+  const demandByStop = new Map<string, number>();
+  for (const cell of cells) {
+    if (cell.nearestStopId && activeStopIds.has(cell.nearestStopId)) {
+      demandByStop.set(
+        cell.nearestStopId,
+        (demandByStop.get(cell.nearestStopId) ?? 0) + cell.totalWeight
+      );
+    }
+  }
+
+  const rawPotentials: number[] = [];
+  const results: DemandCellAnalytics[] = [];
+
+  for (const cell of cells) {
+    const activeNear = cellCatchmentActiveStops.get(cell.id) ?? [];
+    const hasAny = cellHasAnyStop.get(cell.id) ?? false;
+
+    const coverageStatus: DemandCellAnalytics['coverageStatus'] =
+      activeNear.length > 0 ? 'served' : hasAny ? 'unserved_stop' : 'uncovered';
+
+    // Compute union of reachable active stops from this cell's catchment
+    const reachableStops = new Set<string>();
+    let totalSeatsHere = 0;
+    for (const sid of activeNear) {
+      totalSeatsHere += stopSeatCapPerHour.get(sid) ?? 0;
+      const reach = reachableFromStop.get(sid);
+      if (reach) {
+        for (const targetSid of reach) reachableStops.add(targetSid);
+      }
+    }
+
+    // Accessibility %: share of total city demand located near stops reachable from here
+    let reachableDemandWeight = 0;
+    if (reachableStops.size > 0) {
+      for (const targetSid of reachableStops) {
+        reachableDemandWeight += demandByStop.get(targetSid) ?? 0;
+      }
+    }
+    const accessibilityPct = Math.min(
+      100,
+      Math.round((reachableDemandWeight / totalCityWeight) * 100)
+    );
+
+    // Uncovered destination ratio weighted by gravity toward top city attractors
+    let desiredSum = 0;
+    let uncoveredSum = 0;
+    for (const dest of topDests) {
+      if (dest.id === cell.id) continue;
+      const dist = Math.hypot(dest.x - cell.x, dest.y - cell.y);
+      const distFactor = computeTransitDistanceFactor(dist);
+      if (distFactor < 0.05) continue;
+      const affinity =
+        cell.residentialWeight * (dest.workWeight * 1.2 + dest.funWeight * 0.9) +
+        (cell.workWeight + cell.funWeight) * (dest.residentialWeight * 0.8 + dest.funWeight * 0.6) +
+        dest.totalWeight * 0.3;
+      const gravity = affinity * distFactor * (dest.totalWeight / topDestWeightSum);
+      desiredSum += gravity;
+
+      // Is destination reachable from here?
+      const destActiveStops = cellCatchmentActiveStops.get(dest.id) ?? [];
+      const isReachable = destActiveStops.some((ds) => reachableStops.has(ds));
+      if (!isReachable) {
+        uncoveredSum += gravity;
+      }
+    }
+
+    const uncoveredDestRatio = desiredSum > 0 ? uncoveredSum / desiredSum : 1;
+
+    // Capacity / frequency adequacy factor: dense cells need higher seat/hour supply
+    const requiredSeatsPerHour = Math.max(90, cell.totalWeight * 14);
+    const capacityAdequacy = Math.min(1, totalSeatsHere / requiredSeatsPerHour);
+    const capacityGap = 1 - capacityAdequacy;
+
+    // Combine unmet destinations (72%) + capacity/frequency deficit (28%), weighted by cell passenger density
+    const unmetFactor =
+      coverageStatus === 'served'
+        ? uncoveredDestRatio * 0.72 + capacityGap * 0.28
+        : 0.92 + uncoveredDestRatio * 0.08;
+
+    const rawPotential = cell.totalWeight * unmetFactor;
+    rawPotentials.push(rawPotential);
+
+    results.push({
+      cellId: cell.id,
+      x: cell.x,
+      y: cell.y,
+      totalWeight: cell.totalWeight,
+      potentialScore: rawPotential,
+      coverageStatus,
+      accessibilityPct,
+    });
+  }
+
+  // Normalize potential scores using 95th percentile so hotspots pop vividly without one outlier flattening the map
+  const sortedPot = [...rawPotentials].sort((a, b) => a - b);
+  const p95 = Math.max(
+    1,
+    sortedPot[Math.floor(sortedPot.length * 0.95)] ?? sortedPot[sortedPot.length - 1] ?? 1
+  );
+
+  for (const r of results) {
+    r.potentialScore = Math.min(1, Math.max(0, r.potentialScore / p95));
+  }
+
+  return results;
+}
+
+/**
+ * Computes where passengers within a stop's 280m catchment want to travel across the city.
+ * Used when hovering/placing a new stop, selecting a stop, or extending a transit line.
+ */
+export function computeStopDesireTargets(
+  state: WorldState,
+  router: TransitRouter,
+  originX: number,
+  originY: number,
+  originStopId?: string
+): StopDesireTarget[] {
+  const cells = state.demandCells;
+  if (cells.length === 0) return [];
+
+  let localRes = 0;
+  let localWork = 0;
+  let localFun = 0;
+  for (const c of cells) {
+    const d = Math.hypot(c.x - originX, c.y - originY);
+    if (d <= STOP_CATCHMENT_RADIUS_M) {
+      const falloff = 1 - (d / STOP_CATCHMENT_RADIUS_M) * 0.45;
+      localRes += c.residentialWeight * falloff;
+      localWork += c.workWeight * falloff;
+      localFun += c.funWeight * falloff;
+    }
+  }
+
+  // Ensure even a sparse edge location shows meaningful citywide attractors
+  const localTotal = localRes + localWork + localFun;
+  const effRes = localTotal > 0.5 ? localRes : 4;
+  const effWork = localTotal > 0.5 ? localWork : 3;
+  const effFun = localTotal > 0.5 ? localFun : 2;
+
+  const scored: Array<{
+    cell: DemandCell;
+    score: number;
+    served: boolean;
+  }> = [];
+
+  for (const dest of cells) {
+    const dist = Math.hypot(dest.x - originX, dest.y - originY);
+    if (dist < 170) continue;
+
+    // Gravity trip desire: commuters go residential <-> work, leisure goes everywhere -> fun/stations
+    const directionalAffinity =
+      effRes * (dest.workWeight * 1.45 + dest.funWeight * 1.1) +
+      effWork * (dest.residentialWeight * 1.25 + dest.workWeight * 0.45 + dest.funWeight * 0.7) +
+      effFun * (dest.residentialWeight * 0.9 + dest.funWeight * 0.8 + dest.workWeight * 0.4);
+
+    if (directionalAffinity <= 0.1) continue;
+
+    const distDecay = 1 / (1 + Math.pow(dist / 780, 1.3));
+    const score = directionalAffinity * distDecay;
+
+    let served = false;
+    if (originStopId && dest.nearestStopId) {
+      if (dest.nearestStopId === originStopId) {
+        served = true;
+      } else {
+        const route = router.findRoute(state, originStopId, dest.nearestStopId);
+        served = Boolean(route && route.reachable);
+      }
+    }
+
+    scored.push({ cell: dest, score, served });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+
+  // Spatially thin targets (min 150m apart) so desire arcs fan out clearly across distinct neighborhoods
+  const picked: typeof scored = [];
+  for (const item of scored) {
+    if (picked.length >= 12) break;
+    if (
+      picked.some(
+        (p) => Math.hypot(p.cell.x - item.cell.x, p.cell.y - item.cell.y) < 150
+      )
+    ) {
+      continue;
+    }
+    picked.push(item);
+  }
+
+  const maxScore = Math.max(0.01, picked[0]?.score ?? 1);
+  return picked.map((item) => ({
+    cellId: item.cell.id,
+    x: item.cell.x,
+    y: item.cell.y,
+    weight: item.score,
+    intensity: Math.min(1, Math.max(0.22, item.score / maxScore)),
+    served: item.served,
+    label: item.cell.poiLabel,
+  }));
+}
+
+/**
+ * Smooth 24-hour urban transit demand curve (morning peak 07:30-09:30, evening peak 17:00-19:30, quiet night).
+ */
+export function getTimeOfDayDemandMultiplier(simTimeSec: number): {
+  total: number;
+  morningCommuteBias: number;
+  eveningReturnBias: number;
+  hourFloat: number;
+} {
+  const hourFloat = (((simTimeSec % 86400) + 86400) % 86400) / 3600;
+  const morningPeak = Math.exp(-Math.pow((hourFloat - 8.4) / 1.45, 2));
+  const middayPlateau = Math.exp(-Math.pow((hourFloat - 13.0) / 3.0, 2)) * 0.55;
+  const eveningPeak = Math.exp(-Math.pow((hourFloat - 17.8) / 1.65, 2));
+  const nightFloor = 0.28;
+
+  const total = Math.max(
+    0.25,
+    nightFloor + morningPeak * 1.15 + middayPlateau * 0.65 + eveningPeak * 1.25
+  );
+
+  return {
+    total,
+    morningCommuteBias: morningPeak,
+    eveningReturnBias: eveningPeak,
+    hourFloat,
+  };
+}
+
+/**
+ * Updates per-line passenger demand ramp-up utilization (0.55 -> 1.0 over ~10 sim minutes of active vehicle service).
+ */
+export function updateLineDemandRampUp(state: WorldState, dtSimSec: number): void {
+  const activeBusCounts = new Map<string, number>();
+  for (const bus of Object.values(state.buses)) {
+    activeBusCounts.set(bus.lineId, (activeBusCounts.get(bus.lineId) ?? 0) + 1);
+  }
+
+  for (const line of Object.values(state.lines)) {
+    const hasService = line.stopIds.length >= 2 && (activeBusCounts.get(line.id) ?? 0) > 0;
+    if (hasService) {
+      line.utilization = Math.min(1.0, line.utilization + dtSimSec / 600);
+    } else {
+      line.utilization = Math.max(0.55, line.utilization - dtSimSec / 600);
+    }
+  }
+}
+
+/**
+ * Computes live blueprint route planning analytics without spending money or mutating world state:
+ * 1. Assigns every demand cell within 280m to ONLY its nearest planned stop (zero double counting!).
+ * 2. Produces a continuous destination-demand heatmap from the cumulative planned stops so the player
+ *    can immediately see which neighborhoods/streets passengers from these stops want to travel to.
+ * 3. Routes each consecutive planned stop pair on the real road graph and forecasts daily riders per segment.
+ */
+export function computeBlueprintForecast(
+  state: WorldState,
+  plannedStops: PlannedStopDraft[],
+  mode: TransitMode,
+  isLoop: boolean
+): BlueprintLineForecast {
+  const demandCells = state.demandCells;
+  if (plannedStops.length === 0 || demandCells.length === 0) {
+    return {
+      cells: [],
+      legs: [],
+      totalLengthMeters: 0,
+      totalEstimatedDailyRiders: 0,
+      estimatedDailyRevenueCents: 0,
+      newStopCount: 0,
+      totalBuildCostCents: 0,
+    };
+  }
+
+  // 1. Deduplicated catchment: each cell belongs ONLY to its single nearest planned stop (within 280m)
+  const stopCatchment = plannedStops.map(() => ({ res: 0, work: 0, fun: 0, total: 0 }));
+  const cellAssignedStopIdx = new Map<string, number>();
+
+  for (const cell of demandCells) {
+    let bestIdx = -1;
+    let bestDist = STOP_CATCHMENT_RADIUS_M;
+    for (let i = 0; i < plannedStops.length; i++) {
+      const s = plannedStops[i];
+      const d = Math.hypot(cell.x - s.snapX, cell.y - s.snapY);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      cellAssignedStopIdx.set(cell.id, bestIdx);
+      const falloff = 1 - (bestDist / STOP_CATCHMENT_RADIUS_M) * 0.35;
+      const bucket = stopCatchment[bestIdx];
+      bucket.res += cell.residentialWeight * falloff;
+      bucket.work += cell.workWeight * falloff;
+      bucket.fun += cell.funWeight * falloff;
+      bucket.total += cell.totalWeight * falloff;
+    }
+  }
+
+  // Aggregate unique passengers across all planned stops for the destination heatmap
+  let sumRes = 0;
+  let sumWork = 0;
+  let sumFun = 0;
+  for (const b of stopCatchment) {
+    sumRes += Math.max(2, b.res);
+    sumWork += Math.max(2, b.work);
+    sumFun += Math.max(1.5, b.fun);
+  }
+
+  // 2. Destination-desire field across all demand cells
+  const rawDesires: number[] = [];
+  const prelimCells: Array<{ cell: DemandCell; raw: number; coveredByPlan: boolean }> = [];
+
+  for (const cell of demandCells) {
+    const coveredByPlan = cellAssignedStopIdx.has(cell.id);
+    // Compute min distance to any planned stop (people don't take transit 100m away)
+    let minD = Infinity;
+    for (const s of plannedStops) {
+      const d = Math.hypot(cell.x - s.snapX, cell.y - s.snapY);
+      if (d < minD) minD = d;
+    }
+
+    if (coveredByPlan) {
+      prelimCells.push({ cell, raw: 0, coveredByPlan: true });
+      continue;
+    }
+
+    const affinity =
+      sumRes * (cell.workWeight * 1.4 + cell.funWeight * 1.05) +
+      sumWork * (cell.residentialWeight * 1.25 + cell.workWeight * 0.45 + cell.funWeight * 0.7) +
+      sumFun * (cell.residentialWeight * 0.85 + cell.funWeight * 0.8 + cell.workWeight * 0.4);
+
+    // Distance preference: people walk <350m and prefer transit for 550m-2200m trips
+    const distFactor = computeTransitDistanceFactor(minD);
+    const raw = affinity * distFactor;
+    rawDesires.push(raw);
+    prelimCells.push({ cell, raw, coveredByPlan: false });
+  }
+
+  const sortedRaw = [...rawDesires].sort((a, b) => a - b);
+  const p94 = Math.max(
+    0.01,
+    sortedRaw[Math.floor(sortedRaw.length * 0.94)] ?? sortedRaw[sortedRaw.length - 1] ?? 1
+  );
+
+  const cells: BlueprintDemandCell[] = prelimCells.map((p) => ({
+    cellId: p.cell.id,
+    x: p.cell.x,
+    y: p.cell.y,
+    desireScore: p.coveredByPlan ? 0 : Math.min(1, Math.max(0, p.raw / p94)),
+    coveredByPlan: p.coveredByPlan,
+  }));
+
+  // 3. Resolve nearest road node for each planned stop so we can preview real road paths
+  const g = state.roadGraph;
+  const resolveNodeId = (s: PlannedStopDraft): string | null => {
+    if (s.existingStopId && state.stops[s.existingStopId]) {
+      return state.stops[s.existingStopId].roadNodeId;
+    }
+    if (s.roadNodeId && g.nodes[s.roadNodeId]) return s.roadNodeId;
+    if (s.edgeId && g.edges[s.edgeId]) {
+      const e = g.edges[s.edgeId];
+      const a = g.nodes[e.from];
+      const b = g.nodes[e.to];
+      if (a && b) {
+        return Math.hypot(a.x - s.snapX, a.y - s.snapY) <= Math.hypot(b.x - s.snapX, b.y - s.snapY)
+          ? a.id
+          : b.id;
+      }
+    }
+    let best: string | null = null;
+    let bestD = 90;
+    for (const n of Object.values(g.nodes)) {
+      const d = Math.hypot(n.x - s.snapX, n.y - s.snapY);
+      if (d < bestD) {
+        bestD = d;
+        best = n.id;
+      }
+    }
+    return best;
+  };
+
+  const nodeIds = plannedStops.map(resolveNodeId);
+  const legPairs: Array<[number, number]> = [];
+  for (let i = 0; i < plannedStops.length - 1; i++) {
+    legPairs.push([i, i + 1]);
+  }
+  if (isLoop && plannedStops.length >= 3) {
+    legPairs.push([plannedStops.length - 1, 0]);
+  }
+
+  // Pairwise daily ridership matrix between all planned stops (exact match with stepPassengers math!)
+  // Avg 24h timeCurve.total ~ 0.63, baseRateScale = 0.00058, 86400 sim-sec/day => ~31.57 pax/day per effectiveOrigin unit
+  const stopOrigW = stopCatchment.map((b) => Math.max(4, b.res * 0.85 + b.work * 0.65 + b.fun * 0.6));
+  const stopDestW = stopCatchment.map((b) => Math.max(4, b.work * 0.85 + b.res * 0.65 + b.fun * 0.8));
+  let totalCityDestWeight = 0;
+  for (const cell of demandCells) {
+    totalCityDestWeight += cell.workWeight * 0.85 + cell.residentialWeight * 0.65 + cell.funWeight * 0.8;
+  }
+  const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
+
+  const legs: BlueprintLegForecast[] = [];
+  let totalLengthMeters = 0;
+  let totalTramNewMeters = 0;
+  let totalDailyFromMatrix = 0;
+
+  // Compute total daily demand between every ordered pair (a, b) on the planned line,
+  // accounting for realistic walking-vs-transit distance mode split and citywide coverage share.
+  const legFlowAccum = new Array<number>(legPairs.length).fill(0);
+  if (plannedStops.length >= 2) {
+    for (let a = 0; a < plannedStops.length; a++) {
+      const effOrig = Math.min(115, Math.pow(stopOrigW[a], 0.66));
+      const sA = plannedStops[a];
+      const weightedDests: Array<{ b: number; w: number }> = [];
+      let effectiveDestSum = 0;
+
+      for (let b = 0; b < plannedStops.length; b++) {
+        if (a === b) continue;
+        const sB = plannedStops[b];
+        const distMeters = Math.hypot(sB.snapX - sA.snapX, sB.snapY - sA.snapY);
+        const distFactor = computeTransitDistanceFactor(distMeters);
+        const w = stopDestW[b] * distFactor;
+        if (w <= 0) continue;
+        weightedDests.push({ b, w });
+        effectiveDestSum += w;
+      }
+
+      if (effectiveDestSum <= 0) continue;
+      const reachFactor = Math.min(
+        1.0,
+        Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
+      );
+
+      for (const { b, w } of weightedDests) {
+        const share = w / effectiveDestSum;
+        // 0.63 avg daily curve * 0.00058 baseRateScale * 86400 sec/day = 31.57
+        const dailyAB = effOrig * share * reachFactor * 31.57;
+        totalDailyFromMatrix += dailyAB;
+
+        // Distribute pair (a -> b) along the segments between a and b on the planned line
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        if (isLoop && plannedStops.length >= 3) {
+          const fwdSteps = (b - a + plannedStops.length) % plannedStops.length;
+          for (let s = 0; s < fwdSteps; s++) {
+            const segIdx = (a + s) % legPairs.length;
+            legFlowAccum[segIdx] += dailyAB;
+          }
+        } else {
+          for (let segIdx = lo; segIdx < hi; segIdx++) {
+            if (segIdx >= 0 && segIdx < legFlowAccum.length) {
+              legFlowAccum[segIdx] += dailyAB;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const countedTramEdges = new Set<string>();
+
+  for (let idx = 0; idx < legPairs.length; idx++) {
+    const [iA, iB] = legPairs[idx];
+    const sA = plannedStops[iA];
+    const sB = plannedStops[iB];
+    const nA = nodeIds[iA];
+    const nB = nodeIds[iB];
+
+    let polyline = [
+      { x: sA.snapX, y: sA.snapY },
+      { x: sB.snapX, y: sB.snapY },
+    ];
+    let lengthMeters = Math.hypot(sB.snapX - sA.snapX, sB.snapY - sA.snapY);
+    let legNewTramMeters = 0;
+
+    if (nA && nB && nA !== nB) {
+      const path = findShortestRoadPath(g, nA, nB, {
+        preferTramTracks: mode === 'tram',
+      });
+      if (path.found && path.polyline.length >= 2) {
+        polyline = [
+          { x: sA.snapX, y: sA.snapY },
+          ...path.polyline.slice(1, -1),
+          { x: sB.snapX, y: sB.snapY },
+        ];
+        lengthMeters = Math.max(20, path.lengthMeters);
+        if (mode === 'tram') {
+          for (const eid of path.edgeIds) {
+            if (countedTramEdges.has(eid)) continue;
+            countedTramEdges.add(eid);
+            const e = g.edges[eid];
+            if (e && !e.tramTrack && e.roadClass !== 'tram') {
+              legNewTramMeters += e.lengthMeters;
+            }
+          }
+        }
+      }
+    }
+
+    totalLengthMeters += lengthMeters;
+    totalTramNewMeters += legNewTramMeters;
+
+    const estDaily = Math.round(legFlowAccum[idx] ?? 0);
+    // Typical ~45 directional trips/day for 1-2 vehicles on a 2km line
+    const estPerTrip = Math.max(1, Math.round(estDaily / 48));
+
+    legs.push({
+      fromTempId: sA.tempId,
+      toTempId: sB.tempId,
+      fromX: sA.snapX,
+      fromY: sA.snapY,
+      toX: sB.snapX,
+      toY: sB.snapY,
+      polyline,
+      lengthMeters: Math.round(lengthMeters),
+      estimatedDailyRiders: estDaily,
+      estimatedRidersPerTrip: estPerTrip,
+      newTramRailMeters: Math.round(legNewTramMeters),
+    });
+  }
+
+  let newStopCount = 0;
+  for (const s of plannedStops) {
+    if (!s.existingStopId) {
+      newStopCount += s.bidirectional && !s.isOneWay ? 2 : 1;
+    } else if (s.bidirectional && !s.isOneWay) {
+      const ex = state.stops[s.existingStopId];
+      if (ex && !ex.pairedStopId) {
+        newStopCount += 1;
+      }
+    }
+  }
+  const perStopCost = mode === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
+  const tramRailCost =
+    mode === 'tram'
+      ? Math.round((totalTramNewMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS)
+      : 0;
+  const totalBuildCostCents = newStopCount * perStopCost + tramRailCost;
+  const totalEstimatedDailyRiders = Math.round(totalDailyFromMatrix);
+  const estimatedDailyRevenueCents = totalEstimatedDailyRiders * DEFAULT_FARE_CENTS;
+
+  return {
+    cells,
+    legs,
+    totalLengthMeters: Math.round(totalLengthMeters),
+    totalEstimatedDailyRiders,
+    estimatedDailyRevenueCents,
+    newStopCount,
+    totalBuildCostCents,
+  };
+}
+
+/**
+ * Computes a live transfer-aware destination demand overlay for editing an existing transit line.
+ * Shows where passengers from the line's covered stops want to travel, distinguishing:
+ *  - 'covered_direct': already within 280m of this line's stops
+ *  - 'covered_transfer': reachable via 1+ transfers on the existing transit network
+ *  - 'unserved': high-desire destinations NOT yet reachable from this line (bright amber/crimson)
+ */
+export function computeLineEditDemandOverlay(
+  state: WorldState,
+  router: TransitRouter,
+  lineId: string
+): LineEditDemandOverlay | null {
+  const line = state.lines[lineId];
+  if (!line) return null;
+
+  const lineStops = Array.from(new Set(line.stopIds))
+    .map((sid) => state.stops[sid])
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+  const allCells = state.demandCells;
+  if (allCells.length === 0) {
+    return { lineId, cells: [], coveredDirectPct: 0, coveredTransferPct: 0 };
+  }
+
+  // 1. Identify cells directly covered by this line's current stops (280m walking radius)
+  const directCellIds = new Set<string>();
+  let origRes = 0;
+  let origWork = 0;
+  let origFun = 0;
+  let totalCityWeight = 0;
+  let directWeight = 0;
+
+  for (const c of allCells) {
+    totalCityWeight += c.totalWeight;
+    let minD = Infinity;
+    for (const st of lineStops) {
+      const d = Math.hypot(c.x - st.x, c.y - st.y);
+      if (d < minD) minD = d;
+    }
+    if (minD <= STOP_CATCHMENT_RADIUS_M) {
+      directCellIds.add(c.id);
+      directWeight += c.totalWeight;
+      const falloff = 1 - (minD / STOP_CATCHMENT_RADIUS_M) * 0.35;
+      origRes += c.residentialWeight * falloff;
+      origWork += c.workWeight * falloff;
+      origFun += c.funWeight * falloff;
+    }
+  }
+
+  // Fallback origin weights if the line currently has 0 stops
+  if (origRes + origWork + origFun < 1) {
+    origRes = 12;
+    origWork = 10;
+    origFun = 8;
+  }
+
+  // 2. Find all stops reachable via transfers on other working lines (direct shared stop, <=150m walk, or TransitRouter)
+  const lineStopSet = new Set(lineStops.map((s) => s.id));
+  const transferStopIds = new Set<string>();
+
+  // Check active non-broken lines connected by shared stop or 150m walking transfer
+  const activeOtherLines = Object.values(state.lines).filter(
+    (l) => l.id !== line.id && !l.isBroken && l.stopIds.length >= 2
+  );
+  for (const other of activeOtherLines) {
+    let touches = false;
+    for (const oSid of other.stopIds) {
+      const oSt = state.stops[oSid];
+      if (!oSt) continue;
+      if (
+        lineStopSet.has(oSid) ||
+        lineStops.some((ls) => Math.hypot(ls.x - oSt.x, ls.y - oSt.y) <= 150)
+      ) {
+        touches = true;
+        break;
+      }
+    }
+    if (touches) {
+      for (const oSid of other.stopIds) {
+        if (!lineStopSet.has(oSid)) transferStopIds.add(oSid);
+      }
+    }
+  }
+
+  // Also include multi-hop TransitRouter reachable stops
+  for (const st of lineStops) {
+    for (const cand of Object.values(state.stops)) {
+      if (lineStopSet.has(cand.id) || transferStopIds.has(cand.id)) continue;
+      const r = router.findRoute(state, st.id, cand.id);
+      if (r && r.reachable) {
+        transferStopIds.add(cand.id);
+      }
+    }
+  }
+
+  const transferStops = Array.from(transferStopIds)
+    .map((id) => state.stops[id])
+    .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+  // 3. Score every demand cell across the city for desire from this line's stops
+  const rawDesires: number[] = [];
+  const tempCells: Array<{
+    cell: DemandCell;
+    rawDesire: number;
+    status: LineEditDemandCell['status'];
+  }> = [];
+
+  let transferWeight = 0;
+
+  for (const c of allCells) {
+    if (directCellIds.has(c.id)) {
+      tempCells.push({ cell: c, rawDesire: 0, status: 'covered_direct' });
+      continue;
+    }
+
+    const coveredByTransfer = transferStops.some(
+      (ts) => Math.hypot(c.x - ts.x, c.y - ts.y) <= STOP_CATCHMENT_RADIUS_M
+    );
+    if (coveredByTransfer) {
+      transferWeight += c.totalWeight;
+    }
+
+    let minDistToLine = 520;
+    if (lineStops.length > 0) {
+      minDistToLine = Infinity;
+      for (const st of lineStops) {
+        const d = Math.hypot(c.x - st.x, c.y - st.y);
+        if (d < minDistToLine) minDistToLine = d;
+      }
+    }
+
+    const distFactor = computeTransitDistanceFactor(minDistToLine);
+    const affinity =
+      origRes * (c.workWeight * 1.45 + c.funWeight * 1.1) +
+      origWork * (c.residentialWeight * 1.25 + c.funWeight * 0.75 + c.workWeight * 0.35) +
+      origFun * (c.residentialWeight * 0.9 + c.funWeight * 0.8 + c.workWeight * 0.45);
+
+    // Transfer-covered destinations still have some direct-line desire (riders avoid transfer penalty),
+    // while completely unserved destinations keep full 1.0 gravity desire!
+    const transferDiscount = coveredByTransfer ? 0.32 : 1.0;
+    const raw = affinity * distFactor * transferDiscount;
+    if (!coveredByTransfer && raw > 0) {
+      rawDesires.push(raw);
+    }
+
+    tempCells.push({
+      cell: c,
+      rawDesire: raw,
+      status: coveredByTransfer ? 'covered_transfer' : 'unserved',
+    });
+  }
+
+  rawDesires.sort((a, b) => a - b);
+  const p95 = Math.max(
+    0.01,
+    rawDesires[Math.floor(rawDesires.length * 0.95)] ?? rawDesires[rawDesires.length - 1] ?? 1
+  );
+
+  const cells: LineEditDemandCell[] = tempCells.map(({ cell, rawDesire, status }) => ({
+    cellId: cell.id,
+    x: cell.x,
+    y: cell.y,
+    desireScore: status === 'covered_direct' ? 0 : Math.min(1, Math.max(0, rawDesire / p95)),
+    status,
+  }));
+
+  const safeTotal = Math.max(1, totalCityWeight);
+  const coveredDirectPct = Math.min(100, Math.round((directWeight / safeTotal) * 100));
+  const coveredTransferPct = Math.min(
+    100 - coveredDirectPct,
+    Math.round((transferWeight / safeTotal) * 100)
+  );
+
+  return {
+    lineId,
+    cells,
+    coveredDirectPct,
+    coveredTransferPct,
+  };
+}
+
