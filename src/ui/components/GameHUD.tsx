@@ -246,7 +246,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         toggleDebugGraph();
       } else if (e.code === 'Space') {
         e.preventDefault();
-        actions.setSpeed(snapshot.speed === 0 ? 1 : 0);
+        if (!multiplayer || multiplayer.isHost) {
+          actions.setSpeed(snapshot.speed === 0 ? 1 : 0);
+        }
       } else if (e.code === 'Escape') {
         if (plan.active) {
           actions.cancelBlueprintPlan();
@@ -278,6 +280,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     editInsertIndex,
     editingLineId,
     lineLoadMapLineId,
+    multiplayer,
     openPanel,
     plan.active,
     selectStop,
@@ -702,8 +705,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </div>
           )}
 
-          {/* Active Analytical Overlay Legend Strip (hidden when blueprint plan has its own legend) */}
-          {overlayMode !== 'none' && !plan.active && (
+          {/* Active Analytical Overlay Legend Strip (hidden when blueprint plan or line editor has its own legend) */}
+          {overlayMode !== 'none' && !plan.active && !editingLine && (
             <div className="flex justify-end">
               <div className="pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 rounded-lg bg-[#0D1628]/95 border border-slate-700/80 text-[11px] shadow-lg">
                 <span className="flex items-center gap-1 font-semibold text-white">

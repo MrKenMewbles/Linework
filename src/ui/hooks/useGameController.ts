@@ -3,7 +3,7 @@ import {
   CoreEngine,
   HttpMvtTileProvider,
   TRANSIT_MODE_LABELS,
-  latLonToTile,
+  computeNodeLanePlacement,
   parseTileKey,
   type BlueprintLineForecast,
   type BusModelId,
@@ -414,7 +414,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       const cur = planRef.current;
       const transport = transportRef.current;
       if (!cur.active || !transport) return;
-      const st = transport.getWorldState().stops[stopId];
+      const ws = transport.getWorldState();
+      const st = ws.stops[stopId];
       if (!st) return;
       const expectedKind = cur.mode === 'tram' ? 'tram' : 'bus';
       if (st.stopKind !== expectedKind) {
@@ -448,10 +449,17 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
               : `«${entry.label}»: односторонняя`,
             'info'
           );
+        } else {
+          pushToast(
+            `«${entry.label}»: односторонняя улица — обратную остановку поставить нельзя`,
+            'warn'
+          );
         }
         return;
       }
 
+      const laneInfo = computeNodeLanePlacement(ws.roadGraph, st.roadNodeId, st.curbX, st.curbY);
+      const isOneWay = laneInfo.isOneWay;
       const oppCurbX = st.x - (st.curbX - st.x);
       const oppCurbY = st.y - (st.curbY - st.y);
       const oppHeading = Math.atan2(-Math.sin(st.headingRad), -Math.cos(st.headingRad));
@@ -465,8 +473,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         curbX: st.curbX,
         curbY: st.curbY,
         headingRad: st.headingRad,
-        bidirectional: Boolean(st.pairedStopId),
-        isOneWay: false,
+        bidirectional: isOneWay ? false : Boolean(st.pairedStopId),
+        isOneWay,
         oppositeCurbX: oppCurbX,
         oppositeCurbY: oppCurbY,
         oppositeHeadingRad: oppHeading,
@@ -873,36 +881,19 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       },
       onFollowCanceled: () => setFollowBusState(false),
       onClickStop: (stopId) => {
-        if (toolRef.current === 'edit_line') {
-          const lineId = selectedLineRef.current;
-          if (!lineId) {
-            pushToast('Сначала выберите или создайте линию', 'warn');
-            return;
+        selectBus(null, false);
+        setSelectedStopId((prev) => {
+          const next = prev === stopId ? null : stopId;
+          selectedStopRef.current = next;
+          scene.setSelectedStopId(next);
+          if (next) {
+            const st = transport.getWorldState().stops[next];
+            if (st) refreshStopDesireLines({ x: st.x, y: st.y, stopId: st.id });
+          } else {
+            refreshStopDesireLines(null);
           }
-          void sendCommand({ type: 'APPEND_STOP_TO_LINE', lineId, stopId }).then((res) => {
-            if (res.ok) {
-              soundRef.current?.playRouteConnected();
-              const st = transport.getWorldState().stops[stopId];
-              if (st) {
-                refreshStopDesireLines({ x: st.x, y: st.y, stopId: st.id });
-              }
-            }
-          });
-        } else {
-          selectBus(null, false);
-          setSelectedStopId((prev) => {
-            const next = prev === stopId ? null : stopId;
-            selectedStopRef.current = next;
-            scene.setSelectedStopId(next);
-            if (next) {
-              const st = transport.getWorldState().stops[next];
-              if (st) refreshStopDesireLines({ x: st.x, y: st.y, stopId: st.id });
-            } else {
-              refreshStopDesireLines(null);
-            }
-            return next;
-          });
-        }
+          return next;
+        });
       },
       onClickUnlockTile: (tileKey) => {
         void sendCommand({ type: 'UNLOCK_TILE', tileKey }).then((res) => {
@@ -1157,23 +1148,6 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     [pushToast, teardownSession]
   );
 
-  const startCustomLatLon = useCallback(
-    async (name: string, lat: number, lon: number) => {
-      const city: CityConfig = {
-        id: `custom_${lat.toFixed(3)}_${lon.toFixed(3)}`,
-        name,
-        district: `${lat.toFixed(3)}, ${lon.toFixed(3)}`,
-        country: 'OSM',
-        originLat: lat,
-        originLon: lon,
-        centerTile: latLonToTile(lat, lon, 14),
-        seed: Math.abs(Math.round(lat * 10000 + lon * 10000)),
-      };
-      await startNewCity(city);
-    },
-    [startNewCity]
-  );
-
   const loadSaveData = useCallback(
     async (save: SerializedSaveData) => {
       teardownSession();
@@ -1194,9 +1168,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
             )
           )
         );
-        const engine = new CoreEngine(save.city, [loadedTiles[0]], 'player-1', false);
+        const activeCompanyId =
+          save.activeCompanyId && save.companies[save.activeCompanyId]
+            ? save.activeCompanyId
+            : save.companies['player-1']
+              ? 'player-1'
+              : Object.keys(save.companies)[0] ?? 'player-1';
+        const engine = new CoreEngine(save.city, [loadedTiles[0]], activeCompanyId, false);
         engine.loadSerialized(save, loadedTiles);
-        const transport = new LocalGameTransport(engine, provider, 'player-1');
+        const transport = new LocalGameTransport(engine, provider, activeCompanyId);
         transportRef.current = transport;
         pendingCityRef.current = { transport };
         setPhase('playing');
@@ -1225,7 +1205,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     (downloadFile = false) => {
       const transport = transportRef.current;
       if (!transport) return;
-      const data = transport.serializeSave();
+      const data: SerializedSaveData = {
+        ...transport.serializeSave(),
+        activeCompanyId: transport.companyId,
+      };
       const json = JSON.stringify(data, null, 2);
       try {
         localStorage.setItem(AUTOSAVE_KEY, json);
@@ -1479,7 +1462,6 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     startNewCity,
     createMultiplayerRoom,
     joinMultiplayerRoom,
-    startCustomLatLon,
     loadFromLocalStorage,
     actions,
   };

@@ -1,17 +1,25 @@
 import crypto from 'crypto';
 import type { WebSocket } from 'ws';
 import {
+  BUS_MODELS,
   COMPANY_PALETTE,
   CoreEngine,
+  LOAN_OFFERS,
   generateFallbackTile,
   parseMvtTile,
   parseTileKey,
+  type BusModelId,
   type CityConfig,
   type CommandResult,
   type GameCommand,
+  type LoanTierId,
   type NormalizedTileData,
+  type PlannedStopDraft,
+  type SimSpeed,
+  type StopKind,
   type TileId,
   type TileKey,
+  type TransitMode,
 } from '../core';
 import type {
   ClientToServerMessage,
@@ -73,6 +81,7 @@ interface GameRoom {
   lastActiveMs: number;
   lastTickMs: number;
   lastBroadcastMs: number;
+  broadcastCount: number;
   pendingTileLoads: Set<TileKey>;
 }
 
@@ -165,6 +174,276 @@ export function sanitizeCityConfig(raw: unknown): CityConfig | null {
         ? Math.floor(Math.abs(c.seed)) % 1_000_000
         : 104729,
   };
+}
+
+const VALID_SIM_SPEEDS = new Set<number>([0, 1, 2, 5, 10]);
+const VALID_TRANSIT_MODES = new Set<string>(['bus', 'trolleybus', 'tram']);
+const VALID_STOP_KINDS = new Set<string>(['bus', 'tram']);
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isNonEmptyStr(v: unknown, maxLen = 128): v is string {
+  return typeof v === 'string' && v.trim().length > 0 && v.length <= maxLen;
+}
+
+function validatePlannedStopDraft(raw: unknown): PlannedStopDraft | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  if (!isNonEmptyStr(d.tempId, 64)) return null;
+  if (typeof d.stopKind !== 'string' || !VALID_STOP_KINDS.has(d.stopKind)) return null;
+  if (
+    !isFiniteNum(d.snapX) ||
+    !isFiniteNum(d.snapY) ||
+    !isFiniteNum(d.curbX) ||
+    !isFiniteNum(d.curbY) ||
+    !isFiniteNum(d.headingRad)
+  ) {
+    return null;
+  }
+  if (d.distAlongEdge !== undefined && !isFiniteNum(d.distAlongEdge)) return null;
+  if (d.cursorX !== undefined && !isFiniteNum(d.cursorX)) return null;
+  if (d.cursorY !== undefined && !isFiniteNum(d.cursorY)) return null;
+  if (d.oppositeCurbX !== undefined && !isFiniteNum(d.oppositeCurbX)) return null;
+  if (d.oppositeCurbY !== undefined && !isFiniteNum(d.oppositeCurbY)) return null;
+  if (d.oppositeHeadingRad !== undefined && !isFiniteNum(d.oppositeHeadingRad)) return null;
+  if (d.existingStopId !== undefined && !isNonEmptyStr(d.existingStopId, 64)) return null;
+  if (d.roadNodeId !== undefined && !isNonEmptyStr(d.roadNodeId, 96)) return null;
+  if (d.edgeId !== undefined && !isNonEmptyStr(d.edgeId, 96)) return null;
+
+  return {
+    tempId: d.tempId,
+    existingStopId: typeof d.existingStopId === 'string' ? d.existingStopId : undefined,
+    stopKind: d.stopKind as StopKind,
+    roadNodeId: typeof d.roadNodeId === 'string' ? d.roadNodeId : undefined,
+    edgeId: typeof d.edgeId === 'string' ? d.edgeId : undefined,
+    snapX: d.snapX,
+    snapY: d.snapY,
+    curbX: d.curbX,
+    curbY: d.curbY,
+    headingRad: d.headingRad,
+    bidirectional: Boolean(d.bidirectional),
+    isOneWay: Boolean(d.isOneWay),
+    oppositeCurbX: typeof d.oppositeCurbX === 'number' ? d.oppositeCurbX : undefined,
+    oppositeCurbY: typeof d.oppositeCurbY === 'number' ? d.oppositeCurbY : undefined,
+    oppositeHeadingRad: typeof d.oppositeHeadingRad === 'number' ? d.oppositeHeadingRad : undefined,
+    distAlongEdge: typeof d.distAlongEdge === 'number' ? d.distAlongEdge : undefined,
+    cursorX: typeof d.cursorX === 'number' ? d.cursorX : undefined,
+    cursorY: typeof d.cursorY === 'number' ? d.cursorY : undefined,
+    label: typeof d.label === 'string' ? d.label.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64) : '',
+  };
+}
+
+export function validateGameCommand(
+  raw: unknown,
+  companyId: string
+): { ok: true; command: GameCommand } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, reason: 'Некорректная команда' };
+  }
+  const c = raw as Record<string, unknown>;
+  if (typeof c.type !== 'string' || !ALLOWED_COMMAND_TYPES.has(c.type as GameCommand['type'])) {
+    return { ok: false, reason: 'Неизвестная команда' };
+  }
+
+  switch (c.type as GameCommand['type']) {
+    case 'SET_SPEED':
+      if (!isFiniteNum(c.speed) || !VALID_SIM_SPEEDS.has(c.speed)) {
+        return { ok: false, reason: 'Некорректная скорость симуляции' };
+      }
+      return { ok: true, command: { type: 'SET_SPEED', companyId, speed: c.speed as SimSpeed } };
+
+    case 'BUILD_STOP': {
+      if (c.stopKind !== undefined && (typeof c.stopKind !== 'string' || !VALID_STOP_KINDS.has(c.stopKind))) {
+        return { ok: false, reason: 'Некорректный тип остановки' };
+      }
+      if (c.snapX !== undefined && !isFiniteNum(c.snapX)) return { ok: false, reason: 'Некорректные координаты' };
+      if (c.snapY !== undefined && !isFiniteNum(c.snapY)) return { ok: false, reason: 'Некорректные координаты' };
+      if (c.distAlongEdge !== undefined && !isFiniteNum(c.distAlongEdge)) {
+        return { ok: false, reason: 'Некорректное смещение по дороге' };
+      }
+      if (c.cursorX !== undefined && !isFiniteNum(c.cursorX)) return { ok: false, reason: 'Некорректные координаты' };
+      if (c.cursorY !== undefined && !isFiniteNum(c.cursorY)) return { ok: false, reason: 'Некорректные координаты' };
+      if (c.roadNodeId !== undefined && !isNonEmptyStr(c.roadNodeId, 96)) {
+        return { ok: false, reason: 'Некорректный узел дороги' };
+      }
+      if (c.edgeId !== undefined && !isNonEmptyStr(c.edgeId, 96)) {
+        return { ok: false, reason: 'Некорректный сегмент дороги' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'BUILD_STOP',
+          companyId,
+          stopKind: c.stopKind as StopKind | undefined,
+          roadNodeId: c.roadNodeId as string | undefined,
+          edgeId: c.edgeId as string | undefined,
+          snapX: c.snapX as number | undefined,
+          snapY: c.snapY as number | undefined,
+          distAlongEdge: c.distAlongEdge as number | undefined,
+          cursorX: c.cursorX as number | undefined,
+          cursorY: c.cursorY as number | undefined,
+          name: typeof c.name === 'string' ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64) : undefined,
+        },
+      };
+    }
+
+    case 'REMOVE_STOP':
+      if (!isNonEmptyStr(c.stopId, 64)) return { ok: false, reason: 'Не указана остановка' };
+      return { ok: true, command: { type: 'REMOVE_STOP', companyId, stopId: c.stopId } };
+
+    case 'CREATE_LINE':
+      if (c.mode !== undefined && (typeof c.mode !== 'string' || !VALID_TRANSIT_MODES.has(c.mode))) {
+        return { ok: false, reason: 'Некорректный вид транспорта' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'CREATE_LINE',
+          companyId,
+          mode: (c.mode as TransitMode | undefined) ?? 'bus',
+          name: typeof c.name === 'string' ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64) : undefined,
+          color: typeof c.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : undefined,
+        },
+      };
+
+    case 'BUILD_PLANNED_LINE': {
+      if (typeof c.mode !== 'string' || !VALID_TRANSIT_MODES.has(c.mode)) {
+        return { ok: false, reason: 'Некорректный вид транспорта' };
+      }
+      if (!Array.isArray(c.stops) || c.stops.length < 2 || c.stops.length > 64) {
+        return { ok: false, reason: 'Некорректный список остановок линии' };
+      }
+      const validatedStops: PlannedStopDraft[] = [];
+      for (const s of c.stops) {
+        const vs = validatePlannedStopDraft(s);
+        if (!vs) return { ok: false, reason: 'Некорректные параметры станции в плане линии' };
+        validatedStops.push(vs);
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'BUILD_PLANNED_LINE',
+          companyId,
+          mode: c.mode as TransitMode,
+          isLoop: Boolean(c.isLoop),
+          stops: validatedStops,
+          name: typeof c.name === 'string' ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64) : undefined,
+        },
+      };
+    }
+
+    case 'APPEND_STOP_TO_LINE':
+      if (!isNonEmptyStr(c.lineId, 64) || !isNonEmptyStr(c.stopId, 64)) {
+        return { ok: false, reason: 'Некорректные параметры линии или остановки' };
+      }
+      return { ok: true, command: { type: 'APPEND_STOP_TO_LINE', companyId, lineId: c.lineId, stopId: c.stopId } };
+
+    case 'SET_LINE_STOPS':
+      if (!isNonEmptyStr(c.lineId, 64) || !Array.isArray(c.stopIds) || c.stopIds.length > 100) {
+        return { ok: false, reason: 'Некорректный список остановок' };
+      }
+      if (!c.stopIds.every((id) => isNonEmptyStr(id, 64))) {
+        return { ok: false, reason: 'Некорректный идентификатор остановки' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'SET_LINE_STOPS',
+          companyId,
+          lineId: c.lineId,
+          stopIds: c.stopIds as string[],
+          isLoop: c.isLoop === undefined ? undefined : Boolean(c.isLoop),
+        },
+      };
+
+    case 'INSERT_STOP_INTO_LINE': {
+      if (!isNonEmptyStr(c.lineId, 64) || !isFiniteNum(c.insertIndex) || c.insertIndex < 0 || c.insertIndex > 100) {
+        return { ok: false, reason: 'Некорректный индекс вставки' };
+      }
+      let roadDraft: PlannedStopDraft | undefined;
+      if (c.roadDraft !== undefined) {
+        const vd = validatePlannedStopDraft(c.roadDraft);
+        if (!vd) return { ok: false, reason: 'Некорректные координаты новой остановки' };
+        roadDraft = vd;
+      }
+      if (c.existingStopId !== undefined && !isNonEmptyStr(c.existingStopId, 64)) {
+        return { ok: false, reason: 'Некорректная существующая остановка' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'INSERT_STOP_INTO_LINE',
+          companyId,
+          lineId: c.lineId,
+          insertIndex: Math.round(c.insertIndex),
+          existingStopId: c.existingStopId as string | undefined,
+          roadDraft,
+        },
+      };
+    }
+
+    case 'TOGGLE_LINE_LOOP':
+      if (!isNonEmptyStr(c.lineId, 64)) return { ok: false, reason: 'Не указана линия' };
+      return { ok: true, command: { type: 'TOGGLE_LINE_LOOP', companyId, lineId: c.lineId } };
+
+    case 'SET_LINE_FARE':
+      if (!isNonEmptyStr(c.lineId, 64) || !isFiniteNum(c.fareCents)) {
+        return { ok: false, reason: 'Некорректная цена билета' };
+      }
+      return { ok: true, command: { type: 'SET_LINE_FARE', companyId, lineId: c.lineId, fareCents: c.fareCents } };
+
+    case 'SET_ALL_FARES':
+      if (!isFiniteNum(c.fareCents)) {
+        return { ok: false, reason: 'Некорректная цена билета' };
+      }
+      return { ok: true, command: { type: 'SET_ALL_FARES', companyId, fareCents: c.fareCents } };
+
+    case 'TOGGLE_HEADWAY_HOLD':
+      if (!isNonEmptyStr(c.lineId, 64)) return { ok: false, reason: 'Не указана линия' };
+      return { ok: true, command: { type: 'TOGGLE_HEADWAY_HOLD', companyId, lineId: c.lineId } };
+
+    case 'DELETE_LINE':
+      if (!isNonEmptyStr(c.lineId, 64)) return { ok: false, reason: 'Не указана линия' };
+      return { ok: true, command: { type: 'DELETE_LINE', companyId, lineId: c.lineId } };
+
+    case 'BUY_BUS':
+      if (typeof c.modelId !== 'string' || !(c.modelId in BUS_MODELS) || !isNonEmptyStr(c.lineId, 64)) {
+        return { ok: false, reason: 'Некорректная модель транспорта или линия' };
+      }
+      return {
+        ok: true,
+        command: { type: 'BUY_BUS', companyId, modelId: c.modelId as BusModelId, lineId: c.lineId },
+      };
+
+    case 'ASSIGN_BUS':
+      if (!isNonEmptyStr(c.busId, 64) || !isNonEmptyStr(c.lineId, 64)) {
+        return { ok: false, reason: 'Некорректный транспорт или линия' };
+      }
+      return { ok: true, command: { type: 'ASSIGN_BUS', companyId, busId: c.busId, lineId: c.lineId } };
+
+    case 'SELL_BUS':
+      if (!isNonEmptyStr(c.busId, 64)) return { ok: false, reason: 'Не указан транспорт' };
+      return { ok: true, command: { type: 'SELL_BUS', companyId, busId: c.busId } };
+
+    case 'UNLOCK_TILE':
+      if (!isNonEmptyStr(c.tileKey, 32)) return { ok: false, reason: 'Не указан сектор карты' };
+      return { ok: true, command: { type: 'UNLOCK_TILE', companyId, tileKey: c.tileKey as TileKey } };
+
+    case 'TAKE_LOAN':
+      if (typeof c.tierId !== 'string' || !(c.tierId in LOAN_OFFERS)) {
+        return { ok: false, reason: 'Некорректный тип кредита' };
+      }
+      return { ok: true, command: { type: 'TAKE_LOAN', companyId, tierId: c.tierId as LoanTierId } };
+
+    case 'REPAY_LOAN':
+      if (!isNonEmptyStr(c.loanId, 64)) return { ok: false, reason: 'Не указан кредит' };
+      return { ok: true, command: { type: 'REPAY_LOAN', companyId, loanId: c.loanId } };
+
+    default:
+      return { ok: false, reason: 'Неизвестная команда' };
+  }
 }
 
 function sendJson(ws: WebSocket | null, payload: ServerToClientMessage): void {
@@ -347,19 +626,19 @@ export class MultiplayerRoomManager {
     if (player && player.socket === ws) {
       player.socket = null;
       player.lastSeenMs = Date.now();
-    }
 
-    // Transfer host role automatically if host went offline and another player is online
-    if (room.hostCompanyId === prevCompanyId) {
-      for (const candidate of room.players.values()) {
-        if (candidate.socket && candidate.socket.readyState === 1) {
-          room.hostCompanyId = candidate.companyId;
-          break;
+      // Transfer host role automatically ONLY if this socket was the host's active socket
+      if (room.hostCompanyId === prevCompanyId) {
+        for (const candidate of room.players.values()) {
+          if (candidate.socket && candidate.socket.readyState === 1) {
+            room.hostCompanyId = candidate.companyId;
+            break;
+          }
         }
       }
-    }
 
-    this.broadcastPlayers(room);
+      this.broadcastPlayers(room);
+    }
   }
 
   private detachSocket(ws: WebSocket): void {
@@ -464,6 +743,7 @@ export class MultiplayerRoomManager {
           lastActiveMs: now,
           lastTickMs: now,
           lastBroadcastMs: now,
+          broadcastCount: 0,
           pendingTileLoads: new Set(),
         };
 
@@ -484,6 +764,7 @@ export class MultiplayerRoomManager {
           players: this.listRoomPlayers(room),
           snapshot: engine.getHudSnapshot(hostCompanyId),
           busPoses: engine.getLiveBusPoses(),
+          liveRuntime: engine.getLiveRuntimeSync(),
         });
       } catch {
         sendJson(ws, {
@@ -595,6 +876,7 @@ export class MultiplayerRoomManager {
         players: this.listRoomPlayers(room),
         snapshot: room.engine.getHudSnapshot(session.companyId),
         busPoses: room.engine.getLiveBusPoses(),
+        liveRuntime: room.engine.getLiveRuntimeSync(),
       });
 
       this.broadcastPlayers(room);
@@ -623,26 +905,17 @@ export class MultiplayerRoomManager {
         return;
       }
 
-      const rawCmd = msg.command;
-      if (
-        !rawCmd ||
-        typeof rawCmd !== 'object' ||
-        typeof rawCmd.type !== 'string' ||
-        !ALLOWED_COMMAND_TYPES.has(rawCmd.type)
-      ) {
+      // Security: strictly validate command schema & enforce authenticated session companyId
+      const validated = validateGameCommand(msg.command, binding.companyId);
+      if (!validated.ok) {
         sendJson(ws, {
           type: 'cmd:result',
           reqId,
-          result: { ok: false, reason: 'Неизвестная команда' },
+          result: { ok: false, reason: validated.reason },
         });
         return;
       }
-
-      // Security: NEVER trust client-supplied companyId; enforce authenticated session identity
-      const safeCmd: GameCommand = {
-        ...rawCmd,
-        companyId: binding.companyId,
-      };
+      const safeCmd = validated.command;
 
       // Only the room host controls simulation speed so no player can disrupt everyone's pace
       if (safeCmd.type === 'SET_SPEED' && binding.companyId !== room.hostCompanyId) {
@@ -655,7 +928,12 @@ export class MultiplayerRoomManager {
       }
 
       room.lastActiveMs = Date.now();
-      let result: CommandResult = room.engine.dispatch(safeCmd);
+      let result: CommandResult;
+      try {
+        result = room.engine.dispatch(safeCmd);
+      } catch {
+        result = { ok: false, reason: 'Ошибка выполнения команды на сервере' };
+      }
 
       // Load newly unlocked OSM tile server-side so all clients share the exact expanded city
       if (result.ok && result.tileKeyToLoad) {
@@ -734,6 +1012,7 @@ export class MultiplayerRoomManager {
       lastActiveMs: now,
       lastTickMs: now,
       lastBroadcastMs: now,
+      broadcastCount: 0,
       pendingTileLoads: new Set(),
     };
     this.rooms.set(code, room);
@@ -743,13 +1022,21 @@ export class MultiplayerRoomManager {
   private broadcastTickNow(room: GameRoom): void {
     const events = room.engine.drainVisualEvents();
     const busPoses = room.engine.getLiveBusPoses();
+    room.broadcastCount += 1;
+    // Sync compact live runtime analytics (simTimeSec, leg riders, waiting groups) at 1 Hz
+    const liveRuntime =
+      room.broadcastCount % 5 === 1 ? room.engine.getLiveRuntimeSync() : undefined;
     for (const p of room.players.values()) {
       if (!p.socket || p.socket.readyState !== 1) continue;
+      const scopedEvents = events.filter(
+        (ev) => !ev.companyId || ev.companyId === p.companyId
+      );
       sendJson(p.socket, {
         type: 'world:tick',
         snapshot: room.engine.getHudSnapshot(p.companyId),
         busPoses,
-        events,
+        events: scopedEvents,
+        liveRuntime,
       });
     }
   }

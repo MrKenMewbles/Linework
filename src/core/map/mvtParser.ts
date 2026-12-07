@@ -183,8 +183,6 @@ function tryRomanizeJapaneseName(raw: string): string | null {
       }
     }
     if (ch === 'ー') {
-      const prev = out[out.length - 1];
-      if (prev && /[aeiou]/i.test(prev)) continue;
       continue;
     }
     const pair = hira.slice(i, i + 2);

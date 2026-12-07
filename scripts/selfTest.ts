@@ -20,6 +20,7 @@ import {
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
   projectPointToRoadGraph,
+  splitRoadEdgeAtPoint,
   type CityConfig,
   type NormalizedTileData,
   type PlannedStopDraft,
@@ -29,12 +30,15 @@ import {
 import { mapPoiKind, pickLocalizedName } from '../src/core/map/mvtParser';
 import {
   buildDirectionalChevronGeometry,
+  buildDoubleTramRailsGeometry,
   buildFlatTransitRibbonGeometry,
   buildOverheadCatenaryGeometry,
   distancePointToPolylineSq,
   resolveLegEdgeDirections,
 } from '../src/scene/builders/buildRoads';
+import { buildTileBuildingsGroup } from '../src/scene/builders/buildBuildings';
 import {
+  computeLineEditDemandOverlay,
   computeOverlayAnalytics,
   computePurposeAffinity,
   computeTransitModeShare,
@@ -50,11 +54,13 @@ import {
 } from '../src/core/sim/analytics';
 import { FinanceManager } from '../src/core/economy/finance';
 import { processDailyLoanPayments, takeCompanyLoan } from '../src/core/economy/loans';
+import { evaluateCompanyMilestones } from '../src/core/economy/progression';
 import {
   MultiplayerRoomManager,
   sanitizeCityConfig,
   sanitizePlayerName,
   sanitizeRoomCode,
+  validateGameCommand,
 } from '../src/server/roomManager';
 
 let passed = 0;
@@ -1021,15 +1027,130 @@ async function runAsyncTests(): Promise<void> {
         Object.keys(created.engine.getState().lines).length >= 1,
         'Room engine bootstrapped starter line'
       );
+
+      // 3.3: Host reconnect + stale socket close must NOT transfer host, and milestone events must stay private
+      const makeMockWs = () => {
+        const listeners: Record<string, Array<(...args: unknown[]) => void>> = {};
+        const sent: Array<Record<string, unknown>> = [];
+        return {
+          readyState: 1,
+          sent,
+          send(payload: string) {
+            sent.push(JSON.parse(payload) as Record<string, unknown>);
+          },
+          close() {
+            this.readyState = 3;
+          },
+          on(ev: string, fn: (...args: unknown[]) => void) {
+            (listeners[ev] ??= []).push(fn);
+          },
+          emit(ev: string, ...args: unknown[]) {
+            for (const fn of listeners[ev] ?? []) fn(...args);
+          },
+        };
+      };
+
+      const wsHost1 = makeMockWs();
+      const wsGuest = makeMockWs();
+      const wsHost2 = makeMockWs();
+
+      mgr.attachSocket(wsHost1 as never);
+      wsHost1.emit(
+        'message',
+        JSON.stringify({
+          type: 'room:create',
+          reqId: 'rc1',
+          city: TEST_CITY,
+          playerName: 'Хост',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      const hostJoined = wsHost1.sent.find((m) => m.type === 'room:joined') as
+        | { roomCode?: string; companyId?: string; reconnectToken?: string; isHost?: boolean; liveRuntime?: unknown }
+        | undefined;
+      assert(
+        hostJoined !== undefined && Boolean(hostJoined.roomCode) && Boolean(hostJoined.reconnectToken),
+        'Host created room via WS and received reconnectToken'
+      );
+      assert(hostJoined!.liveRuntime !== undefined, 'room:joined includes liveRuntime payload (1.3)');
+
+      const roomCode = hostJoined!.roomCode!;
+      const hostToken = hostJoined!.reconnectToken!;
+
+      mgr.attachSocket(wsGuest as never);
+      wsGuest.emit(
+        'message',
+        JSON.stringify({
+          type: 'room:join',
+          reqId: 'rj1',
+          roomCode,
+          playerName: 'Гость',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      const guestJoined = wsGuest.sent.find((m) => m.type === 'room:joined') as
+        | { companyId?: string; isHost?: boolean }
+        | undefined;
+      assert(guestJoined !== undefined && guestJoined.companyId === 'company-2' && !guestJoined.isHost, 'Guest joined as non-host company-2');
+
+      // Reconnect host on wsHost2 BEFORE stale wsHost1 fires 'close'
+      mgr.attachSocket(wsHost2 as never);
+      wsHost2.emit(
+        'message',
+        JSON.stringify({
+          type: 'room:join',
+          reqId: 'rj2',
+          roomCode,
+          playerName: 'Хост',
+          reconnectToken: hostToken,
+        })
+      );
+      await new Promise((r) => setTimeout(r, 35));
+
+      // Now close stale wsHost1 -> host MUST remain company-1 (not transferred to company-2)!
+      wsHost1.emit('close');
+      await new Promise((r) => setTimeout(r, 20));
+      const playersMsgs = wsGuest.sent.filter((m) => m.type === 'room:players') as Array<{
+        players?: Array<{ companyId: string; isHost: boolean }>;
+      }>;
+      const latestPlayers = playersMsgs[playersMsgs.length - 1]?.players ?? [];
+      assert(
+        latestPlayers.find((p) => p.companyId === 'company-1')?.isHost === true &&
+          latestPlayers.find((p) => p.companyId === 'company-2')?.isHost === false,
+        'Stale socket close after host reconnect must NOT transfer host to guest'
+      );
+
+      // Personal milestone event for company-1 must be delivered to wsHost2, NOT to wsGuest
+      wsHost2.sent.length = 0;
+      wsGuest.sent.length = 0;
+      const internalRoom = (mgr as unknown as { rooms: Map<string, { engine: CoreEngine }> }).rooms.get(roomCode)!;
+      internalRoom.engine.getState().companies['company-1'].totalPassengersCarried = 200;
+      for (let i = 0; i < 65; i++) internalRoom.engine.advanceRealTime(0.05);
+      // Wait for at least one 200ms broadcast tick
+      await new Promise((r) => setTimeout(r, 260));
+      const hostEvents = wsHost2.sent
+        .filter((m) => m.type === 'world:tick')
+        .flatMap((m) => (m.events as Array<{ kind?: string; companyId?: string }>) ?? []);
+      const guestEvents = wsGuest.sent
+        .filter((m) => m.type === 'world:tick')
+        .flatMap((m) => (m.events as Array<{ kind?: string; companyId?: string }>) ?? []);
+      assert(
+        hostEvents.some((e) => e.kind === 'milestone'),
+        'Host receives its own milestone visual event'
+      );
+      assert(
+        !guestEvents.some((e) => e.kind === 'milestone' && e.companyId === 'company-1'),
+        'Guest must NOT receive company-1 private milestone visual event'
+      );
     } finally {
       mgr.dispose();
     }
 
     passed++;
-    console.log('  PASS  MultiplayerRoomManager sanitization, room creation, and clean disposal');
+    console.log('  PASS  MultiplayerRoomManager sanitization, room creation, host reconnect, private events, and clean disposal');
   } catch (err) {
     failed++;
-    console.error('  FAIL  MultiplayerRoomManager sanitization, room creation, and clean disposal');
+    console.error('  FAIL  MultiplayerRoomManager sanitization, room creation, host reconnect, private events, and clean disposal');
     console.error(`        ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
   }
 }
@@ -2747,6 +2868,800 @@ test('Loan daily amortization spans the full term evenly and passenger flow cach
   assert(
     ws.reservoirs['stale_from>stale_to>stale_line'] === undefined,
     'getCachedPassengerFlows must prune obsolete keys from state.reservoirs'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 27. Regression (1.1, 1.2, 4.1): Building Wall Normals, Tram Sleeper Winding & Catenary Clearance
+// ---------------------------------------------------------------------------
+test('Building wall normals face outward, tram sleepers face +Y upward, and catenary wires clear vehicles (>=11m)', () => {
+  // 1.1 Building wall normals (both outer perimeter and inner courtyard hole)
+  const dummyMat = new THREE.MeshStandardMaterial();
+  const fakeMaterials = {
+    buildingFacades: {
+      commercial: dummyMat,
+      residential: dummyMat,
+      civic: dummyMat,
+      generic: dummyMat,
+    },
+    buildingRoofs: {
+      commercial: dummyMat,
+      residential: dummyMat,
+      civic: dummyMat,
+      generic: dummyMat,
+    },
+  };
+  const bldgRes = buildTileBuildingsGroup(
+    [
+      {
+        id: 'b_courtyard',
+        kind: 'civic',
+        heightMeters: 18,
+        points: [
+          { x: -20, y: -20 },
+          { x: 20, y: -20 },
+          { x: 20, y: 20 },
+          { x: -20, y: 20 },
+        ],
+        holes: [
+          [
+            { x: -6, y: -6 },
+            { x: 6, y: -6 },
+            { x: 6, y: 6 },
+            { x: -6, y: 6 },
+          ],
+        ],
+      },
+    ],
+    fakeMaterials as never
+  );
+  // First mesh in group for 'civic' is walls (added before roofs)
+  const wallMesh = bldgRes.group.children[0] as THREE.Mesh;
+  const pos = wallMesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+  const norm = wallMesh.geometry.getAttribute('normal') as THREE.BufferAttribute;
+  assert(pos.count > 0 && pos.count % 3 === 0, 'Wall mesh has non-empty triangle list');
+  const v0 = new THREE.Vector3();
+  const v1 = new THREE.Vector3();
+  const v2 = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const faceN = new THREE.Vector3();
+  const attrN = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i += 3) {
+    v0.fromBufferAttribute(pos, i);
+    v1.fromBufferAttribute(pos, i + 1);
+    v2.fromBufferAttribute(pos, i + 2);
+    e1.subVectors(v1, v0);
+    e2.subVectors(v2, v0);
+    faceN.crossVectors(e1, e2).normalize();
+    attrN.fromBufferAttribute(norm, i).normalize();
+    assert(
+      faceN.dot(attrN) > 0.99,
+      `Building wall normal must match geometric outward face winding (dot=${faceN.dot(attrN).toFixed(3)})`
+    );
+  }
+  bldgRes.dispose();
+  dummyMat.dispose();
+
+  // 1.2 Tram sleepers triangle winding faces +Y upward
+  const tramGeo = buildDoubleTramRailsGeometry(
+    [
+      { x: 0, y: 0 },
+      { x: 60, y: 0 },
+    ],
+    0.2
+  );
+  assert(tramGeo.sleepersGeo !== null, 'Tram sleepers geometry built');
+  const sPos = tramGeo.sleepersGeo!.getAttribute('position') as THREE.BufferAttribute;
+  const sIdx = tramGeo.sleepersGeo!.getIndex()!;
+  assert(sIdx.count >= 6, 'Sleepers have triangles');
+  for (let i = 0; i < sIdx.count; i += 3) {
+    v0.fromBufferAttribute(sPos, sIdx.getX(i));
+    v1.fromBufferAttribute(sPos, sIdx.getX(i + 1));
+    v2.fromBufferAttribute(sPos, sIdx.getX(i + 2));
+    e1.subVectors(v1, v0);
+    e2.subVectors(v2, v0);
+    faceN.crossVectors(e1, e2);
+    assert(
+      faceN.y > 0,
+      `Tram sleeper triangle winding must face +Y upward (got faceN.y=${faceN.y.toFixed(4)})`
+    );
+  }
+  tramGeo.railsGeo?.dispose();
+  tramGeo.sleepersGeo?.dispose();
+
+  // 4.1 Overhead catenary wires >= 11m above ground for both trolleybus and tram
+  for (const mode of ['trolleybus', 'tram'] as const) {
+    const cat = buildOverheadCatenaryGeometry(
+      [
+        { x: 0, y: 0 },
+        { x: 100, y: 0 },
+      ],
+      0.2,
+      mode
+    );
+    assert(cat.wiresGeo !== null, `Catenary wires built for ${mode}`);
+    const wPos = cat.wiresGeo!.getAttribute('position') as THREE.BufferAttribute;
+    let minY = Infinity;
+    for (let i = 0; i < wPos.count; i++) {
+      minY = Math.min(minY, wPos.getY(i));
+    }
+    assert(minY >= 11.0, `${mode} catenary wire Y must be >= 11.0m, got ${minY.toFixed(2)}m`);
+    cat.wiresGeo?.dispose();
+    cat.polesGeo?.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 28. Regression (1.3, 4.2): Live Runtime Mirror Sync & Bridge LiveBusPose.layer
+// ---------------------------------------------------------------------------
+test('applyLiveRuntimeSync hydrates mirror analytics and getLiveBusPoses reports bridge layer > 0', () => {
+  const tile = makeSyntheticCityTile();
+  // Mark one horizontal road edge as a bridge (layer: 1)
+  const bridgeRoad = tile.roads.find((r) => r.points[0].y === 0 && r.points[0].x === -210);
+  assert(bridgeRoad !== undefined, 'Found central road for bridge test');
+  bridgeRoad!.layer = 1;
+
+  const hostEngine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const mirrorEngine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const hostWs = hostEngine.getState();
+
+  // Run host briefly to generate passengers & boardings
+  for (let i = 0; i < 40; i++) hostEngine.advanceRealTime(0.1);
+
+  const lineId = Object.keys(hostWs.lines)[0];
+  const stopId = hostWs.lines[lineId].stopIds[0];
+  const busId = Object.keys(hostWs.buses)[0];
+  hostWs.stops[stopId].todayBoardings = 17;
+  hostWs.stops[stopId].waiting.push({
+    id: 'sync_pax',
+    originStopId: stopId,
+    destinationStopId: hostWs.lines[lineId].stopIds[1],
+    nextLineId: lineId,
+    nextAlighStopId: hostWs.lines[lineId].stopIds[1],
+    waitTimeSec: 12,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+
+  mirrorEngine.loadSerialized(hostEngine.serialize(), [tile]);
+  // Clear mirror stops waiting/boardings to simulate stale mirror before live runtime sync
+  mirrorEngine.getState().stops[stopId].waiting = [];
+  mirrorEngine.getState().stops[stopId].todayBoardings = 0;
+
+  const snap = hostEngine.getHudSnapshot('company-1');
+  const poses = hostEngine.getLiveBusPoses();
+  const runtime = hostEngine.getLiveRuntimeSync();
+  mirrorEngine.applyLiveRuntimeSync(snap, poses, runtime);
+
+  const mirrorStopAnalytics = mirrorEngine.getStopAnalytics(stopId);
+  const mirrorLineAnalytics = mirrorEngine.getLineAnalytics(lineId);
+  assert(
+    mirrorStopAnalytics !== null &&
+      mirrorStopAnalytics.waitingCount >= 1 &&
+      mirrorStopAnalytics.todayBoardings === 17,
+    'Mirror engine stop analytics reflects live waiting & todayBoardings after applyLiveRuntimeSync'
+  );
+  assert(
+    mirrorLineAnalytics !== null && mirrorLineAnalytics.busCount >= 1,
+    'Mirror engine line analytics works after applyLiveRuntimeSync'
+  );
+
+  // 4.2 Bridge pose layer > 0
+  const bridgeEdge = Object.values(hostWs.roadGraph.edges).find((e) => e.layer > 0);
+  assert(bridgeEdge !== undefined, 'Bridge edge exists in roadGraph with layer > 0');
+  const bus = hostWs.buses[busId];
+  const line = hostWs.lines[lineId];
+  const origLeg = line.legs[0];
+  line.legs[0] = {
+    ...origLeg,
+    edgeIds: [bridgeEdge!.id],
+    polyline: bridgeEdge!.points,
+    lengthMeters: bridgeEdge!.lengthMeters,
+  };
+  bus.direction = 1;
+  bus.legIndex = 0;
+  bus.distanceOnLeg = bridgeEdge!.lengthMeters * 0.5;
+  const bridgePose = hostEngine.getLiveBusPoses().find((p) => p.id === busId);
+  assert(
+    bridgePose !== undefined && (bridgePose.layer ?? 0) >= 1,
+    `Bus on bridge edge must report layer >= 1, got ${bridgePose?.layer}`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 29. Regression (1.4): Server validateGameCommand & CoreEngine Defensive Guards
+// ---------------------------------------------------------------------------
+test('validateGameCommand and CoreEngine.dispatch reject NaN, invalid enums, and oversized arrays', () => {
+  assert(!validateGameCommand({ type: 'SET_SPEED', speed: 99 }, 'c1').ok, 'Reject speed 99');
+  assert(!validateGameCommand({ type: 'SET_SPEED', speed: Number.NaN }, 'c1').ok, 'Reject NaN speed');
+  assert(!validateGameCommand({ type: 'SET_LINE_FARE', lineId: 'l1', fareCents: Number.NaN }, 'c1').ok, 'Reject NaN fare');
+  assert(!validateGameCommand({ type: 'CREATE_LINE', mode: 'spaceship' }, 'c1').ok, 'Reject invalid mode');
+  assert(!validateGameCommand({ type: 'BUILD_STOP', stopKind: 'metro', snapX: 1, snapY: 2 }, 'c1').ok, 'Reject invalid stopKind');
+  assert(
+    !validateGameCommand(
+      { type: 'SET_LINE_STOPS', lineId: 'l1', stopIds: Array.from({ length: 200 }, (_, i) => `s${i}`) },
+      'c1'
+    ).ok,
+    'Reject oversized stopIds array'
+  );
+  const validSpeed = validateGameCommand({ type: 'SET_SPEED', speed: 2 }, 'c1');
+  assert(validSpeed.ok && validSpeed.command.type === 'SET_SPEED', 'Accept valid SET_SPEED');
+
+  // Direct engine guard against NaN poisoning
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const ws = engine.getState();
+  const lineId = Object.keys(ws.lines)[0];
+  const origFare = ws.lines[lineId].fareCents;
+  const badSpeed = engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: Number.NaN as never });
+  const badFare = engine.dispatch({
+    type: 'SET_LINE_FARE',
+    companyId: 'company-1',
+    lineId,
+    fareCents: Number.NaN,
+  });
+  assert(!badSpeed.ok && ws.speed === 1, 'CoreEngine rejects NaN SET_SPEED');
+  assert(!badFare.ok && ws.lines[lineId].fareCents === origFare, 'CoreEngine rejects NaN fare');
+});
+
+// ---------------------------------------------------------------------------
+// 30. Regression (2.1, 2.9, 4.5): Stale edgeId Recovery, Manual Pairing & Spatial Grid Updates
+// ---------------------------------------------------------------------------
+test('BUILD_STOP recovers stale split edgeId, manual pairing mirrors across node, and spatial grid updates after splits', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+
+  // Project two stops onto the EXACT SAME road edge before either is built
+  const p1 = projectPointToRoadGraph(ws.roadGraph, -340, 0, 60, false)!;
+  const p2 = projectPointToRoadGraph(ws.roadGraph, -280, 0, 60, false)!;
+  assert(p1.edgeId === p2.edgeId, 'Both projections initially reference the same unsplit edge');
+
+  const r1 = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: p1.edgeId,
+    distAlongEdge: p1.distAlongEdge,
+    snapX: p1.snapX,
+    snapY: p1.snapY,
+    name: 'Split Stop 1',
+  });
+  assert(r1.ok && Boolean(r1.createdId), 'First stop builds and splits edge');
+  assert(!ws.roadGraph.edges[p1.edgeId], 'Original edgeId is now gone after split');
+
+  // Second BUILD_STOP still passes stale p2.edgeId -> must recover via snapX/snapY!
+  const r2 = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: p2.edgeId,
+    distAlongEdge: p2.distAlongEdge,
+    snapX: p2.snapX,
+    snapY: p2.snapY,
+    name: 'Split Stop 2',
+  });
+  assert(r2.ok && Boolean(r2.createdId), `Second stop with stale edgeId must succeed: ${r2.reason}`);
+
+  // 4.5 Spatial grid reflects newly split sub-edges immediately
+  const edgeToSplit = Object.values(ws.roadGraph.edges).find((e) => e.lengthMeters > 80)!;
+  const midPt = {
+    x: (edgeToSplit.points[0].x + edgeToSplit.points[edgeToSplit.points.length - 1].x) * 0.5,
+    y: (edgeToSplit.points[0].y + edgeToSplit.points[edgeToSplit.points.length - 1].y) * 0.5,
+  };
+  const splitNodeId = splitRoadEdgeAtPoint(
+    ws.roadGraph,
+    edgeToSplit.id,
+    midPt.x,
+    midPt.y,
+    edgeToSplit.lengthMeters * 0.5
+  );
+  assert(splitNodeId !== null && Boolean(ws.roadGraph.nodes[splitNodeId]), 'Manual splitRoadEdgeAtPoint succeeded');
+  const nodeNew = ws.roadGraph.nodes[splitNodeId!];
+  const postSplitProj = projectPointToRoadGraph(ws.roadGraph, nodeNew.x + 15, nodeNew.y, 40, false);
+  assert(
+    postSplitProj !== null && ws.roadGraph.edges[postSplitProj.edgeId] !== undefined,
+    'projectPointToRoadGraph resolves live edge after splitRoadEdgeAtPoint'
+  );
+
+  // 2.9 Manual paired stop mirrors curb & heading opposite pairedTargetStop
+  const primaryStop = ws.stops[r1.createdId!];
+  const rPair = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    roadNodeId: primaryStop.roadNodeId,
+    snapX: primaryStop.x,
+    snapY: primaryStop.y,
+    name: 'Paired Opposite',
+  });
+  assert(rPair.ok && Boolean(rPair.createdId), `Manual paired BUILD_STOP failed: ${rPair.reason}`);
+  const oppStop = ws.stops[rPair.createdId!];
+  assert(oppStop.pairedStopId === primaryStop.id, 'Paired stop links back to primary');
+  const dotCurb =
+    (oppStop.curbX - primaryStop.x) * (primaryStop.curbX - primaryStop.x) +
+    (oppStop.curbY - primaryStop.y) * (primaryStop.curbY - primaryStop.y);
+  assert(dotCurb < 0, 'Manual paired stop curb must sit on opposite side of road center');
+  const headDot =
+    Math.cos(oppStop.headingRad) * Math.cos(primaryStop.headingRad) +
+    Math.sin(oppStop.headingRad) * Math.sin(primaryStop.headingRad);
+  assert(headDot < -0.95, `Paired stop heading must point opposite (dot=${headDot.toFixed(3)})`);
+});
+
+// ---------------------------------------------------------------------------
+// 31. Regression (2.2, 2.3): TOGGLE_LINE_LOOP Tram Cost & SET_LINE_STOPS Waiting Cleanup
+// ---------------------------------------------------------------------------
+test('TOGGLE_LINE_LOOP charges/reverts tram rails and SET_LINE_STOPS cleans stranded waiting passengers', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const company = ws.companies['company-1'];
+
+  const mkStop = (x: number, y: number, kind: 'bus' | 'tram', name: string) => {
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, kind === 'tram')!;
+    return engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      stopKind: kind,
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+    }).createdId!;
+  };
+
+  // Place t1=(-105,-420) [S], t2=(420,-105) [E], t3=(-420,105) [W]:
+  // Non-loop legs t1->t2->t3 and returnLegs t3->t2->t1 pass through the center/east, leaving the SW perimeter
+  // unrailed so closing the loop t3->t1 requires laying fresh tram rails.
+  const t1 = mkStop(-105, -420, 'tram', 'T-South');
+  const t2 = mkStop(420, -105, 'tram', 'T-East');
+  const t3 = mkStop(-420, 105, 'tram', 'T-West');
+  const tramLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'tram' }).createdId!;
+  company.cashCents = 5_000_000;
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: tramLineId,
+      stopIds: [t1, t2, t3],
+      isLoop: false,
+    }).ok && !ws.lines[tramLineId].isBroken,
+    'Non-loop tram line built cleanly'
+  );
+
+  // Closing the loop t3 -> t1 around unrailed SW perimeter must charge rails!
+  company.cashCents = 50;
+  const failLoop = engine.dispatch({ type: 'TOGGLE_LINE_LOOP', companyId: 'company-1', lineId: tramLineId });
+  assert(!failLoop.ok, 'TOGGLE_LINE_LOOP must reject tram closing rail when cash is insufficient');
+  assert(ws.lines[tramLineId].isLoop === false, 'Failed TOGGLE_LINE_LOOP reverts isLoop to false');
+  assert(company.cashCents === 50, 'Failed TOGGLE_LINE_LOOP leaves cash untouched');
+
+  company.cashCents = 5_000_000;
+  const okLoop = engine.dispatch({ type: 'TOGGLE_LINE_LOOP', companyId: 'company-1', lineId: tramLineId });
+  assert(okLoop.ok && ws.lines[tramLineId].isLoop === true, 'TOGGLE_LINE_LOOP succeeds with sufficient cash');
+  assert(company.cashCents < 5_000_000, 'TOGGLE_LINE_LOOP deducts tram rail cost for closing leg');
+
+  // 2.3 Stranded waiting passenger removed when destination stop is dropped via SET_LINE_STOPS
+  const tA = mkStop(-320, 0, 'tram', 'T-A');
+  const tB = mkStop(0, -110, 'tram', 'T-B');
+  const tC = mkStop(320, 0, 'tram', 'T-C');
+  const tD = t3;
+  ws.stops[t1].waiting.push({
+    id: 'stranded_to_tD',
+    originStopId: t1,
+    destinationStopId: tD,
+    nextLineId: tramLineId,
+    nextAlighStopId: tD,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+  assert(
+    engine.dispatch({
+      type: 'SET_LINE_STOPS',
+      companyId: 'company-1',
+      lineId: tramLineId,
+      stopIds: [tA, tB, tC],
+      isLoop: true,
+    }).ok,
+    'Replaced stops (removing t1 and tD) on loop line'
+  );
+  assert(
+    ws.stops[t1].waiting.every((p) => p.id !== 'stranded_to_tD'),
+    'SET_LINE_STOPS cleans stranded waiting passenger targeting removed stop tD'
+  );
+
+  // 2.3 Loop bus must NOT board passenger whose nextAlighStopId is not on the loop
+  const tramBusId = engine.dispatch({
+    type: 'BUY_BUS',
+    companyId: 'company-1',
+    modelId: 'tram_classic',
+    lineId: tramLineId,
+  }).createdId!;
+  const tramBus = ws.buses[tramBusId];
+  ws.stops[tA].waiting.push({
+    id: 'stale_loop_pax',
+    originStopId: tA,
+    destinationStopId: tD,
+    nextLineId: tramLineId,
+    nextAlighStopId: tD,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+  const arriveIdx = ws.lines[tramLineId].legs.findIndex((l) => l.toStopId === tA);
+  tramBus.direction = 1;
+  tramBus.legIndex = arriveIdx;
+  tramBus.dwellRemainingSec = 0;
+  tramBus.distanceOnLeg = ws.lines[tramLineId].legs[arriveIdx].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, new TransitRouter(), new FinanceManager(), () => 't31_id', () => {});
+  assert(tramBus.passengers.length === 0, 'Loop bus must NOT board passenger for stop not on loop');
+});
+
+// ---------------------------------------------------------------------------
+// 32. Regression (2.4, 2.5): Mid-Day Line pax/h & Actual Bus todayUpkeepCents
+// ---------------------------------------------------------------------------
+test('Mid-day opened line uses activeSinceSimSec for pax/h and newly bought bus starts with 0 todayCostCents', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const ws = engine.getState();
+
+  // Advance clock to 14:00 (50,400 sec) and buy a brand new bus
+  ws.simTimeSec = 14 * 3600;
+  const lineId = Object.keys(ws.lines)[0];
+  ws.lines[lineId].activeSinceSimSec = 14 * 3600;
+  const newBusId = engine.dispatch({
+    type: 'BUY_BUS',
+    companyId: 'company-1',
+    modelId: 'diesel',
+    lineId,
+  }).createdId!;
+
+  const hudBefore = engine.getHudSnapshot('company-1');
+  const newBusHud = hudBefore.buses.find((b) => b.id === newBusId)!;
+  assert(
+    newBusHud.todayCostCents === 0,
+    `Brand-new bus bought at 14:00 must start with todayCostCents=0 (not prorated), got ${newBusHud.todayCostCents}`
+  );
+
+  // Step 1 real second -> todayUpkeepCents accumulates positively
+  engine.advanceRealTime(1.0);
+  assert(ws.buses[newBusId].todayUpkeepCents > 0, 'Bus accumulates real todayUpkeepCents during stepping');
+
+  // 2.4 Mid-day line elapsed hours: at 15:00 with 80 riders on leg 0, activeSince=14:00 (1h) must yield much higher paxPerHour than activeSince=07:30 (7.5h)
+  ws.simTimeSec = 15 * 3600;
+  const line = ws.lines[lineId];
+  line.legs[0].todayRidersCarried = 80;
+  line.activeSinceSimSec = 14 * 3600;
+  const detailsMidDay = computeLineDetailedAnalytics(ws, new TransitRouter(), lineId)!;
+  line.activeSinceSimSec = 7.5 * 3600;
+  const detailsFullDay = computeLineDetailedAnalytics(ws, new TransitRouter(), lineId)!;
+  assert(
+    detailsMidDay.legs[0].paxPerHour > detailsFullDay.legs[0].paxPerHour * 2,
+    `Mid-day opened line (1h active) must compute much higher paxPerHour (${detailsMidDay.legs[0].paxPerHour}) than full-day (${detailsFullDay.legs[0].paxPerHour})`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 33. Regression (2.6, 2.7): BUILD_PLANNED_LINE Graph Rollback & One-Way Existing Stop Guard
+// ---------------------------------------------------------------------------
+test('BUILD_PLANNED_LINE rolls back roadGraph splits on Phase 2 failure and blocks bidirectional existing stop on one-way street', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const company = ws.companies['company-1'];
+
+  // 2.6 Phase 2 insufficient funds for tram rails must restore roadGraph node/edge counts cleanly
+  const nodesBefore = Object.keys(ws.roadGraph.nodes).length;
+  const edgesBefore = Object.keys(ws.roadGraph.edges).length;
+
+  const pA = projectPointToRoadGraph(ws.roadGraph, -320, 0, 60, true)!;
+  const pB = projectPointToRoadGraph(ws.roadGraph, 320, 0, 60, true)!;
+  // Enough cash for 2 tram stops (2 * 60_000 = 120_000) but NOT enough for ~640m of tram rails
+  company.cashCents = 130_000;
+  const failTram = engine.dispatch({
+    type: 'BUILD_PLANNED_LINE',
+    companyId: 'company-1',
+    mode: 'tram',
+    isLoop: false,
+    stops: [
+      {
+        tempId: 'rb_a',
+        stopKind: 'tram',
+        edgeId: pA.edgeId,
+        distAlongEdge: pA.distAlongEdge,
+        snapX: pA.snapX,
+        snapY: pA.snapY,
+        curbX: pA.curbX,
+        curbY: pA.curbY,
+        headingRad: pA.headingRad,
+        bidirectional: false,
+        isOneWay: pA.isOneWay,
+        oppositeCurbX: pA.oppositeCurbX,
+        oppositeCurbY: pA.oppositeCurbY,
+        oppositeHeadingRad: pA.oppositeHeadingRad,
+        label: 'RB A',
+      },
+      {
+        tempId: 'rb_b',
+        stopKind: 'tram',
+        edgeId: pB.edgeId,
+        distAlongEdge: pB.distAlongEdge,
+        snapX: pB.snapX,
+        snapY: pB.snapY,
+        curbX: pB.curbX,
+        curbY: pB.curbY,
+        headingRad: pB.headingRad,
+        bidirectional: false,
+        isOneWay: pB.isOneWay,
+        oppositeCurbX: pB.oppositeCurbX,
+        oppositeCurbY: pB.oppositeCurbY,
+        oppositeHeadingRad: pB.oppositeHeadingRad,
+        label: 'RB B',
+      },
+    ],
+  });
+  assert(!failTram.ok, 'Tram BUILD_PLANNED_LINE fails on Phase 2 rail cost');
+  assert(
+    Object.keys(ws.roadGraph.nodes).length === nodesBefore &&
+      Object.keys(ws.roadGraph.edges).length === edgesBefore,
+    'Failed Phase 2 BUILD_PLANNED_LINE rolls back roadGraph node & edge counts atomically'
+  );
+  assert(company.cashCents === 130_000, 'Cash restored on rollback');
+
+  // 2.7 Existing stop on one-way street (y = 210) cannot become bidirectional in BUILD_PLANNED_LINE
+  company.cashCents = 5_000_000;
+  const pOneWay = projectPointToRoadGraph(ws.roadGraph, -105, 210, 60, false)!;
+  assert(pOneWay.isOneWay, 'y=210 street is one-way in synthetic tile');
+  const owStopId = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pOneWay.edgeId,
+    distAlongEdge: pOneWay.distAlongEdge,
+    snapX: pOneWay.snapX,
+    snapY: pOneWay.snapY,
+    name: 'OneWay Stop',
+  }).createdId!;
+  const pTwoWay = projectPointToRoadGraph(ws.roadGraph, 105, 0, 60, false)!;
+  const twStopId = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pTwoWay.edgeId,
+    distAlongEdge: pTwoWay.distAlongEdge,
+    snapX: pTwoWay.snapX,
+    snapY: pTwoWay.snapY,
+    name: 'TwoWay Stop',
+  }).createdId!;
+
+  const stOw = ws.stops[owStopId];
+  const stTw = ws.stops[twStopId];
+  const resOw = engine.dispatch({
+    type: 'BUILD_PLANNED_LINE',
+    companyId: 'company-1',
+    mode: 'bus',
+    isLoop: false,
+    stops: [
+      {
+        tempId: 'ex_ow',
+        existingStopId: owStopId,
+        stopKind: 'bus',
+        roadNodeId: stOw.roadNodeId,
+        snapX: stOw.x,
+        snapY: stOw.y,
+        curbX: stOw.curbX,
+        curbY: stOw.curbY,
+        headingRad: stOw.headingRad,
+        bidirectional: true, // malicious/stale true flag on a one-way stop
+        isOneWay: false,
+        oppositeCurbX: stOw.x,
+        oppositeCurbY: stOw.y,
+        oppositeHeadingRad: 0,
+        label: stOw.name,
+      },
+      {
+        tempId: 'ex_tw',
+        existingStopId: twStopId,
+        stopKind: 'bus',
+        roadNodeId: stTw.roadNodeId,
+        snapX: stTw.x,
+        snapY: stTw.y,
+        curbX: stTw.curbX,
+        curbY: stTw.curbY,
+        headingRad: stTw.headingRad,
+        bidirectional: false,
+        isOneWay: false,
+        oppositeCurbX: stTw.x,
+        oppositeCurbY: stTw.y,
+        oppositeHeadingRad: 0,
+        label: stTw.name,
+      },
+    ],
+  });
+  assert(resOw.ok, `BUILD_PLANNED_LINE with one-way existing stop succeeds: ${resOw.reason}`);
+  assert(
+    ws.stops[owStopId].pairedStopId === undefined,
+    'Existing stop on one-way street must NOT gain a paired opposite stop'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 34. Regression (2.8, 2.11, 2.12): Broken Lines, Dynamic Concert Radius & Cross-Company Stop Walk
+// ---------------------------------------------------------------------------
+test('Broken lines excluded from overlay/milestones, concert bonus applies dynamically, and pedestrian walk ignores stop owner', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  engine.addCompany('company-2', 'Co2', '#22c55e', false);
+  ws.allowInterCompanyTransfers = false;
+
+  const mkStop = (co: string, x: number, y: number, name: string) => {
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false)!;
+    return engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: co,
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+    }).createdId!;
+  };
+
+  const sA = mkStop('company-1', -320, 0, 'A');
+  const sB = mkStop('company-1', -40, 0, 'B');
+  const sC = mkStop('company-2', 40, 0, 'C (Co2-owned stop)');
+  const sD = mkStop('company-1', 320, 0, 'D');
+
+  const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: l1Id, stopIds: [sA, sB] });
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: l2Id, stopIds: [sC, sD] });
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id });
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l2Id });
+
+  // 2.12 Even with allowInterCompanyTransfers = false, Company 1 passenger walks sB (Co1) -> sC (Co2) to ride Co1's l2Id!
+  const router = new TransitRouter();
+  const route = router.findRoute(ws, sA, sD, false);
+  assert(
+    route !== null && route.reachable && route.transfers === 1,
+    'Pedestrian transfer between stops owned by different companies works for same-company lines'
+  );
+
+  // 2.8 Broken line excluded from multi_line milestone & overlay served coverage
+  ws.lines[l2Id].isBroken = true;
+  router.invalidate();
+  const { milestones } = evaluateCompanyMilestones(ws, ws.companies['company-1'], false);
+  const multiLine = milestones.find((m) => m.id === 'multi_line')!;
+  assert(
+    multiLine.progressText.startsWith('1/2'),
+    `Broken line must not count toward multi_line milestone (got ${multiLine.progressText})`
+  );
+
+  ws.lines[l1Id].isBroken = true;
+  router.invalidate();
+  const overlay = computeOverlayAnalytics(ws, router);
+  assert(
+    overlay.every((c) => c.coverageStatus !== 'served'),
+    'Broken lines must not mark cells as served in computeOverlayAnalytics'
+  );
+
+  // 2.8 computeLineEditDemandOverlay ignores other companies when allowInterCompanyTransfers=false
+  ws.lines[l1Id].isBroken = false;
+  router.invalidate();
+  const sFarSE = mkStop('company-2', 315, -420, 'Far SE Competitor Only');
+  const l3Co2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-2', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-2', lineId: l3Co2Id, stopIds: [sB, sFarSE] });
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-2', modelId: 'diesel', lineId: l3Co2Id });
+  router.invalidate();
+  const editOverlay = computeLineEditDemandOverlay(ws, router, l1Id);
+  const cellsNearFarSE = editOverlay!.cells.filter(
+    (c) => Math.hypot(c.x - ws.stops[sFarSE].x, c.y - ws.stops[sFarSE].y) <= 220
+  );
+  assert(
+    editOverlay !== null &&
+      cellsNearFarSE.length > 0 &&
+      cellsNearFarSE.every((c) => c.status !== 'covered_transfer'),
+    'computeLineEditDemandOverlay must not mark competitor-only destination sFarSE as covered_transfer when allowInterCompanyTransfers=false'
+  );
+
+  // 2.11 Dynamic concert radius: stop built AFTER concert started still receives +€1.20 bonus fare!
+  const sConcert = mkStop('company-1', -105, -210, 'Concert Arena');
+  assert(Boolean(sConcert && ws.stops[sConcert]), 'Concert arena stop placed mid-block');
+  ws.activeEvents.push({
+    id: 'ev_concert_dyn',
+    type: 'concert',
+    title: 'Концерт',
+    description: 'Тест',
+    x: ws.stops[sConcert].x,
+    y: ws.stops[sConcert].y,
+    radiusMeters: 220,
+    remainingSec: 3600,
+    durationSec: 3600,
+    affectedStopIds: [], // intentionally empty to simulate stop built mid-concert
+    demandMultiplier: 2.5,
+    speedMultiplier: 1.0,
+    bonusFareCents: 120,
+  });
+  const lConcertId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: lConcertId, stopIds: [sConcert, sA] });
+  engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: lConcertId, fareCents: 180 });
+  const cBusId = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: lConcertId }).createdId!;
+  const cBus = ws.buses[cBusId];
+  ws.stops[sConcert].waiting.push({
+    id: 'concert_pax',
+    originStopId: sConcert,
+    destinationStopId: sA,
+    nextLineId: lConcertId,
+    nextAlighStopId: sA,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+  cBus.direction = -1;
+  cBus.legIndex = ws.lines[lConcertId].returnLegs.length - 1;
+  cBus.dwellRemainingSec = 0;
+  cBus.distanceOnLeg = ws.lines[lConcertId].returnLegs[cBus.legIndex].lengthMeters - 0.5;
+  stepBuses(ws, 1.0, router, new FinanceManager(), () => 't34_id', () => {});
+  assert(
+    cBus.todayRevenueCents === 300,
+    `Stop built inside active concert radius must earn 180+120=300c fare, got ${cBus.todayRevenueCents}`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 35. Regression (2.10, 1.6): Save/Load Preserves Bus Spacing, Line Performance & Active Company
+// ---------------------------------------------------------------------------
+test('Save/load round-trip preserves bus legIndex/distanceOnLeg, linePerformance, stop todayBoardings, and activeCompanyId', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-2', true);
+  const ws = engine.getState();
+  const lineId = Object.keys(ws.lines)[0];
+  const busId = Object.keys(ws.buses)[0];
+  const stopId = ws.lines[lineId].stopIds[0];
+
+  const line = ws.lines[lineId];
+  if (line.isLoop) {
+    engine.dispatch({ type: 'TOGGLE_LINE_LOOP', companyId: 'company-2', lineId });
+  }
+  const bus = ws.buses[busId];
+  bus.direction = -1;
+  bus.legIndex = 0;
+  bus.distanceOnLeg = 42.5;
+  bus.todayRevenueCents = 990;
+  bus.todayUpkeepCents = 123.5;
+  ws.stops[stopId].todayBoardings = 21;
+  ws.stops[stopId].todayAlightings = 14;
+  ws.companies['company-2'].linePerformance[lineId] = {
+    lineId,
+    todayBoardings: 33,
+    todayAbandoned: 0,
+    todayRevenueCents: 5940,
+    todayCostCents: 1200,
+    lastDayRevenueCents: 0,
+    lastDayCostCents: 0,
+    lastDayBoardings: 0,
+    avgOccupancyPct: 48,
+    headwayMin: 5.5,
+  };
+
+  const save = engine.serialize();
+  assert(save.activeCompanyId === 'company-2', 'serialize() records activeCompanyId');
+
+  const restored = new CoreEngine(TEST_CITY, [tile], 'company-2', false);
+  restored.loadSerialized(save, [tile]);
+  const rws = restored.getState();
+
+  assert(rws.buses[busId].direction === -1, 'Bus direction preserved');
+  assert(Math.abs(rws.buses[busId].distanceOnLeg - 42.5) < 0.01, 'Bus distanceOnLeg preserved (no bunching)');
+  assert(rws.buses[busId].todayRevenueCents === 990, 'Bus todayRevenueCents preserved');
+  assert(Math.abs(rws.buses[busId].todayUpkeepCents - 123.5) < 0.01, 'Bus todayUpkeepCents preserved');
+  assert(rws.stops[stopId].todayBoardings === 21 && rws.stops[stopId].todayAlightings === 14, 'Stop daily counters preserved');
+  assert(
+    rws.companies['company-2'].linePerformance[lineId]?.todayBoardings === 33,
+    'linePerformance preserved across save/load'
   );
 });
 

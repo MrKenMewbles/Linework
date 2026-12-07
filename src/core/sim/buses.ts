@@ -37,8 +37,13 @@ function getBusSpeedMultiplierAt(state: WorldState, x: number, y: number): numbe
 }
 
 function getEventBonusFareAt(state: WorldState, stopId: string): number {
+  const stop = state.stops[stopId];
   for (const ev of state.activeEvents) {
-    if (ev.type === 'concert' && ev.affectedStopIds.includes(stopId)) {
+    if (ev.type !== 'concert') continue;
+    if (
+      ev.affectedStopIds.includes(stopId) ||
+      (stop && Math.hypot(stop.x - ev.x, stop.y - ev.y) <= ev.radiusMeters)
+    ) {
       return ev.bonusFareCents;
     }
   }
@@ -327,9 +332,11 @@ function handleBusStopArrival(
     let chosenAlightStopId = pax.nextAlighStopId;
 
     if (pax.nextLineId === line.id) {
-      // Planned line: verify direction on non-loop lines
+      // Planned line: verify target alight stop is actually reachable ahead on this bus (both loop and non-loop)
       const directionMatches =
-        upcomingToStopIds === null || upcomingToStopIds.has(pax.nextAlighStopId);
+        upcomingToStopIds === null
+          ? upcomingRideSecByStop.has(pax.nextAlighStopId)
+          : upcomingToStopIds.has(pax.nextAlighStopId);
       if (directionMatches) {
         canBoard = true;
         chosenAlightStopId = pax.nextAlighStopId;

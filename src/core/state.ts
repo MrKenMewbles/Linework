@@ -624,6 +624,7 @@ export interface BusState {
   occupancySum: number;
   todayRevenueCents: number;
   todayFuelCents: number;
+  todayUpkeepCents: number;
   todayBoardings: number;
 }
 
@@ -745,12 +746,14 @@ export interface LiveBusPose {
   capacity: number;
   dwelling: boolean;
   holding: boolean;
+  layer?: number;
 }
 
 export interface VisualEvent {
   id: string;
   kind: 'boarding' | 'fare' | 'tile_unlocked' | 'milestone' | 'city_event' | 'alert';
   text: string;
+  companyId?: string;
   x?: number;
   y?: number;
   color?: string;
@@ -886,6 +889,7 @@ export interface GameHudSnapshot {
 export interface SerializedSaveData {
   version: 2;
   savedAtIso: string;
+  activeCompanyId?: string;
   city: CityConfig;
   simTimeSec: number;
   day: number;
@@ -911,7 +915,9 @@ export interface SerializedSaveData {
       | 'totalPassengersAbandoned'
       | 'operatingSurplusCents'
       | 'operatingPerHourCents'
-    >
+    > & {
+      linePerformance?: Record<string, LinePerformance>;
+    }
   >;
   stops: Array<{
     id: string;
@@ -926,6 +932,8 @@ export interface SerializedSaveData {
     curbY?: number;
     headingRad?: number;
     pairedStopId?: string;
+    todayBoardings?: number;
+    todayAlightings?: number;
     totalBoardings: number;
     totalAbandoned: number;
   }>;
@@ -949,5 +957,18 @@ export interface SerializedSaveData {
     modelId: BusModelId;
     lineId: string;
     odometerMeters: number;
+    direction?: 1 | -1;
+    legIndex?: number;
+    distanceOnLeg?: number;
+    todayRevenueCents?: number;
+    todayFuelCents?: number;
+    todayUpkeepCents?: number;
+    todayBoardings?: number;
   }>;
+}
+
+export interface LiveRuntimeSyncPayload {
+  simTimeSec: number;
+  legRiders: Record<string, { outbound: number[]; return: number[] }>;
+  stopWaiting: Record<string, Array<{ destId: string; lineId: string; count: number }>>;
 }

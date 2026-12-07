@@ -22,10 +22,12 @@ import {
   type LineLeg,
   type LineValidationIssue,
   type LiveBusPose,
+  type LiveRuntimeSyncPayload,
   type SerializedSaveData,
   type StopCatchmentSummary,
   type StopDesireTarget,
   type StopDetailedAnalytics,
+  type StopPassenger,
   type StopState,
   type TransitLineState,
   type UnlockableNeighborTile,
@@ -40,6 +42,7 @@ import {
 } from '../map/projection';
 import {
   buildStitchedRoadGraph,
+  cloneRoadGraph,
   computeNodeLanePlacement,
   findShortestRoadPath,
   findValidMidSegmentStopPoint,
@@ -112,6 +115,7 @@ export class CoreEngine {
   private surplusTickAccum = 0;
   private stopCatchmentCache = new Map<string, { tileCount: number; summary: StopCatchmentSummary }>();
   private pendingTileUnlocks = new Map<TileKey, { companyId: string; costCents: number }>();
+  private activeCompanyId: string;
 
   constructor(
     city: CityConfig,
@@ -119,6 +123,7 @@ export class CoreEngine {
     playerCompanyId = 'player-1',
     bootstrapStarterNetwork = true
   ) {
+    this.activeCompanyId = playerCompanyId;
     this.rng = new SeededRng(city.seed);
     const tileMap: Record<TileKey, NormalizedTileData> = {};
     const unlockedKeys: TileKey[] = [];
@@ -561,6 +566,7 @@ export class CoreEngine {
         occupancySum: 0,
         todayRevenueCents: 0,
         todayFuelCents: 0,
+        todayUpkeepCents: 0,
         todayBoardings: 0,
       };
     }
@@ -664,7 +670,14 @@ export class CoreEngine {
     }
   }
 
-  private pruneOrRerouteWaitingPassengers(deletedLineId?: string, deletedStopId?: string): void {
+  private pruneOrRerouteWaitingPassengers(
+    deletedLineId?: string,
+    deletedStopId?: string,
+    modifiedLineId?: string
+  ): void {
+    const modLine = modifiedLineId ? this.state.lines[modifiedLineId] : undefined;
+    const modStopSet = modLine ? new Set(modLine.stopIds) : null;
+
     for (const stop of Object.values(this.state.stops)) {
       if (stop.waiting.length === 0) continue;
       const kept = [];
@@ -675,10 +688,38 @@ export class CoreEngine {
         ) {
           continue;
         }
-        const needsReroute =
+        let needsReroute =
           (deletedLineId !== undefined && pax.nextLineId === deletedLineId) ||
           !this.state.lines[pax.nextLineId] ||
           (deletedStopId !== undefined && pax.nextAlighStopId === deletedStopId);
+
+        if (!needsReroute && modifiedLineId !== undefined && pax.nextLineId === modifiedLineId) {
+          if (
+            !modLine ||
+            modLine.isBroken ||
+            !modStopSet!.has(stop.id) ||
+            !modStopSet!.has(pax.nextAlighStopId)
+          ) {
+            needsReroute = true;
+          } else {
+            // Check whether modifiedLineId still connects stop.id -> nextAlighStopId in a valid direction
+            const routes = this.router.findRoutes(
+              this.state,
+              stop.id,
+              pax.nextAlighStopId,
+              false,
+              this.state.allowInterCompanyTransfers ? undefined : pax.paidCompanyId
+            );
+            const stillValid = routes.some(
+              (r) =>
+                r.firstLineId === modifiedLineId &&
+                r.firstBoardStopId === stop.id &&
+                r.firstAlightStopId === pax.nextAlighStopId
+            );
+            if (!stillValid) needsReroute = true;
+          }
+        }
+
         if (!needsReroute) {
           kept.push(pax);
           continue;
@@ -704,7 +745,8 @@ export class CoreEngine {
       const parts = key.split('>');
       if (
         (deletedStopId && (parts[0] === deletedStopId || parts[1] === deletedStopId)) ||
-        (deletedLineId && parts[2] === deletedLineId)
+        (deletedLineId && parts[2] === deletedLineId) ||
+        (modifiedLineId && parts[2] === modifiedLineId)
       ) {
         delete this.state.reservoirs[key];
       }
@@ -966,7 +1008,7 @@ export class CoreEngine {
           stop.x,
           stop.y,
           60,
-          stop.stopKind === 'tram'
+          false
         );
         if (proj) {
           const reNodeId =
@@ -1039,12 +1081,22 @@ export class CoreEngine {
 
     switch (cmd.type) {
       case 'SET_SPEED': {
+        if (
+          typeof cmd.speed !== 'number' ||
+          !Number.isFinite(cmd.speed) ||
+          (cmd.speed !== 0 && cmd.speed !== 1 && cmd.speed !== 2 && cmd.speed !== 5 && cmd.speed !== 10)
+        ) {
+          return { ok: false, reason: 'Некорректная скорость симуляции' };
+        }
         this.state.speed = cmd.speed;
         return { ok: true };
       }
 
       case 'BUILD_STOP': {
         const stopKind: StopKind = cmd.stopKind ?? 'bus';
+        if (stopKind !== 'bus' && stopKind !== 'tram') {
+          return { ok: false, reason: 'Некорректный тип остановки' };
+        }
         const buildCost =
           stopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
 
@@ -1062,33 +1114,46 @@ export class CoreEngine {
         let splitEdgeId: string | null = null;
         let splitDistAlongEdge: number | undefined;
 
-        if (
-          cmd.edgeId &&
-          cmd.snapX !== undefined &&
-          cmd.snapY !== undefined &&
-          cmd.distAlongEdge !== undefined &&
-          this.state.roadGraph.edges[cmd.edgeId]
-        ) {
+        const hasProjCoords =
+          (cmd.cursorX !== undefined &&
+            cmd.cursorY !== undefined &&
+            Number.isFinite(cmd.cursorX) &&
+            Number.isFinite(cmd.cursorY)) ||
+          (cmd.snapX !== undefined &&
+            cmd.snapY !== undefined &&
+            Number.isFinite(cmd.snapX) &&
+            Number.isFinite(cmd.snapY));
+
+        if (hasProjCoords && (cmd.edgeId !== undefined || !cmd.roadNodeId || !this.state.roadGraph.nodes[cmd.roadNodeId])) {
+          const queryX = cmd.cursorX !== undefined && Number.isFinite(cmd.cursorX) ? cmd.cursorX : cmd.snapX!;
+          const queryY = cmd.cursorY !== undefined && Number.isFinite(cmd.cursorY) ? cmd.cursorY : cmd.snapY!;
           const proj = projectPointToRoadGraph(
             this.state.roadGraph,
-            cmd.cursorX ?? cmd.snapX,
-            cmd.cursorY ?? cmd.snapY,
+            queryX,
+            queryY,
             52,
             stopKind === 'tram'
           );
-          if (proj && !proj.isValidStopSpot) {
+          if (!proj) {
+            return { ok: false, reason: 'Выберите прямой участок дороги для остановки' };
+          }
+          if (!proj.isValidStopSpot) {
             return {
               ok: false,
               reason: proj.invalidReason ?? 'Нельзя ставить остановку на перекрёстке или повороте',
             };
           }
-          targetX = proj?.snapX ?? cmd.snapX;
-          targetY = proj?.snapY ?? cmd.snapY;
-          curbX = proj?.curbX ?? cmd.snapX;
-          curbY = proj?.curbY ?? cmd.snapY;
-          headingRad = proj?.headingRad ?? 0;
-          splitEdgeId = proj?.edgeId ?? cmd.edgeId;
-          splitDistAlongEdge = proj?.distAlongEdge ?? cmd.distAlongEdge;
+          targetX = proj.snapX;
+          targetY = proj.snapY;
+          curbX = proj.curbX;
+          curbY = proj.curbY;
+          headingRad = proj.headingRad;
+          if (proj.nearNodeId && this.state.roadGraph.nodes[proj.nearNodeId]) {
+            resolvedNodeId = proj.nearNodeId;
+          } else {
+            splitEdgeId = proj.edgeId;
+            splitDistAlongEdge = proj.distAlongEdge;
+          }
         } else if (cmd.roadNodeId && this.state.roadGraph.nodes[cmd.roadNodeId]) {
           const existing = this.state.roadGraph.nodes[cmd.roadNodeId];
           if (existing.degree >= 3) {
@@ -1129,12 +1194,13 @@ export class CoreEngine {
         // Perform mid-segment edge split if placing between intersections
         if (pairedTargetStop) {
           resolvedNodeId = pairedTargetStop.roadNodeId;
-        } else if (
-          splitEdgeId &&
-          cmd.snapX !== undefined &&
-          cmd.snapY !== undefined &&
-          splitDistAlongEdge !== undefined
-        ) {
+          curbX = pairedTargetStop.x - (pairedTargetStop.curbX - pairedTargetStop.x);
+          curbY = pairedTargetStop.y - (pairedTargetStop.curbY - pairedTargetStop.y);
+          headingRad = Math.atan2(
+            -Math.sin(pairedTargetStop.headingRad),
+            -Math.cos(pairedTargetStop.headingRad)
+          );
+        } else if (splitEdgeId && splitDistAlongEdge !== undefined) {
           resolvedNodeId = splitRoadEdgeAtPoint(
             this.state.roadGraph,
             splitEdgeId,
@@ -1230,6 +1296,9 @@ export class CoreEngine {
 
       case 'CREATE_LINE': {
         const mode: TransitMode = cmd.mode ?? 'bus';
+        if (!(mode in TRANSIT_MODE_LABELS)) {
+          return { ok: false, reason: 'Некорректный вид транспорта' };
+        }
         const companyLines = Object.values(this.state.lines).filter(
           (l) => l.companyId === company.id
         );
@@ -1267,8 +1336,11 @@ export class CoreEngine {
       }
 
       case 'BUILD_PLANNED_LINE': {
-        if (cmd.stops.length < 2) {
+        if (!Array.isArray(cmd.stops) || cmd.stops.length < 2) {
           return { ok: false, reason: 'Поставьте минимум 2 станции на маршруте' };
+        }
+        if (!(cmd.mode in TRANSIT_MODE_LABELS)) {
+          return { ok: false, reason: 'Некорректный вид транспорта' };
         }
         const forecast = computeBlueprintForecast(
           this.state,
@@ -1310,8 +1382,15 @@ export class CoreEngine {
                     : `Станция «${ex.name}» трамвайная — выберите автобусную`,
               };
             }
+            const exPlacement = computeNodeLanePlacement(
+              this.state.roadGraph,
+              ex.roadNodeId,
+              ex.curbX,
+              ex.curbY
+            );
+            const isExOneWay = draft.isOneWay || exPlacement.isOneWay;
             let revKey: string | undefined;
-            if (draft.bidirectional && !draft.isOneWay) {
+            if (draft.bidirectional && !isExOneWay) {
               if (ex.pairedStopId && this.state.stops[ex.pairedStopId]) {
                 revKey = ex.pairedStopId;
               } else {
@@ -1406,11 +1485,13 @@ export class CoreEngine {
           };
         }
 
-        // Phase 2: materialize stops & line with rollback protection (no cash deducted until full cost verified)
+        // Phase 2: materialize stops & line with full rollback protection (including roadGraph splits)
         interface DraftResolved {
           fwdId: string;
           revId?: string;
         }
+        const roadGraphSnapshot = cloneRoadGraph(this.state.roadGraph);
+        let didSplitRoadGraph = false;
         const entries: DraftResolved[] = [];
         const createdStopIds: string[] = [];
         const modifiedPairedStops: Array<{ stopId: string; prevPairedStopId?: string }> = [];
@@ -1428,13 +1509,26 @@ export class CoreEngine {
             const st = this.state.stops[m.stopId];
             if (st) st.pairedStopId = m.prevPairedStopId;
           }
+          if (didSplitRoadGraph) {
+            this.state.roadGraph = roadGraphSnapshot;
+            for (const existingLine of Object.values(this.state.lines)) {
+              this.recomputeLineGeometry(existingLine);
+            }
+          }
         };
 
         for (const draft of cmd.stops) {
           if (draft.existingStopId && this.state.stops[draft.existingStopId]) {
             const ex = this.state.stops[draft.existingStopId];
+            const exPlacement = computeNodeLanePlacement(
+              this.state.roadGraph,
+              ex.roadNodeId,
+              ex.curbX,
+              ex.curbY
+            );
+            const isExOneWay = draft.isOneWay || exPlacement.isOneWay;
             let revId: string | undefined;
-            if (draft.bidirectional && !draft.isOneWay) {
+            if (draft.bidirectional && !isExOneWay) {
               if (ex.pairedStopId && this.state.stops[ex.pairedStopId]) {
                 revId = ex.pairedStopId;
               } else {
@@ -1519,6 +1613,7 @@ export class CoreEngine {
               rollbackCreated();
               return { ok: false, reason: 'Не удалось встроить станцию в сегмент дороги' };
             }
+            didSplitRoadGraph = true;
             nodeId = splitId;
             for (const existingLine of Object.values(this.state.lines)) {
               const usesSplit =
@@ -1790,6 +1885,9 @@ export class CoreEngine {
         if (!line || line.companyId !== company.id) {
           return { ok: false, reason: 'Линия не найдена' };
         }
+        if (!Array.isArray(cmd.stopIds)) {
+          return { ok: false, reason: 'Некорректный список остановок' };
+        }
         const prevStopIds = [...line.stopIds];
         const prevIsLoop = line.isLoop;
         const cleanedIds = cmd.stopIds.filter((sid) => Boolean(this.state.stops[sid]));
@@ -1819,6 +1917,7 @@ export class CoreEngine {
         }
 
         this.router.invalidate();
+        this.pruneOrRerouteWaitingPassengers(undefined, undefined, line.id);
         return { ok: true };
       }
 
@@ -2020,9 +2119,26 @@ export class CoreEngine {
         if (line.stopIds.length < 3 && !line.isLoop) {
           return { ok: false, reason: 'Для кольца нужно минимум 3 остановки' };
         }
+        const prevIsLoop = line.isLoop;
         line.isLoop = !line.isLoop;
         this.recomputeLineGeometry(line);
+        if (line.mode === 'tram' && !line.isBroken) {
+          const rail = this.computeNewTramRailCost([...line.legs, ...line.returnLegs]);
+          if (rail.costCents > 0 && company.cashCents < rail.costCents) {
+            line.isLoop = prevIsLoop;
+            this.recomputeLineGeometry(line);
+            return {
+              ok: false,
+              reason: `Нужно €${Math.round(rail.costCents / 100)} на укладку трамвайных рельсов`,
+            };
+          }
+          if (rail.costCents > 0) {
+            this.finance.recordTransaction(company, 'capexStop', rail.costCents);
+          }
+          this.markTramTrackEdges(rail.edgeIds);
+        }
         this.router.invalidate();
+        this.pruneOrRerouteWaitingPassengers(undefined, undefined, line.id);
         return { ok: true };
       }
 
@@ -2030,6 +2146,9 @@ export class CoreEngine {
         const line = this.state.lines[cmd.lineId];
         if (!line || line.companyId !== company.id) {
           return { ok: false, reason: 'Линия не найдена' };
+        }
+        if (typeof cmd.fareCents !== 'number' || !Number.isFinite(cmd.fareCents)) {
+          return { ok: false, reason: 'Некорректная цена билета' };
         }
         line.fareCents = Math.max(
           MIN_FARE_CENTS,
@@ -2040,6 +2159,9 @@ export class CoreEngine {
       }
 
       case 'SET_ALL_FARES': {
+        if (typeof cmd.fareCents !== 'number' || !Number.isFinite(cmd.fareCents)) {
+          return { ok: false, reason: 'Некорректная цена билета' };
+        }
         const clamped = Math.max(
           MIN_FARE_CENTS,
           Math.min(MAX_FARE_CENTS, Math.round(cmd.fareCents))
@@ -2142,6 +2264,7 @@ export class CoreEngine {
           occupancySum: 0,
           todayRevenueCents: 0,
           todayFuelCents: 0,
+          todayUpkeepCents: 0,
           todayBoardings: 0,
         };
         this.router.invalidate();
@@ -2281,6 +2404,7 @@ export class CoreEngine {
       for (const bus of Object.values(this.state.buses)) {
         bus.todayRevenueCents = 0;
         bus.todayFuelCents = 0;
+        bus.todayUpkeepCents = 0;
         bus.todayBoardings = 0;
       }
       for (const stop of Object.values(this.state.stops)) {
@@ -2303,6 +2427,7 @@ export class CoreEngine {
           this.emitVisualEvent({
             id: this.nextId('ms'),
             kind: 'milestone',
+            companyId: company.id,
             text: `Достижение: ${m.title} (+1★)`,
             color: '#10b981',
           });
@@ -2363,11 +2488,34 @@ export class CoreEngine {
     return Array.from(candidateMap.values());
   }
 
+  private getBusRoadLayer(bus: BusState, line: TransitLineState | undefined): number {
+    if (!line) return 0;
+    const activeLegs =
+      bus.direction === 1 || line.isLoop || line.returnLegs.length === 0
+        ? line.legs
+        : line.returnLegs;
+    const leg = activeLegs[bus.legIndex] ?? activeLegs[0];
+    if (!leg || leg.edgeIds.length === 0) return 0;
+    let accum = 0;
+    let lastLayer = 0;
+    for (const eid of leg.edgeIds) {
+      const edge = this.state.roadGraph.edges[eid];
+      if (!edge) continue;
+      lastLayer = edge.layer;
+      accum += edge.lengthMeters;
+      if (bus.distanceOnLeg <= accum + 0.5) {
+        return edge.layer;
+      }
+    }
+    return lastLayer;
+  }
+
   getLiveBusPoses(): LiveBusPose[] {
     const poses: LiveBusPose[] = [];
     for (const bus of Object.values(this.state.buses)) {
       const line = this.state.lines[bus.lineId];
       const spec = BUS_MODELS[bus.modelId];
+      const layer = this.getBusRoadLayer(bus, line);
       poses.push({
         id: bus.id,
         companyId: bus.companyId,
@@ -2383,9 +2531,147 @@ export class CoreEngine {
         capacity: spec.capacity,
         dwelling: bus.dwellRemainingSec > 0,
         holding: bus.holdingForHeadway,
+        layer: layer !== 0 ? layer : undefined,
       });
     }
     return poses;
+  }
+
+  /**
+   * Produces a compact runtime analytics sync packet for multiplayer mirror engines so
+   * detailed Line/Stop analytics & map overlays match the authoritative server.
+   */
+  getLiveRuntimeSync(): LiveRuntimeSyncPayload {
+    const legRiders: LiveRuntimeSyncPayload['legRiders'] = {};
+    for (const line of Object.values(this.state.lines)) {
+      legRiders[line.id] = {
+        outbound: line.legs.map((l) => l.todayRidersCarried ?? 0),
+        return: line.returnLegs.map((l) => l.todayRidersCarried ?? 0),
+      };
+    }
+
+    const stopWaiting: LiveRuntimeSyncPayload['stopWaiting'] = {};
+    for (const stop of Object.values(this.state.stops)) {
+      if (stop.waiting.length === 0) continue;
+      const grouped = new Map<string, { destId: string; lineId: string; count: number }>();
+      for (const pax of stop.waiting) {
+        const k = `${pax.destinationStopId}|${pax.nextLineId}`;
+        const prev = grouped.get(k);
+        if (prev) prev.count += 1;
+        else grouped.set(k, { destId: pax.destinationStopId, lineId: pax.nextLineId, count: 1 });
+      }
+      stopWaiting[stop.id] = Array.from(grouped.values());
+    }
+
+    return {
+      simTimeSec: this.state.simTimeSec,
+      legRiders,
+      stopWaiting,
+    };
+  }
+
+  /**
+   * Hydrates a read-only client mirror engine with live server tick counters without triggering simulation.
+   */
+  applyLiveRuntimeSync(
+    snapshot: GameHudSnapshot,
+    busPoses: LiveBusPose[],
+    liveRuntime?: LiveRuntimeSyncPayload
+  ): void {
+    this.state.day = snapshot.day;
+    this.state.speed = snapshot.speed;
+    this.state.activeEvents = snapshot.activeEvents.map((e) => ({ ...e }));
+
+    const myCompany = this.state.companies[snapshot.companyId];
+    if (myCompany) {
+      myCompany.cashCents = snapshot.cashCents;
+      myCompany.operatingSurplusCents = snapshot.operatingSurplusCents;
+      myCompany.operatingPerHourCents = snapshot.operatingPerHourCents;
+      myCompany.satisfaction = snapshot.satisfaction;
+      myCompany.starRating = snapshot.starRating;
+      myCompany.totalPassengersCarried = snapshot.totalPassengersCarried;
+      myCompany.todayLedger = { ...snapshot.todayLedger };
+      myCompany.ledgerHistory = snapshot.ledgerHistory.map((d) => ({ ...d }));
+    }
+
+    for (const sHud of snapshot.stops) {
+      const st = this.state.stops[sHud.id];
+      if (!st) continue;
+      st.todayBoardings = sHud.todayBoardings;
+      st.todayAlightings = sHud.todayAlightings;
+      st.totalBoardings = sHud.totalBoardings;
+      st.totalAbandoned = sHud.totalAbandoned;
+    }
+
+    for (const lHud of snapshot.lines) {
+      const line = this.state.lines[lHud.id];
+      if (!line) continue;
+      line.utilization = lHud.utilization;
+      line.fareCents = lHud.fareCents;
+      line.isBroken = lHud.isBroken;
+      const owner = this.state.companies[line.companyId];
+      if (owner) {
+        owner.linePerformance[line.id] = { ...lHud.performance };
+      }
+    }
+
+    const poseById = new Map<string, LiveBusPose>();
+    for (const p of busPoses) poseById.set(p.id, p);
+
+    for (const bHud of snapshot.buses) {
+      const bus = this.state.buses[bHud.id];
+      if (!bus) continue;
+      bus.odometerMeters = bHud.odometerKm * 1000;
+      bus.todayRevenueCents = bHud.todayRevenueCents;
+      bus.todayBoardings = bHud.todayBoardings;
+      const p = poseById.get(bHud.id);
+      if (p) {
+        bus.x = p.x;
+        bus.y = p.y;
+        bus.angle = p.angle;
+      }
+    }
+
+    if (liveRuntime) {
+      this.state.simTimeSec = liveRuntime.simTimeSec;
+      for (const [lineId, counts] of Object.entries(liveRuntime.legRiders)) {
+        const line = this.state.lines[lineId];
+        if (!line) continue;
+        for (let i = 0; i < line.legs.length; i++) {
+          line.legs[i].todayRidersCarried = counts.outbound[i] ?? 0;
+        }
+        for (let i = 0; i < line.returnLegs.length; i++) {
+          line.returnLegs[i].todayRidersCarried = counts.return[i] ?? 0;
+        }
+      }
+
+      for (const stop of Object.values(this.state.stops)) {
+        const groups = liveRuntime.stopWaiting[stop.id];
+        if (!groups || groups.length === 0) {
+          stop.waiting = [];
+          continue;
+        }
+        const rebuilt: StopPassenger[] = [];
+        for (const g of groups) {
+          const line = this.state.lines[g.lineId];
+          const fare = line?.fareCents ?? DEFAULT_FARE_CENTS;
+          for (let i = 0; i < g.count; i++) {
+            rebuilt.push({
+              id: `m_${stop.id}_${g.destId}_${i}`,
+              originStopId: stop.id,
+              destinationStopId: g.destId,
+              nextLineId: g.lineId,
+              nextAlighStopId: g.destId,
+              waitTimeSec: 0,
+              maxPatienceSec: 1800,
+              fareCents: fare,
+              isTransfer: false,
+            });
+          }
+        }
+        stop.waiting = rebuilt;
+      }
+    }
   }
 
   getHudSnapshot(companyId = 'player-1'): GameHudSnapshot {
@@ -2445,12 +2731,6 @@ export class CoreEngine {
       };
     });
 
-    const START_OF_DAY1_SEC = 7 * 3600 + 30 * 60;
-    const elapsedDayFrac =
-      this.state.day === 1
-        ? Math.max(0.001, (this.state.simTimeSec - START_OF_DAY1_SEC) / 86400)
-        : Math.max(0.001, (this.state.simTimeSec % 86400) / 86400);
-
     const busCountByLine = new Map<string, number>();
     const buses = Object.values(this.state.buses).map((b) => {
       busCountByLine.set(b.lineId, (busCountByLine.get(b.lineId) ?? 0) + 1);
@@ -2462,7 +2742,6 @@ export class CoreEngine {
           : line?.returnLegs ?? [];
       const curLeg = activeLegs[b.legIndex] ?? activeLegs[0];
       const nextStop = curLeg ? this.state.stops[curLeg.toStopId] : undefined;
-      const proratedUpkeep = Math.round(spec.dailyUpkeepCents * elapsedDayFrac);
       return {
         id: b.id,
         companyId: b.companyId,
@@ -2481,7 +2760,7 @@ export class CoreEngine {
         avgOccupancyPct:
           b.occupancySamples > 0 ? Math.round(b.occupancySum / b.occupancySamples) : 0,
         todayRevenueCents: Math.round(b.todayRevenueCents),
-        todayCostCents: proratedUpkeep + Math.round(b.todayFuelCents),
+        todayCostCents: Math.round(b.todayUpkeepCents) + Math.round(b.todayFuelCents),
         todayBoardings: b.todayBoardings,
       };
     });
@@ -2578,6 +2857,10 @@ export class CoreEngine {
   serialize(): SerializedSaveData {
     const companies: SerializedSaveData['companies'] = {};
     for (const [cid, c] of Object.entries(this.state.companies)) {
+      const linePerformance: Record<string, ReturnType<typeof createEmptyLinePerformance>> = {};
+      for (const [lid, perf] of Object.entries(c.linePerformance)) {
+        linePerformance[lid] = { ...perf };
+      }
       companies[cid] = {
         id: c.id,
         name: c.name,
@@ -2594,12 +2877,14 @@ export class CoreEngine {
         totalPassengersAbandoned: c.totalPassengersAbandoned,
         operatingSurplusCents: c.operatingSurplusCents,
         operatingPerHourCents: c.operatingPerHourCents,
+        linePerformance,
       };
     }
 
     return {
       version: 2,
       savedAtIso: new Date().toISOString(),
+      activeCompanyId: this.activeCompanyId,
       city: { ...this.state.city },
       simTimeSec: this.state.simTimeSec,
       day: this.state.day,
@@ -2620,6 +2905,8 @@ export class CoreEngine {
         curbY: s.curbY,
         headingRad: s.headingRad,
         pairedStopId: s.pairedStopId,
+        todayBoardings: s.todayBoardings,
+        todayAlightings: s.todayAlightings,
         totalBoardings: s.totalBoardings,
         totalAbandoned: s.totalAbandoned,
       })),
@@ -2643,6 +2930,13 @@ export class CoreEngine {
         modelId: b.modelId,
         lineId: b.lineId,
         odometerMeters: b.odometerMeters,
+        direction: b.direction,
+        legIndex: b.legIndex,
+        distanceOnLeg: b.distanceOnLeg,
+        todayRevenueCents: b.todayRevenueCents,
+        todayFuelCents: b.todayFuelCents,
+        todayUpkeepCents: b.todayUpkeepCents,
+        todayBoardings: b.todayBoardings,
       })),
     };
   }
@@ -2661,9 +2955,15 @@ export class CoreEngine {
 
     const companies: Record<string, CompanyState> = {};
     for (const [cid, c] of Object.entries(save.companies)) {
+      const restoredPerf: CompanyState['linePerformance'] = {};
+      if (c.linePerformance) {
+        for (const [lid, perf] of Object.entries(c.linePerformance)) {
+          restoredPerf[lid] = { ...perf };
+        }
+      }
       companies[cid] = {
         ...c,
-        linePerformance: {},
+        linePerformance: restoredPerf,
       };
     }
 
@@ -2672,12 +2972,13 @@ export class CoreEngine {
       const stopKind: StopKind = st.stopKind ?? 'bus';
       let node = roadGraph.nodes[st.roadNodeId];
       if (!node && st.x !== undefined && st.y !== undefined) {
+        // Re-snap strictly by geometric proximity (preferTram = false) so tram stops never shift onto a parallel street
         const proj = projectPointToRoadGraph(
           roadGraph,
           st.x,
           st.y,
           60,
-          stopKind === 'tram'
+          false
         );
         if (proj) {
           const nid =
@@ -2703,8 +3004,8 @@ export class CoreEngine {
         tileKey: st.tileKey,
         waiting: [],
         capacity: STOP_MAX_QUEUE,
-        todayBoardings: 0,
-        todayAlightings: 0,
+        todayBoardings: st.todayBoardings ?? 0,
+        todayAlightings: st.todayAlightings ?? 0,
         totalBoardings: st.totalBoardings,
         totalAbandoned: st.totalAbandoned,
         lastDepartureByLine: {},
@@ -2754,44 +3055,74 @@ export class CoreEngine {
       }
       this.state.lines[l.id] = line;
       const comp = this.state.companies[l.companyId];
-      if (comp) {
+      if (comp && !comp.linePerformance[l.id]) {
         comp.linePerformance[l.id] = createEmptyLinePerformance(l.id);
       }
     }
 
+    const legacySpreadIdxByLine = new Map<string, number>();
     for (const b of save.buses) {
       const line = this.state.lines[b.lineId];
       if (!line) continue;
+
+      let direction: 1 | -1 = b.direction === -1 && !line.isLoop && line.returnLegs.length > 0 ? -1 : 1;
+      const activeLegs =
+        direction === 1 || line.isLoop || line.returnLegs.length === 0
+          ? line.legs
+          : line.returnLegs;
+
+      let legIndex = 0;
+      let distanceOnLeg = 0;
       let pose: { x: number; y: number; angle: number };
-      if (line.legs.length > 0) {
-        pose = samplePolyline(line.legs[0].polyline, 0);
+
+      if (activeLegs.length > 0) {
+        if (b.legIndex !== undefined && Number.isFinite(b.legIndex)) {
+          legIndex = Math.max(0, Math.min(activeLegs.length - 1, Math.floor(b.legIndex)));
+          const leg = activeLegs[legIndex];
+          distanceOnLeg =
+            b.distanceOnLeg !== undefined && Number.isFinite(b.distanceOnLeg)
+              ? Math.max(0, Math.min(leg.lengthMeters, b.distanceOnLeg))
+              : 0;
+          pose = samplePolyline(leg.polyline, distanceOnLeg);
+        } else {
+          // Legacy save without bus positions: spread fleet evenly across legs instead of bunching at stop 0
+          const seq = legacySpreadIdxByLine.get(line.id) ?? 0;
+          legacySpreadIdxByLine.set(line.id, seq + 1);
+          legIndex = seq % activeLegs.length;
+          const leg = activeLegs[legIndex];
+          distanceOnLeg = Math.min(leg.lengthMeters * 0.4, (seq * 45) % Math.max(1, leg.lengthMeters));
+          pose = samplePolyline(leg.polyline, distanceOnLeg);
+        }
       } else {
+        direction = 1;
         const firstStop = line.stopIds[0] ? this.state.stops[line.stopIds[0]] : undefined;
         pose = firstStop
           ? { x: firstStop.x, y: firstStop.y, angle: firstStop.headingRad }
           : { x: 0, y: 0, angle: 0 };
       }
+
       this.state.buses[b.id] = {
         id: b.id,
         companyId: b.companyId,
         modelId: b.modelId,
         lineId: b.lineId,
-        direction: 1,
-        legIndex: 0,
-        distanceOnLeg: 0,
+        direction,
+        legIndex,
+        distanceOnLeg,
         x: pose.x,
         y: pose.y,
         angle: pose.angle,
         speedMps: 0,
-        dwellRemainingSec: line.legs.length > 0 ? 1 : 0,
+        dwellRemainingSec: activeLegs.length > 0 && distanceOnLeg === 0 ? 1 : 0,
         holdingForHeadway: false,
         passengers: [],
         odometerMeters: b.odometerMeters,
         occupancySamples: 0,
         occupancySum: 0,
-        todayRevenueCents: 0,
-        todayFuelCents: 0,
-        todayBoardings: 0,
+        todayRevenueCents: b.todayRevenueCents ?? 0,
+        todayFuelCents: b.todayFuelCents ?? 0,
+        todayUpkeepCents: b.todayUpkeepCents ?? 0,
+        todayBoardings: b.todayBoardings ?? 0,
       };
     }
 

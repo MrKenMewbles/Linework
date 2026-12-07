@@ -712,6 +712,164 @@ function pointToSegmentDistSq(
   return { distSq: ex * ex + ey * ey, dx, dy, segLen: Math.sqrt(segLenSq) };
 }
 
+const SPATIAL_CELL_SIZE = 64;
+
+interface EdgeBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+interface RoadSpatialIndex {
+  version: number;
+  edgeCells: Map<number, RoadEdge[]>;
+  junctionCells: Map<number, RoadNode[]>;
+  edgeBounds: Map<string, EdgeBounds>;
+}
+
+const roadGraphVersions = new WeakMap<RoadGraph, number>();
+const roadSpatialCache = new WeakMap<RoadGraph, RoadSpatialIndex>();
+
+function packGridCell(cx: number, cy: number): number {
+  return (cx + 32768) * 65536 + (cy + 32768);
+}
+
+function bumpRoadGraphVersion(graph: RoadGraph): void {
+  roadGraphVersions.set(graph, (roadGraphVersions.get(graph) ?? 0) + 1);
+}
+
+function getRoadSpatialIndex(graph: RoadGraph): RoadSpatialIndex {
+  const version = roadGraphVersions.get(graph) ?? 0;
+  const cached = roadSpatialCache.get(graph);
+  if (cached && cached.version === version) {
+    return cached;
+  }
+
+  const edgeCells = new Map<number, RoadEdge[]>();
+  const junctionCells = new Map<number, RoadNode[]>();
+  const edgeBounds = new Map<string, EdgeBounds>();
+
+  for (const node of Object.values(graph.nodes)) {
+    if (node.degree < 3) continue;
+    const cx = Math.floor(node.x / SPATIAL_CELL_SIZE);
+    const cy = Math.floor(node.y / SPATIAL_CELL_SIZE);
+    const key = packGridCell(cx, cy);
+    let bucket = junctionCells.get(key);
+    if (!bucket) {
+      bucket = [];
+      junctionCells.set(key, bucket);
+    }
+    bucket.push(node);
+  }
+
+  for (const edge of Object.values(graph.edges)) {
+    const pts = edge.points;
+    if (pts.length < 2) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    edgeBounds.set(edge.id, { minX, maxX, minY, maxY });
+    const cMinX = Math.floor(minX / SPATIAL_CELL_SIZE);
+    const cMaxX = Math.floor(maxX / SPATIAL_CELL_SIZE);
+    const cMinY = Math.floor(minY / SPATIAL_CELL_SIZE);
+    const cMaxY = Math.floor(maxY / SPATIAL_CELL_SIZE);
+    for (let cx = cMinX; cx <= cMaxX; cx++) {
+      for (let cy = cMinY; cy <= cMaxY; cy++) {
+        const key = packGridCell(cx, cy);
+        let bucket = edgeCells.get(key);
+        if (!bucket) {
+          bucket = [];
+          edgeCells.set(key, bucket);
+        }
+        bucket.push(edge);
+      }
+    }
+  }
+
+  const idx: RoadSpatialIndex = { version, edgeCells, junctionCells, edgeBounds };
+  roadSpatialCache.set(graph, idx);
+  return idx;
+}
+
+function querySpatialEdges(
+  idx: RoadSpatialIndex,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number
+): Set<RoadEdge> {
+  const out = new Set<RoadEdge>();
+  const cMinX = Math.floor(minX / SPATIAL_CELL_SIZE);
+  const cMaxX = Math.floor(maxX / SPATIAL_CELL_SIZE);
+  const cMinY = Math.floor(minY / SPATIAL_CELL_SIZE);
+  const cMaxY = Math.floor(maxY / SPATIAL_CELL_SIZE);
+  for (let cx = cMinX; cx <= cMaxX; cx++) {
+    for (let cy = cMinY; cy <= cMaxY; cy++) {
+      const bucket = idx.edgeCells.get(packGridCell(cx, cy));
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        out.add(bucket[i]);
+      }
+    }
+  }
+  return out;
+}
+
+function querySpatialJunctions(
+  idx: RoadSpatialIndex,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number
+): RoadNode[] {
+  const out: RoadNode[] = [];
+  const cMinX = Math.floor(minX / SPATIAL_CELL_SIZE);
+  const cMaxX = Math.floor(maxX / SPATIAL_CELL_SIZE);
+  const cMinY = Math.floor(minY / SPATIAL_CELL_SIZE);
+  const cMaxY = Math.floor(maxY / SPATIAL_CELL_SIZE);
+  for (let cx = cMinX; cx <= cMaxX; cx++) {
+    for (let cy = cMinY; cy <= cMaxY; cy++) {
+      const bucket = idx.junctionCells.get(packGridCell(cx, cy));
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        out.push(bucket[i]);
+      }
+    }
+  }
+  return out;
+}
+
+export function cloneRoadGraph(graph: RoadGraph): RoadGraph {
+  const nodes: Record<string, RoadNode> = {};
+  for (const [id, n] of Object.entries(graph.nodes)) {
+    nodes[id] = { ...n };
+  }
+  const edges: Record<string, RoadEdge> = {};
+  for (const [id, e] of Object.entries(graph.edges)) {
+    edges[id] = { ...e };
+  }
+  const adjacency: Record<string, string[]> = {};
+  for (const [id, adj] of Object.entries(graph.adjacency)) {
+    adjacency[id] = [...adj];
+  }
+  return {
+    nodes,
+    edges,
+    adjacency,
+    stopCandidateIds: [...graph.stopCandidateIds],
+    worldBounds: { ...graph.worldBounds },
+  };
+}
+
 /**
  * Validates whether a point along a road edge is a realistic, legal place for a transit stop:
  *  - Must NOT sit on or right next to an intersection (node degree >= 3 within 12m)
@@ -773,10 +931,19 @@ export function evaluateStopSpotValidity(
     }
   }
 
-  // Check proximity to ANY junction node (degree >= 3) in the stitched road graph
-  const junctionRadiusSq = (junctionClearance * 0.92) ** 2;
-  for (const n of Object.values(graph.nodes)) {
-    if (n.degree < 3) continue;
+  // Check proximity to ANY junction node (degree >= 3) in the stitched road graph via spatial grid
+  const spatial = getRoadSpatialIndex(graph);
+  const junctionRadius = junctionClearance * 0.92;
+  const junctionRadiusSq = junctionRadius * junctionRadius;
+  const nearbyJunctions = querySpatialJunctions(
+    spatial,
+    snapX - junctionRadius,
+    snapX + junctionRadius,
+    snapY - junctionRadius,
+    snapY + junctionRadius
+  );
+  for (let i = 0; i < nearbyJunctions.length; i++) {
+    const n = nearbyJunctions[i];
     const dx = n.x - snapX;
     const dy = n.y - snapY;
     if (dx * dx + dy * dy < junctionRadiusSq) {
@@ -784,11 +951,19 @@ export function evaluateStopSpotValidity(
     }
   }
 
-  // Check crossing / intersecting non-parallel road edges nearby (catches un-noded crossings)
+  // Check crossing / intersecting non-parallel road edges nearby via spatial grid
   const hCos = Math.cos(headingRad);
   const hSin = Math.sin(headingRad);
-  const crossDistSq = (Math.max(7.5, edge.widthMeters * 0.85)) ** 2;
-  for (const other of Object.values(graph.edges)) {
+  const crossDist = Math.max(7.5, edge.widthMeters * 0.85);
+  const crossDistSq = crossDist * crossDist;
+  const nearbyEdges = querySpatialEdges(
+    spatial,
+    snapX - crossDist,
+    snapX + crossDist,
+    snapY - crossDist,
+    snapY + crossDist
+  );
+  for (const other of nearbyEdges) {
     if (other.id === edge.id) continue;
     // Skip direct continuation edges sharing a degree-2 midpoint node
     if (
@@ -801,15 +976,13 @@ export function evaluateStopSpotValidity(
     }
     const oPts = other.points;
     if (oPts.length < 2) continue;
-    // Quick bounding reject using endpoints + midpoint
-    const p0 = oPts[0];
-    const pLast = oPts[oPts.length - 1];
-    const approxMidX = (p0.x + pLast.x) * 0.5;
-    const approxMidY = (p0.y + pLast.y) * 0.5;
-    const maxReach = other.lengthMeters * 0.65 + 16;
+    const bounds = spatial.edgeBounds.get(other.id);
     if (
-      Math.abs(approxMidX - snapX) > maxReach ||
-      Math.abs(approxMidY - snapY) > maxReach
+      bounds &&
+      (snapX < bounds.minX - crossDist ||
+        snapX > bounds.maxX + crossDist ||
+        snapY < bounds.minY - crossDist ||
+        snapY > bounds.maxY + crossDist)
     ) {
       continue;
     }
@@ -858,28 +1031,27 @@ export function projectPointToRoadGraph(
   }
 
   const candidates: RawCandidate[] = [];
+  const spatial = getRoadSpatialIndex(graph);
+  const nearbyEdges = querySpatialEdges(
+    spatial,
+    cursorX - maxDist,
+    cursorX + maxDist,
+    cursorY - maxDist,
+    cursorY + maxDist
+  );
 
-  for (const edge of Object.values(graph.edges)) {
+  for (const edge of nearbyEdges) {
     const pts = edge.points;
     if (pts.length < 2) continue;
 
-    // Fast AABB reject
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (let i = 0; i < pts.length; i++) {
-      const p = pts[i];
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
-    }
+    // Fast AABB reject using precomputed bounds
+    const bounds = spatial.edgeBounds.get(edge.id);
     if (
-      cursorX < minX - maxDist ||
-      cursorX > maxX + maxDist ||
-      cursorY < minY - maxDist ||
-      cursorY > maxY + maxDist
+      bounds &&
+      (cursorX < bounds.minX - maxDist ||
+        cursorX > bounds.maxX + maxDist ||
+        cursorY < bounds.minY - maxDist ||
+        cursorY > bounds.maxY + maxDist)
     ) {
       continue;
     }
@@ -1170,6 +1342,7 @@ export function splitRoadEdgeAtPoint(
   graph.adjacency[edge.from]?.push(edgeIdA);
   graph.adjacency[newNodeId].push(edgeIdA, edgeIdB);
   graph.adjacency[edge.to]?.push(edgeIdB);
+  bumpRoadGraphVersion(graph);
 
   return newNodeId;
 }

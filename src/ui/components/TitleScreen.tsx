@@ -31,7 +31,6 @@ interface TitleScreenProps {
   onStartCity: (city: CityConfig) => void;
   onCreateRoom: (city: CityConfig, playerName: string) => void;
   onJoinRoom: (roomCode: string, playerName: string) => void;
-  onStartCustom: (name: string, lat: number, lon: number) => void;
   onContinueSave: () => void;
   onImportSave: (file: File) => void;
   onOpenArchitecture: () => void;
@@ -502,7 +501,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       </main>
 
       <footer className="px-8 py-4 border-t border-slate-800/70 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2 shrink-0">
-        <span>Управление камерой: ЛКМ — перемещение · ПКМ / Shift — поворот · Колесо — зум · WASD · H — панель</span>
+        <span>Управление камерой: ЛКМ — перемещение · ПКМ / Shift — поворот · Колесо — зум · WASD · Пробел — пауза · G — граф</span>
         <span>OpenFreeMap Vector Tiles · Pure TS Core · WebSocket Multiplayer</span>
       </footer>
     </div>

@@ -3,6 +3,7 @@ import type {
   CityConfig,
   GameHudSnapshot,
   LiveBusPose,
+  LiveRuntimeSyncPayload,
   SerializedSaveData,
   TileKey,
   VisualEvent,
@@ -74,6 +75,7 @@ export type ServerToClientMessage =
       players: RoomPlayerInfo[];
       snapshot: GameHudSnapshot;
       busPoses: LiveBusPose[];
+      liveRuntime?: LiveRuntimeSyncPayload;
     }
   | {
       type: 'room:error';
@@ -100,6 +102,7 @@ export type ServerToClientMessage =
       snapshot: GameHudSnapshot;
       busPoses: LiveBusPose[];
       events: VisualEvent[];
+      liveRuntime?: LiveRuntimeSyncPayload;
     }
   | {
       type: 'pong';

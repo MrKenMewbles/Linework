@@ -167,6 +167,7 @@ export class FinanceManager {
         if (bus.companyId !== company.id) continue;
         const spec = BUS_MODELS[bus.modelId];
         const upkeep = spec.dailyUpkeepCents * dayFraction;
+        bus.todayUpkeepCents += upkeep;
         this.recordFractionalTransaction(company, 'busUpkeep', upkeep, bus.lineId);
       }
     }

@@ -1176,6 +1176,29 @@ export function buildTilePoiIconsGroup(
   const tileCenterX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const tileCenterY = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
 
+  const MAX_ACTIVE_DETAIL_PER_TILE = 20;
+  let activeDetailCount = 0;
+
+  const evictDetailTexture = (e: IndividualPoiEntry) => {
+    if (!e.detailTex) return;
+    if (e.showingDetail) {
+      e.showingDetail = false;
+      const mat = e.sprite.material as THREE.SpriteMaterial;
+      mat.map = e.iconTex;
+      mat.needsUpdate = true;
+    }
+    e.detailTex.dispose();
+    e.detailTex = null;
+    activeDetailCount = Math.max(0, activeDetailCount - 1);
+  };
+
+  const evictAllDetailTextures = () => {
+    if (activeDetailCount === 0) return;
+    for (const e of individualEntries) {
+      if (e.detailTex) evictDetailTexture(e);
+    }
+  };
+
   const updateForCameraDistance = (dist: number, focusX = 0, focusZ = 0) => {
     const tier: 0 | 1 | 2 = dist <= 265 ? 0 : dist <= 560 ? 1 : 2;
 
@@ -1184,6 +1207,7 @@ export function buildTilePoiIconsGroup(
     farClusterGroup.visible = tier === 2;
 
     if (tier === 2) {
+      evictAllDetailTextures();
       // Far-zoom district clusters: ALL categories stay visible at every zoom distance!
       const iconScale = THREE.MathUtils.clamp(dist / 420, 1.05, 2.55);
       const showStems = dist < 960;
@@ -1198,6 +1222,7 @@ export function buildTilePoiIconsGroup(
     }
 
     if (tier === 1) {
+      evictAllDetailTextures();
       // Mid-zoom block clusters: ALL categories grouped cleanly into ×N badges!
       const iconScale = THREE.MathUtils.clamp(dist / 310, 0.88, 1.58);
       for (const c of midClusterEntries) {
@@ -1213,6 +1238,7 @@ export function buildTilePoiIconsGroup(
     const tileDist = Math.hypot(tileCenterX - focusX, tileCenterY - focusZ);
     if (tileDist > dist * 3.4 + 620) {
       individualGroup.visible = false;
+      evictAllDetailTextures();
       return;
     }
 
@@ -1221,25 +1247,27 @@ export function buildTilePoiIconsGroup(
 
     const maxIconRadius = Math.max(520, dist * 2.5);
     const detailRadius = Math.max(240, dist * 1.25);
-    let createdDetailThisFrame = 0;
+    const evictRadius = detailRadius * 1.25;
+
+    const pendingDetail: Array<{ e: IndividualPoiEntry; df: number }> = [];
 
     for (const e of individualEntries) {
       const df = Math.hypot(e.x - focusX, e.y - focusZ);
       const visible = df <= maxIconRadius;
       e.sprite.visible = visible;
       e.stem.visible = visible;
-      if (!visible) continue;
+
+      if (!visible || df > evictRadius) {
+        if (e.detailTex) evictDetailTexture(e);
+        if (!visible) continue;
+      }
 
       const wantDetail = df <= detailRadius;
-
-      if (wantDetail && !e.detailTex && createdDetailThisFrame < 24) {
-        e.detailTex = createIndividualDetailTexture(e.poi, maxAnisotropy);
-        textures.push(e.detailTex);
-        createdDetailThisFrame += 1;
+      if (wantDetail && !e.detailTex) {
+        pendingDetail.push({ e, df });
       }
 
       const useDetail = wantDetail && e.detailTex !== null;
-
       if (e.showingDetail !== useDetail) {
         e.showingDetail = useDetail;
         const mat = e.sprite.material as THREE.SpriteMaterial;
@@ -1253,12 +1281,30 @@ export function buildTilePoiIconsGroup(
         e.sprite.scale.set(e.iconSize * iconScale, e.iconSize * iconScale, 1);
       }
     }
+
+    if (pendingDetail.length > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) {
+      pendingDetail.sort((a, b) => a.df - b.df);
+      let createdDetailThisFrame = 0;
+      for (const item of pendingDetail) {
+        if (createdDetailThisFrame >= 12 || activeDetailCount >= MAX_ACTIVE_DETAIL_PER_TILE) break;
+        const e = item.e;
+        e.detailTex = createIndividualDetailTexture(e.poi, maxAnisotropy);
+        activeDetailCount += 1;
+        createdDetailThisFrame += 1;
+        e.showingDetail = true;
+        const mat = e.sprite.material as THREE.SpriteMaterial;
+        mat.map = e.detailTex;
+        mat.needsUpdate = true;
+        e.sprite.scale.set(e.detailW * detailScale, e.detailH * detailScale, 1);
+      }
+    }
   };
 
   return {
     group,
     updateForCameraDistance,
     dispose: () => {
+      evictAllDetailTextures();
       clusterStemGeo.dispose();
       pinStemGeo.dispose();
       for (const m of materials) m.dispose();

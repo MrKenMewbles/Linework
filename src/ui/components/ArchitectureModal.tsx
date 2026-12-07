@@ -44,14 +44,15 @@ export const ArchitectureModal: React.FC<ArchitectureModalProps> = ({ open, onCl
             <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
               <div className="flex items-center gap-2 text-emerald-400 font-semibold">
                 <Network className="w-4 h-4" />
-                src/net/ — Командная шина (Multiplayer-ready)
+                src/net/ и src/server/ — Командная шина и онлайн-мультиплеер
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
                 Все действия игрока идут через сериализуемые команды <code className="text-sky-300">GameCommand</code>{' '}
                 и контракт <code className="text-sky-300">IGameTransport</code>. В одиночной игре работает{' '}
-                <code className="text-sky-300">LocalGameTransport</code> (снимки HUD 5 Гц + 60 FPS позы
-                автобусов). Для мультиплеера достаточно подключить WebSocket-транспорт поверх
-                мультикомпанейского <code className="text-sky-300">WorldState</code>.
+                <code className="text-sky-300">LocalGameTransport</code>, а в мультиплеере —{' '}
+                <code className="text-sky-300">WebSocketGameTransport</code> с серверным{' '}
+                <code className="text-sky-300">MultiplayerRoomManager</code> поверх мультикомпанейского{' '}
+                <code className="text-sky-300">WorldState</code> (снимки HUD 5 Гц + 60 FPS интерполяция транспорта).
               </p>
             </div>
 
@@ -77,8 +78,8 @@ export const ArchitectureModal: React.FC<ArchitectureModalProps> = ({ open, onCl
                 Каждый тайл монтируется отдельной <code className="text-sky-300">THREE.Group</code>:
                 запечённая карта земли 512×512 (1 draw call), батченные дороги с митер-клемпом,
                 мостами и тоннелями, матовые 3D-здания без окон с прорезанными дворами,
-                тепловая карта спроса (<code className="text-sky-300">InstancedMesh</code>) и 4 класса
-                асимметричных 3D-автобусов.
+                аналитические тепловые карты спроса и 9 моделей 3D-транспорта (автобусы, троллейбусы
+                и трамваи с контактной сетью).
               </p>
             </div>
           </div>

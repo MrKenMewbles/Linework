@@ -360,10 +360,13 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
             const matchingLine =
               selectedLine && selectedLine.mode === m.mode
                 ? selectedLine
-                : lines.find((l) => l.mode === m.mode && l.stopIds.length >= 2) ??
+                : lines.find((l) => l.mode === m.mode && l.stopIds.length >= 2 && !l.isBroken) ??
+                  lines.find((l) => l.mode === m.mode && l.stopIds.length >= 2) ??
                   lines.find((l) => l.mode === m.mode) ??
                   null;
-            const lineReady = Boolean(matchingLine && matchingLine.stopIds.length >= 2);
+            const lineReady = Boolean(
+              matchingLine && matchingLine.stopIds.length >= 2 && !matchingLine.isBroken
+            );
             const cardColor = matchingLine?.color ?? previewColor;
 
             return (
@@ -462,8 +465,10 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                       Создать линию ({TRANSIT_MODE_LABELS[m.mode].name})
                     </button>
                   ) : !lineReady ? (
-                    <div className="w-full py-2 rounded-lg bg-slate-800/80 text-amber-300 text-xs text-center font-medium">
-                      Добавьте мин. 2 остановки на {matchingLine.code}
+                    <div className="w-full py-2 px-2 rounded-lg bg-slate-800/80 text-amber-300 text-xs text-center font-medium">
+                      {matchingLine.isBroken
+                        ? `Исправьте ошибки маршрута ${matchingLine.code}`
+                        : `Добавьте мин. 2 остановки на ${matchingLine.code}`}
                     </div>
                   ) : (
                     <button

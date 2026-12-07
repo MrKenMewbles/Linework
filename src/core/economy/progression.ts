@@ -51,6 +51,7 @@ const MILESTONE_RULES: MilestoneRule[] = [
       const lines = Object.values(s.lines).filter(
         (l) =>
           l.companyId === c.id &&
+          !l.isBroken &&
           l.stopIds.length >= 2 &&
           Object.values(s.buses).some((b) => b.lineId === l.id)
       ).length;

@@ -9,6 +9,7 @@ import {
   type LineDetailedAnalytics,
   type LineEditDemandOverlay,
   type LiveBusPose,
+  type LiveRuntimeSyncPayload,
   type MapTileProvider,
   type NormalizedTileData,
   type SerializedSaveData,
@@ -63,10 +64,12 @@ export class WebSocketGameTransport implements IGameTransport {
   readonly city: CityConfig;
 
   private ws: WebSocket | null = null;
+  private connectingWs: WebSocket | null = null;
   private tileProvider: MapTileProvider;
   private mirrorEngine: CoreEngine;
   private loadedTiles = new Map<TileKey, NormalizedTileData>();
   private latestSnapshot: GameHudSnapshot;
+  private latestLiveRuntime: LiveRuntimeSyncPayload | undefined;
 
   // Kept strictly in JS memory (never localStorage) for seamless auto-reconnect
   private reconnectToken: string;
@@ -106,9 +109,12 @@ export class WebSocketGameTransport implements IGameTransport {
     serialized: SerializedSaveData;
     snapshot: GameHudSnapshot;
     busPoses: LiveBusPose[];
+    liveRuntime?: LiveRuntimeSyncPayload;
+    bufferedMessages: ServerToClientMessage[];
+    closedDuringLoad: boolean;
     tileProvider: MapTileProvider;
   }) {
-    this.ws = params.ws;
+    this.ws = params.closedDuringLoad ? null : params.ws;
     this.roomCode = params.roomCode;
     this.companyId = params.companyId;
     this.reconnectToken = params.reconnectToken;
@@ -118,6 +124,7 @@ export class WebSocketGameTransport implements IGameTransport {
     this.players = params.players;
     this.tileProvider = params.tileProvider;
     this.latestSnapshot = params.snapshot;
+    this.latestLiveRuntime = params.liveRuntime;
 
     for (const tile of params.initialTiles) {
       this.loadedTiles.set(tile.tileKey, tile);
@@ -125,13 +132,24 @@ export class WebSocketGameTransport implements IGameTransport {
 
     this.mirrorEngine = new CoreEngine(params.city, params.initialTiles, params.companyId, false);
     this.mirrorEngine.loadSerialized(params.serialized, params.initialTiles);
+    this.mirrorEngine.applyLiveRuntimeSync(params.snapshot, params.busPoses, params.liveRuntime);
 
     for (const pose of params.busPoses) {
       this.prevPoses.set(pose.id, pose);
       this.nextPoses.set(pose.id, pose);
     }
 
-    this.bindSocketHandlers(params.ws);
+    if (params.closedDuringLoad || params.ws.readyState !== WebSocket.OPEN) {
+      this.ws = null;
+      this.connectionStatus = 'reconnecting';
+      this.scheduleReconnect();
+    } else {
+      this.bindSocketHandlers(params.ws);
+    }
+
+    for (const buffered of params.bufferedMessages) {
+      this.handleServerMessage(buffered);
+    }
   }
 
   private static async connectAndHandshake(
@@ -190,6 +208,26 @@ export class WebSocketGameTransport implements IGameTransport {
       }
     );
 
+    // Buffer early ticks/syncs & track disconnects while tiles load asynchronously
+    const bufferedMessages: ServerToClientMessage[] = [];
+    let closedDuringLoad = false;
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as ServerToClientMessage;
+        if (bufferedMessages.length < 64) {
+          bufferedMessages.push(msg);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    ws.onclose = () => {
+      closedDuringLoad = true;
+    };
+    ws.onerror = () => {
+      closedDuringLoad = true;
+    };
+
     const loadedTiles = await Promise.all(
       joined.unlockedTileKeys.map((key) =>
         tileProvider.loadTile(parseTileKey(key), joined.city.originLat, joined.city.originLon)
@@ -209,6 +247,9 @@ export class WebSocketGameTransport implements IGameTransport {
       serialized: joined.serialized,
       snapshot: joined.snapshot,
       busPoses: joined.busPoses,
+      liveRuntime: joined.liveRuntime,
+      bufferedMessages,
+      closedDuringLoad,
       tileProvider,
     });
   }
@@ -301,8 +342,22 @@ export class WebSocketGameTransport implements IGameTransport {
     }
     this.pendingCommands.clear();
 
+    if (this.connectingWs) {
+      try {
+        this.connectingWs.onopen = null;
+        this.connectingWs.onclose = null;
+        this.connectingWs.onerror = null;
+        this.connectingWs.onmessage = null;
+        this.connectingWs.close();
+      } catch {
+        // ignore
+      }
+      this.connectingWs = null;
+    }
+
     if (this.ws) {
       try {
+        this.ws.onopen = null;
         this.ws.onclose = null;
         this.ws.onerror = null;
         this.ws.onmessage = null;
@@ -329,7 +384,9 @@ export class WebSocketGameTransport implements IGameTransport {
 
     ws.onclose = () => {
       if (this.stopped) return;
-      this.ws = null;
+      if (this.ws === ws) {
+        this.ws = null;
+      }
       this.connectionStatus = 'reconnecting';
       this.emitSession();
       this.scheduleReconnect();
@@ -350,9 +407,18 @@ export class WebSocketGameTransport implements IGameTransport {
       if (this.stopped) return;
 
       const ws = new WebSocket(buildWsUrl());
+      this.connectingWs = ws;
       const reqId = `rejoin_${Date.now()}`;
 
       ws.onopen = () => {
+        if (this.stopped || this.connectingWs !== ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         const msg: ClientToServerMessage = {
           type: 'room:join',
           reqId,
@@ -364,6 +430,14 @@ export class WebSocketGameTransport implements IGameTransport {
       };
 
       ws.onmessage = (ev) => {
+        if (this.stopped) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         let msg: ServerToClientMessage;
         try {
           msg = JSON.parse(String(ev.data)) as ServerToClientMessage;
@@ -371,18 +445,21 @@ export class WebSocketGameTransport implements IGameTransport {
           return;
         }
         if (msg.type === 'room:joined' && msg.reqId === reqId) {
+          if (this.connectingWs === ws) this.connectingWs = null;
           this.ws = ws;
           this.reconnectAttempts = 0;
           this.isHost = msg.isHost;
           this.players = msg.players;
           this.connectionStatus = 'connected';
           this.latestSnapshot = msg.snapshot;
+          if (msg.liveRuntime) this.latestLiveRuntime = msg.liveRuntime;
           this.updatePoseBuffers(msg.busPoses);
           this.bindSocketHandlers(ws);
           this.enqueueWorldSync(msg.unlockedTileKeys, msg.serialized);
           this.emitSession();
           this.emitSnapshot();
         } else if (msg.type === 'room:error' && msg.reqId === reqId) {
+          if (this.connectingWs === ws) this.connectingWs = null;
           this.connectionStatus = 'disconnected';
           this.emitSession();
           try {
@@ -394,6 +471,7 @@ export class WebSocketGameTransport implements IGameTransport {
       };
 
       ws.onclose = () => {
+        if (this.connectingWs === ws) this.connectingWs = null;
         if (!this.stopped && this.ws !== ws) {
           this.scheduleReconnect();
         }
@@ -430,7 +508,11 @@ export class WebSocketGameTransport implements IGameTransport {
 
     if (msg.type === 'world:tick') {
       this.latestSnapshot = msg.snapshot;
+      if (msg.liveRuntime) {
+        this.latestLiveRuntime = msg.liveRuntime;
+      }
       this.updatePoseBuffers(msg.busPoses);
+      this.mirrorEngine.applyLiveRuntimeSync(msg.snapshot, msg.busPoses, msg.liveRuntime);
       if (msg.events.length > 0) {
         for (const fn of this.visualEventListeners) fn(msg.events);
       }
@@ -455,6 +537,11 @@ export class WebSocketGameTransport implements IGameTransport {
         }
         const allTiles = Array.from(this.loadedTiles.values());
         this.mirrorEngine.loadSerialized(serialized, allTiles);
+        this.mirrorEngine.applyLiveRuntimeSync(
+          this.latestSnapshot,
+          Array.from(this.nextPoses.values()),
+          this.latestLiveRuntime
+        );
         for (const tile of newlyAdded) {
           for (const fn of this.tileAddedListeners) fn(tile);
         }
@@ -601,7 +688,10 @@ export class WebSocketGameTransport implements IGameTransport {
   }
 
   serializeSave(): SerializedSaveData {
-    return this.mirrorEngine.serialize();
+    return {
+      ...this.mirrorEngine.serialize(),
+      activeCompanyId: this.companyId,
+    };
   }
 
   private emitSnapshot(): void {

@@ -213,7 +213,7 @@ export function buildDoubleTramRailsGeometry(
         x3, y + 0.01, z3
       );
       sleeperNorm.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
-      sleeperIdx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+      sleeperIdx.push(base, base + 1, base + 2, base, base + 2, base + 3);
       nextTie += spacing;
     }
     accum += segLen;
@@ -1054,9 +1054,9 @@ export function buildOverheadCatenaryGeometry(
   const poleSideDist = roadHalfW + 1.35;
   const isBidir = Boolean(options?.bidirectional);
   const laneOffset = options?.laneOffset ?? 0;
-  const wireY = mode === 'trolleybus' ? yBase + 6.35 : yBase + 6.55;
-  const armY = wireY + 0.55;
-  const poleTopY = armY + 0.65;
+  const wireY = mode === 'trolleybus' ? yBase + 11.8 : yBase + 11.4;
+  const armY = wireY + 0.75;
+  const poleTopY = armY + 0.85;
   const poleH = poleTopY - (yBase - 0.15);
   const poleCenterY = yBase - 0.15 + poleH * 0.5;
 

@@ -125,6 +125,7 @@ interface BusRenderEntry {
   updateLoad: (occupancy: number, capacity: number) => void;
   dispose: () => void;
   x: number;
+  y: number;
   z: number;
   angle: number;
 }
@@ -176,7 +177,9 @@ export class SceneManager {
   private debugProbeRoot = new THREE.Group();
 
   private stopModels = new Map<string, StopModelHandle>();
+  private latestStops = new Map<string, GameHudSnapshot['stops'][number]>();
   private busModels = new Map<string, BusRenderEntry>();
+  private voidGeo: THREE.PlaneGeometry;
   private neighborEntries = new Map<TileKey, NeighborRenderEntry>();
   private lineDisposables: Array<() => void> = [];
   private lineMeshEntries = new Map<
@@ -219,6 +222,7 @@ export class SceneManager {
     aspect: number;
   }> = [];
   private hasActiveBlueprintStops = false;
+  private hasActiveEditOverlay = false;
   private planMode: TransitMode = 'bus';
   private desireDisposables: Array<() => void> = [];
   private eventsDisposables: Array<() => void> = [];
@@ -319,9 +323,9 @@ export class SceneManager {
     this.materials = createSceneMaterialLibrary(maxAniso);
     this.busPool = createBusGeometryPool();
 
-    const voidGeo = new THREE.PlaneGeometry(14000, 14000);
-    voidGeo.rotateX(-Math.PI / 2);
-    const voidMesh = new THREE.Mesh(voidGeo, this.materials.baseVoid);
+    this.voidGeo = new THREE.PlaneGeometry(14000, 14000);
+    this.voidGeo.rotateX(-Math.PI / 2);
+    const voidMesh = new THREE.Mesh(this.voidGeo, this.materials.baseVoid);
     voidMesh.position.y = -0.14;
     voidMesh.receiveShadow = true;
     this.scene.add(voidMesh);
@@ -450,7 +454,8 @@ export class SceneManager {
 
   setOverlayMode(mode: OverlayMapMode, analytics?: DemandCellAnalytics[]): void {
     this.overlayMode = mode;
-    this.heatmapRoot.visible = mode !== 'none' && !this.hasActiveBlueprintStops;
+    this.heatmapRoot.visible =
+      mode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
     if (mode !== 'none' && analytics) {
       this.rebuildOverlayMap(analytics, mode);
     }
@@ -468,7 +473,8 @@ export class SceneManager {
       this.blueprintHandle = null;
     }
     this.hasActiveBlueprintStops = plannedStops.length > 0;
-    this.heatmapRoot.visible = this.overlayMode !== 'none' && !this.hasActiveBlueprintStops;
+    this.heatmapRoot.visible =
+      this.overlayMode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
 
     if (plannedStops.length > 0) {
       this.blueprintHandle = buildBlueprintPreviewGroup(
@@ -496,8 +502,9 @@ export class SceneManager {
       this.blueprintHandle.dispose();
       this.blueprintHandle = null;
     }
-    this.hasActiveBlueprintStops = Boolean(overlay);
-    this.heatmapRoot.visible = this.overlayMode !== 'none' && !this.hasActiveBlueprintStops;
+    this.hasActiveEditOverlay = Boolean(overlay);
+    this.heatmapRoot.visible =
+      this.overlayMode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
 
     if (overlay) {
       this.blueprintHandle = buildLineEditDemandGroup(
@@ -1003,15 +1010,19 @@ export class SceneManager {
 
   private lastOverlaySignature = '';
   private rebuildOverlayMap(analytics: DemandCellAnalytics[], mode: OverlayMapMode): void {
-    const sig =
-      mode +
-      ':' +
-      analytics.length +
-      ':' +
-      analytics
-        .slice(0, 24)
-        .map((a) => `${Math.round(a.potentialScore * 10)}_${a.coverageStatus[0]}_${Math.round(a.accessibilityPct / 10)}`)
-        .join(',');
+    let hash = 2166136261 >>> 0;
+    for (let i = 0; i < analytics.length; i++) {
+      const a = analytics[i];
+      const covCode = a.coverageStatus === 'served' ? 2 : a.coverageStatus === 'unserved_stop' ? 1 : 0;
+      const v1 = Math.round(a.potentialScore * 10);
+      const v2 = Math.round(a.accessibilityPct * 2);
+      const v3 = Math.round(a.totalWeight * 10);
+      hash ^= (v1 & 0xffff) ^ ((covCode & 0x3) << 16) ^ ((v2 & 0x3ff) << 18);
+      hash = Math.imul(hash, 16777619) >>> 0;
+      hash ^= v3 & 0xffff;
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    const sig = `${mode}:${analytics.length}:${hash.toString(16)}`;
     if (sig === this.lastOverlaySignature) return;
     this.lastOverlaySignature = sig;
 
@@ -1029,7 +1040,7 @@ export class SceneManager {
       this.renderer.capabilities.getMaxAnisotropy()
     );
     this.heatmapRoot.add(this.heatmapHandle.group);
-    this.heatmapRoot.visible = !this.hasActiveBlueprintStops;
+    this.heatmapRoot.visible = !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
   }
 
   private syncStops(snapshot: GameHudSnapshot): void {
@@ -1041,10 +1052,12 @@ export class SceneManager {
         this.stopsRoot.remove(handle.hitProxy);
         handle.dispose();
         this.stopModels.delete(id);
+        this.latestStops.delete(id);
       }
     }
 
     for (const stop of snapshot.stops) {
+      this.latestStops.set(stop.id, stop);
       let handle = this.stopModels.get(stop.id);
       if (!handle) {
         handle = buildStopModel(stop, this.materials);
@@ -1056,6 +1069,19 @@ export class SceneManager {
         stop,
         this.hoveredStopId === stop.id,
         this.selectedStopId === stop.id,
+        this.elapsedSec
+      );
+    }
+  }
+
+  private updateStops60Fps(): void {
+    for (const [id, handle] of this.stopModels.entries()) {
+      const stop = this.latestStops.get(id);
+      if (!stop) continue;
+      handle.updateState(
+        stop,
+        this.hoveredStopId === id,
+        this.selectedStopId === id,
         this.elapsedSec
       );
     }
@@ -1641,6 +1667,7 @@ export class SceneManager {
         selectionRing.renderOrder = 22;
         built.group.add(selectionRing);
 
+        const initialY = p.layer && p.layer > 0 ? 0.35 + p.layer * 0.4 : 0.45;
         entry = {
           id: p.id,
           modelId: p.modelId,
@@ -1660,6 +1687,7 @@ export class SceneManager {
             built.dispose();
           },
           x: p.x,
+          y: initialY,
           z: p.y,
           angle: p.angle,
         };
@@ -1669,7 +1697,9 @@ export class SceneManager {
 
       entry.updateLoad(p.occupancy, p.capacity);
 
+      const targetY = p.layer && p.layer > 0 ? 0.35 + p.layer * 0.4 : 0.45;
       entry.x += (p.x - entry.x) * smooth;
+      entry.y += (targetY - entry.y) * smooth;
       entry.z += (p.y - entry.z) * smooth;
 
       let dAngle = p.angle - entry.angle;
@@ -1677,7 +1707,7 @@ export class SceneManager {
       while (dAngle < -Math.PI) dAngle += Math.PI * 2;
       entry.angle += dAngle * smooth;
 
-      entry.group.position.set(entry.x, 0.45, entry.z);
+      entry.group.position.set(entry.x, entry.y, entry.z);
       entry.bodyGroup.rotation.y = -entry.angle;
       entry.bodyGroup.scale.setScalar(bodyScale);
 
@@ -2255,6 +2285,7 @@ export class SceneManager {
     this.elapsedSec += dt;
 
     this.updateCamera(dt);
+    this.updateStops60Fps();
     this.updateBuses60Fps(dt);
     this.updateFloatingPopups(dt);
     this.renderer.render(this.scene, this.camera);
@@ -2276,6 +2307,7 @@ export class SceneManager {
 
     for (const t of this.tileHandles.values()) t.dispose();
     for (const s of this.stopModels.values()) s.dispose();
+    this.latestStops.clear();
     for (const b of this.busModels.values()) b.dispose();
     for (const n of this.neighborEntries.values()) n.dispose();
     for (const d of this.lineDisposables) d();
@@ -2292,6 +2324,7 @@ export class SceneManager {
     this.lineLoadHandle?.dispose();
     this.debugGraphHandle?.dispose();
     this.debugProbeHandle?.dispose();
+    this.voidGeo.dispose();
 
     this.hoverGhostGroup.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {

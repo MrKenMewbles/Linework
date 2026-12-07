@@ -122,15 +122,15 @@ export function buildStopModel(
 
   // Tram-specific overhead catenary steel mast + cross-arm spanning over the track!
   if (isTram) {
-    const mastGeo = new THREE.CylinderGeometry(0.28, 0.34, 9.2, 8);
+    const mastGeo = new THREE.CylinderGeometry(0.28, 0.34, 12.6, 8);
     const armGeo = new THREE.BoxGeometry(0.28, 0.28, 6.2);
     const mast = new THREE.Mesh(mastGeo, materials.busRim);
-    mast.position.set(-7.6, 4.7, 2.2);
+    mast.position.set(-7.6, 6.3, 2.2);
     mast.castShadow = true;
     shelterFrame.add(mast);
 
     const arm = new THREE.Mesh(armGeo, materials.busRim);
-    arm.position.set(-7.6, 8.9, -0.7);
+    arm.position.set(-7.6, 12.1, -0.7);
     shelterFrame.add(arm);
 
     extraDisposables.push(mastGeo, armGeo);
@@ -250,6 +250,9 @@ export function buildStopModel(
 
   let lastCount = -1;
   let lastOvercrowded = false;
+  let lastCurbX = stop.curbX;
+  let lastCurbY = stop.curbY;
+  let lastHeadingRad = stop.headingRad;
 
   const updateState = (
     nextStop: StopHudInfo,
@@ -257,6 +260,17 @@ export function buildStopModel(
     isSelected: boolean,
     timeSec: number
   ) => {
+    if (nextStop.curbX !== lastCurbX || nextStop.curbY !== lastCurbY) {
+      lastCurbX = nextStop.curbX;
+      lastCurbY = nextStop.curbY;
+      group.position.set(lastCurbX, 0, lastCurbY);
+      hitProxy.position.set(lastCurbX, 8, lastCurbY);
+    }
+    if (nextStop.headingRad !== lastHeadingRad) {
+      lastHeadingRad = nextStop.headingRad;
+      shelterFrame.rotation.y = -lastHeadingRad;
+    }
+
     const overcrowded = nextStop.waitingCount >= Math.round(nextStop.capacity * 0.72);
     if (nextStop.waitingCount !== lastCount || overcrowded !== lastOvercrowded) {
       lastCount = nextStop.waitingCount;

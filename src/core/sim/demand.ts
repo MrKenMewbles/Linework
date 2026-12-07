@@ -312,6 +312,7 @@ export function computeOverlayAnalytics(
   const stopSeatCapPerHour = new Map<string, number>();
 
   for (const line of Object.values(state.lines)) {
+    if (line.isBroken) continue;
     const info = lineBusSpecs.get(line.id);
     if (!info || info.count === 0 || line.stopIds.length < 2) continue;
 
@@ -775,7 +776,18 @@ export function computeBlueprintForecast(
     legPairs.push([plannedStops.length - 1, 0]);
   }
 
-  // 4. Route each planned leg first so the Gravity + Logit forecast uses exact road ride times and headway
+  // 4. Route each planned leg using departure/arrival headings (matching recomputeLineGeometry)
+  const getEndHeading = (pts: Array<{ x: number; y: number }>): number | undefined => {
+    if (pts.length < 2) return undefined;
+    const last = pts[pts.length - 1];
+    for (let i = pts.length - 2; i >= 0; i--) {
+      const dx = last.x - pts[i].x;
+      const dy = last.y - pts[i].y;
+      if (Math.hypot(dx, dy) > 0.5) return Math.atan2(dy, dx);
+    }
+    return undefined;
+  };
+
   const countedTramEdges = new Set<string>();
   const routedLegs: Array<{
     iA: number;
@@ -786,6 +798,7 @@ export function computeBlueprintForecast(
   }> = [];
   let totalLengthMeters = 0;
   let totalTramNewMeters = 0;
+  let prevArriveHeading: number | undefined = plannedStops[0]?.headingRad;
 
   for (let idx = 0; idx < legPairs.length; idx++) {
     const [iA, iB] = legPairs[idx];
@@ -803,6 +816,8 @@ export function computeBlueprintForecast(
 
     if (nA && nB && nA !== nB) {
       const path = findShortestRoadPath(g, nA, nB, {
+        startHeadingRad: prevArriveHeading,
+        endHeadingRad: sB.headingRad,
         preferTramTracks: mode === 'tram',
       });
       if (path.found && path.polyline.length >= 2) {
@@ -812,6 +827,7 @@ export function computeBlueprintForecast(
           { x: sB.snapX, y: sB.snapY },
         ];
         lengthMeters = Math.max(20, path.lengthMeters);
+        prevArriveHeading = getEndHeading(path.polyline) ?? sB.headingRad;
         if (mode === 'tram') {
           for (const eid of path.edgeIds) {
             if (countedTramEdges.has(eid)) continue;
@@ -828,6 +844,35 @@ export function computeBlueprintForecast(
     totalLengthMeters += lengthMeters;
     totalTramNewMeters += legNewTramMeters;
     routedLegs.push({ iA, iB, polyline, lengthMeters, legNewTramMeters });
+  }
+
+  // Include return / opposite-direction corridor edges in tram rail cost estimate so forecast matches BUILD_PLANNED_LINE
+  if (mode === 'tram' && !isLoop && plannedStops.length >= 2) {
+    let returnHeading: number | undefined = prevArriveHeading;
+    for (let i = plannedStops.length - 1; i > 0; i--) {
+      const nA = nodeIds[i];
+      const nB = nodeIds[i - 1];
+      const sB = plannedStops[i - 1];
+      if (!nA || !nB || nA === nB) continue;
+      const targetHeading =
+        sB.bidirectional && !sB.isOneWay ? sB.oppositeHeadingRad : undefined;
+      const retPath = findShortestRoadPath(g, nA, nB, {
+        startHeadingRad: returnHeading,
+        endHeadingRad: targetHeading,
+        preferTramTracks: true,
+      });
+      if (retPath.found && retPath.polyline.length >= 2) {
+        returnHeading = getEndHeading(retPath.polyline) ?? targetHeading;
+        for (const eid of retPath.edgeIds) {
+          if (countedTramEdges.has(eid)) continue;
+          countedTramEdges.add(eid);
+          const e = g.edges[eid];
+          if (e && !e.tramTrack && e.roadClass !== 'tram') {
+            totalTramNewMeters += e.lengthMeters;
+          }
+        }
+      }
+    }
   }
 
   // 5. Pairwise daily ridership matrix using Purpose-Segmented Gravity x Multinomial Logit Mode Split
@@ -1059,13 +1104,23 @@ export function computeLineEditDemandOverlay(
     origFun = 8;
   }
 
-  // 2. Find all stops reachable via transfers on other working lines (direct shared stop, <=150m walk, or TransitRouter)
+  // 2. Find all stops reachable via transfers on other ACTIVE working lines (busCount > 0 & transfer rules)
   const lineStopSet = new Set(lineStops.map((s) => s.id));
   const transferStopIds = new Set<string>();
+  const restrictCompanyId = state.allowInterCompanyTransfers ? undefined : line.companyId;
+  const activeBusLineIds = new Set<string>();
+  for (const b of Object.values(state.buses)) {
+    activeBusLineIds.add(b.lineId);
+  }
 
-  // Check active non-broken lines connected by shared stop or 150m walking transfer
+  // Check active non-broken lines with vehicles connected by shared stop or 150m walking transfer
   const activeOtherLines = Object.values(state.lines).filter(
-    (l) => l.id !== line.id && !l.isBroken && l.stopIds.length >= 2
+    (l) =>
+      l.id !== line.id &&
+      !l.isBroken &&
+      l.stopIds.length >= 2 &&
+      activeBusLineIds.has(l.id) &&
+      (!restrictCompanyId || l.companyId === restrictCompanyId)
   );
   for (const other of activeOtherLines) {
     let touches = false;
@@ -1091,7 +1146,7 @@ export function computeLineEditDemandOverlay(
   for (const st of lineStops) {
     for (const cand of Object.values(state.stops)) {
       if (lineStopSet.has(cand.id) || transferStopIds.has(cand.id)) continue;
-      const r = router.findRoute(state, st.id, cand.id);
+      const r = router.findRoute(state, st.id, cand.id, false, restrictCompanyId);
       if (r && r.reachable) {
         transferStopIds.add(cand.id);
       }

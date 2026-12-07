@@ -211,7 +211,6 @@ export class TransitRouter {
       for (let j = i + 1; j < stops.length; j++) {
         const a = stops[i];
         const b = stops[j];
-        if (!state.allowInterCompanyTransfers && a.companyId !== b.companyId) continue;
         const d = Math.hypot(a.x - b.x, a.y - b.y);
         if (d <= MAX_TRANSFER_WALK_METERS) {
           const pureWalkSec = d / walkSpeedSimMps;

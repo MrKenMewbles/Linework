@@ -35,6 +35,16 @@ function getElapsedSimHoursToday(state: WorldState): number {
   return Math.max(0.25, secToday / 3600);
 }
 
+function getLineElapsedSimHoursToday(state: WorldState, activeSinceSimSec: number): number {
+  const dayStartSec =
+    state.day === 1
+      ? START_OF_DAY1_SEC
+      : Math.floor(state.simTimeSec / 86400) * 86400;
+  const effectiveStartSec = Math.max(dayStartSec, activeSinceSimSec);
+  const secActive = Math.max(600, state.simTimeSec - effectiveStartSec);
+  return Math.max(0.25, secActive / 3600);
+}
+
 function buildingCentroidAndArea(points: Vec2[]): { cx: number; cy: number; area: number } {
   const n = points.length;
   if (n < 3) return { cx: points[0]?.x ?? 0, cy: points[0]?.y ?? 0, area: 0 };
@@ -346,6 +356,7 @@ export function computeLineDetailedAnalytics(
   );
 
   const elapsedHours = getElapsedSimHoursToday(state);
+  const lineElapsedHours = getLineElapsedSimHoursToday(state, line.activeSinceSimSec);
   const modeReliabilityBonus =
     line.mode === 'tram' ? 1.12 : line.mode === 'trolleybus' ? 1.04 : 1.0;
   const effectiveSpeedMps = Math.max(
@@ -376,13 +387,13 @@ export function computeLineDetailedAnalytics(
 
     const observedPaxPerHour =
       busCount > 0 && (leg.todayRidersCarried ?? 0) > 0
-        ? (leg.todayRidersCarried ?? 0) / elapsedHours
+        ? (leg.todayRidersCarried ?? 0) / lineElapsedHours
         : 0;
     const modeled = busCount > 0 ? modelPaxPerHour[idx] ?? 0 : (modelPaxPerHour[idx] ?? 0) * 0.65;
 
     // Blend live observations cleanly as hours accumulate
     const obsWeight =
-      observedPaxPerHour > 0 ? Math.min(0.82, elapsedHours / (elapsedHours + 1.1)) : 0;
+      observedPaxPerHour > 0 ? Math.min(0.82, lineElapsedHours / (lineElapsedHours + 1.1)) : 0;
     const paxPerHour = Math.round(
       obsWeight > 0 ? observedPaxPerHour * obsWeight + modeled * (1 - obsWeight) : modeled
     );
@@ -570,7 +581,7 @@ export function computeLineDetailedAnalytics(
     .map(({ name, kind, distMeters }) => ({ name, kind, distMeters }));
 
   const todayBoardings = perf?.todayBoardings ?? 0;
-  const obsLinePaxPerHour = todayBoardings / elapsedHours;
+  const obsLinePaxPerHour = todayBoardings / lineElapsedHours;
   const totalPaxPerHour = Math.round(
     obsLinePaxPerHour > 2
       ? obsLinePaxPerHour

@@ -148,12 +148,17 @@ function recomputePassengerFlows(
     }
   }
 
-  // Boost stops caught in active surge events (e.g., stadium/concert)
+  // Boost stops caught in active surge events (e.g., stadium/concert), including stops built after event start
   const stopEventBonus = new Map<string, number>();
   for (const ev of state.activeEvents) {
     if (ev.type === 'concert') {
       for (const sid of ev.affectedStopIds) {
         stopEventBonus.set(sid, Math.max(stopEventBonus.get(sid) ?? 1.0, ev.demandMultiplier));
+      }
+      for (const st of activeStops) {
+        if (Math.hypot(st.x - ev.x, st.y - ev.y) <= ev.radiusMeters) {
+          stopEventBonus.set(st.id, Math.max(stopEventBonus.get(st.id) ?? 1.0, ev.demandMultiplier));
+        }
       }
     }
   }

@@ -53,7 +53,6 @@ export default function App() {
     startNewCity,
     createMultiplayerRoom,
     joinMultiplayerRoom,
-    startCustomLatLon,
     loadFromLocalStorage,
     actions,
   } = useGameController(canvasHostRef);
@@ -83,7 +82,6 @@ export default function App() {
           onStartCity={(city) => void startNewCity(city)}
           onCreateRoom={(city, playerName) => void createMultiplayerRoom(city, playerName)}
           onJoinRoom={(roomCode, playerName) => void joinMultiplayerRoom(roomCode, playerName)}
-          onStartCustom={(name, lat, lon) => void startCustomLatLon(name, lat, lon)}
           onContinueSave={() => void loadFromLocalStorage()}
           onImportSave={(file) => void actions.importSaveFile(file)}
           onOpenArchitecture={() => setArchOpen(true)}

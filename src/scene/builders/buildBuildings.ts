@@ -54,8 +54,8 @@ function appendWallQuads(
     if (edgeLen < 0.15) continue;
 
     // Right-hand outward normal in XZ plane for CCW-in-(x, -z) / CW-in-(x, z) ring
-    const nx = dz / edgeLen;
-    const nz = -dx / edgeLen;
+    const nx = -dz / edgeLen;
+    const nz = dx / edgeLen;
 
     const base = positions.length / 3;
     positions.push(
