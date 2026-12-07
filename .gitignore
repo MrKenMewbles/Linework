@@ -1,8 +1,74 @@
+# Dependencies
 node_modules/
-build/
+.pnp
+.pnp.*
+
+# Build & bundle outputs
 dist/
+build/
+out/
+server.js
 coverage/
-.DS_Store
-*.log
-.env*
+*.tsbuildinfo
+.vite/
+.cache/
+.tmp/
+tmp/
+
+# Environment variables & secrets
+.env
+.env.*
 !.env.example
+firebase-applet-config.json
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+*service-account*.json
+*serviceAccount*.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+.secrets/
+
+# Local databases & runtime caches
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# AI Studio internal workspace artifacts
+.aistudio/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Editors & IDEs
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.iml
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
