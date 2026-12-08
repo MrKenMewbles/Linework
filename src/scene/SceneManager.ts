@@ -47,6 +47,7 @@ import {
   type OverlayMeshHandle,
 } from './builders/buildHeatmapOverlay';
 import { CameraRig } from './CameraRig';
+import { TwoFingerGesture } from './TwoFingerGesture';
 import { TransitLineLayer } from './TransitLineLayer';
 import { FloatingPopupLayer } from './FloatingPopupLayer';
 import { WorldOverlaysLayer } from './WorldOverlaysLayer';
@@ -204,7 +205,7 @@ export class SceneManager {
   private isPointerDown = false;
   private isRotating = false;
   private hadMultiTouch = false;
-  private prevPinchDist = 0;
+  private twoFingerGesture = new TwoFingerGesture();
   private lastPointerPos = { x: 0, y: 0 };
   private draggedDistance = 0;
 
@@ -1013,17 +1014,13 @@ export class SceneManager {
     };
   }
 
-  private getTwoPointerMetrics(): { dist: number } | null {
+  private getTwoPointerCoords(): { ax: number; ay: number; bx: number; by: number } | null {
     if (this.activePointers.size < 2) return null;
     const iter = this.activePointers.values();
     const a = iter.next().value;
     const b = iter.next().value;
     if (!a || !b) return null;
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    return {
-      dist: Math.max(12, Math.hypot(dx, dy)),
-    };
+    return { ax: a.x, ay: a.y, bx: b.x, by: b.y };
   }
 
   private onPointerDown = (e: PointerEvent) => {
@@ -1040,15 +1037,18 @@ export class SceneManager {
       this.isPointerDown = true;
       this.isRotating = e.button === 2 || e.button === 1 || e.shiftKey;
       this.hadMultiTouch = false;
+      this.twoFingerGesture.reset();
       this.lastPointerPos = { x: e.clientX, y: e.clientY };
       this.draggedDistance = 0;
     } else if (this.activePointers.size >= 2) {
       this.hadMultiTouch = true;
       this.isPointerDown = true;
       this.cameraRig.cancelFollowIfActive(this.callbacks.onFollowCanceled);
-      const metrics = this.getTwoPointerMetrics();
-      if (metrics) {
-        this.prevPinchDist = metrics.dist;
+      if (this.activePointers.size === 2) {
+        const coords = this.getTwoPointerCoords();
+        if (coords) {
+          this.twoFingerGesture.begin(coords.ax, coords.ay, coords.bx, coords.by);
+        }
       }
     }
   };
@@ -1062,12 +1062,20 @@ export class SceneManager {
       tracked.y = e.clientY;
 
       if (this.activePointers.size >= 2) {
-        const metrics = this.getTwoPointerMetrics();
-        if (metrics && this.prevPinchDist > 0) {
-          // Two-finger gesture on touchscreens performs clean pinch zoom only (no accidental twist or tilt)
-          const ratio = this.prevPinchDist / metrics.dist;
-          this.cameraRig.applyPinchZoom(ratio);
-          this.prevPinchDist = metrics.dist;
+        const coords = this.getTwoPointerCoords();
+        if (coords) {
+          // Two-finger gesture with independent zoom/rotate thresholds, cross-axis resistance,
+          // and midpoint panning (camera pitch stays locked on mobile).
+          const delta = this.twoFingerGesture.update(coords.ax, coords.ay, coords.bx, coords.by);
+          if (delta.panDx !== 0 || delta.panDy !== 0) {
+            this.cameraRig.applyDragPan(delta.panDx, delta.panDy);
+          }
+          if (delta.zoomRatio !== 1) {
+            this.cameraRig.applyPinchZoom(delta.zoomRatio);
+          }
+          if (delta.twistDeltaRad !== 0) {
+            this.cameraRig.applyTwistRotate(delta.twistDeltaRad);
+          }
         }
         return;
       }
@@ -1246,11 +1254,23 @@ export class SceneManager {
 
   private onPointerCancel = (e: PointerEvent) => {
     this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size < 2) {
+      this.twoFingerGesture.reset();
+    } else {
+      const coords = this.getTwoPointerCoords();
+      if (coords) this.twoFingerGesture.begin(coords.ax, coords.ay, coords.bx, coords.by);
+    }
     if (this.activePointers.size === 0) {
       this.isPointerDown = false;
       this.isRotating = false;
       this.primaryPointerId = null;
       this.hadMultiTouch = false;
+    } else if (this.activePointers.size === 1) {
+      const remainingEntry = this.activePointers.entries().next().value;
+      if (remainingEntry) {
+        this.primaryPointerId = remainingEntry[0];
+        this.lastPointerPos = { x: remainingEntry[1].x, y: remainingEntry[1].y };
+      }
     }
   };
 
@@ -1267,6 +1287,12 @@ export class SceneManager {
       this.activePointers.size === 0 &&
       this.draggedDistance < tapThreshold;
 
+    if (this.activePointers.size < 2) {
+      this.twoFingerGesture.reset();
+    } else {
+      const coords = this.getTwoPointerCoords();
+      if (coords) this.twoFingerGesture.begin(coords.ax, coords.ay, coords.bx, coords.by);
+    }
     if (this.activePointers.size === 0) {
       this.isPointerDown = false;
       this.isRotating = false;
@@ -1276,8 +1302,8 @@ export class SceneManager {
       const remainingEntry = this.activePointers.entries().next().value;
       if (remainingEntry) {
         this.primaryPointerId = remainingEntry[0];
+        this.lastPointerPos = { x: remainingEntry[1].x, y: remainingEntry[1].y };
       }
-      this.prevPinchDist = 0;
     }
 
     if (!wasClick) return;

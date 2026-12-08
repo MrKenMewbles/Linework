@@ -56,6 +56,10 @@ export class CameraRig {
     return this.yaw;
   }
 
+  getPitch(): number {
+    return this.pitch;
+  }
+
   getZoomBand(): number {
     return this.currentZoomBand;
   }
@@ -131,7 +135,8 @@ export class CameraRig {
 
   applyTwistRotate(deltaRad: number): void {
     if (!Number.isFinite(deltaRad)) return;
-    this.yawGoal -= THREE.MathUtils.clamp(deltaRad, -0.35, 0.35);
+    // Screen-space clockwise finger twist (+deltaRad) rotates map clockwise (+yaw) 1:1 under fingertips
+    this.yawGoal += THREE.MathUtils.clamp(deltaRad, -0.35, 0.35);
   }
 
   applyTwoFingerTilt(dy: number): void {
