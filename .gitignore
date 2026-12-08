@@ -2,6 +2,8 @@
 node_modules/
 .pnp
 .pnp.*
+bun.lock
+bun.lockb
 
 # Build & bundle outputs
 dist/
