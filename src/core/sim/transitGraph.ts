@@ -117,9 +117,45 @@ export class TransitRouter {
   private version = 1;
   private lastAllowInterCompanyTransfers: boolean | null = null;
   private lastTrafficBucket: number | null = null;
+  private lastCrowdingSignature = '';
   private edgesByStop = new Map<string, TransitGraphEdge[]>();
   /** 1-to-all shortest-path trees cached per (originStopId, allowInitialWalk, restrictCompanyId) */
   private treeCache = new Map<string, Map<string, TransitRouteDecision[]>>();
+
+  private computeCrowdingSignature(state: WorldState): string {
+    const threshold = DEMAND_CONFIG.crowding.occupancyThresholdPct;
+    const parts: string[] = [];
+
+    const liveByLine = new Map<string, { pax: number; cap: number }>();
+    for (const bus of Object.values(state.buses)) {
+      const cap = BUS_MODELS[bus.modelId]?.capacity ?? 56;
+      const entry = liveByLine.get(bus.lineId) ?? { pax: 0, cap: 0 };
+      entry.pax += bus.passengers.length;
+      entry.cap += cap;
+      liveByLine.set(bus.lineId, entry);
+    }
+
+    for (const line of Object.values(state.lines)) {
+      if (line.isBroken) continue;
+      const perf = state.companies[line.companyId]?.linePerformance[line.id];
+      const live = liveByLine.get(line.id);
+      const liveOcc = live && live.cap > 0 ? (live.pax / live.cap) * 100 : 0;
+      const occ = Math.max(perf?.avgOccupancyPct ?? 0, liveOcc);
+      if (occ > threshold) {
+        const bucket = Math.min(20, Math.floor((occ - threshold) / 5) + 1);
+        parts.push(`L:${line.id}:${bucket}`);
+      }
+    }
+
+    for (const stop of Object.values(state.stops)) {
+      const w = stop.waiting.length;
+      if (w >= 20) {
+        parts.push(`S:${stop.id}:${Math.floor(w / 8)}`);
+      }
+    }
+
+    return parts.join('|');
+  }
 
   getVersion(): number {
     return this.version;
@@ -135,13 +171,23 @@ export class TransitRouter {
     this.edgesByStop.clear();
     this.treeCache.clear();
 
-    const fleetStatsByLine = new Map<string, { count: number; speedSumMps: number }>();
+    const fleetStatsByLine = new Map<
+      string,
+      { count: number; speedSumMps: number; capSum: number; paxSum: number }
+    >();
     for (const bus of Object.values(state.buses)) {
       const spec = BUS_MODELS[bus.modelId];
       const cruiseMps = spec ? (spec.maxSpeedKmh / 3.6) * 0.72 : 9.2;
-      const entry = fleetStatsByLine.get(bus.lineId) ?? { count: 0, speedSumMps: 0 };
+      const entry = fleetStatsByLine.get(bus.lineId) ?? {
+        count: 0,
+        speedSumMps: 0,
+        capSum: 0,
+        paxSum: 0,
+      };
       entry.count += 1;
       entry.speedSumMps += cruiseMps;
+      entry.capSum += spec?.capacity ?? 56;
+      entry.paxSum += bus.passengers.length;
       fleetStatsByLine.set(bus.lineId, entry);
     }
 
@@ -210,6 +256,23 @@ export class TransitRouter {
         Math.min(routingCfg.maxHeadwaySec, cycleSimSec / fleet.count)
       );
       const pureWaitSec = estHeadwaySec * routingCfg.waitHeadwayFraction;
+
+      // Crowding feedback: overloaded lines (>80% occupancy) and overflowing stop queues add real wait time
+      const crowdingCfg = DEMAND_CONFIG.crowding;
+      const avgCap = Math.max(1, fleet.capSum / fleet.count);
+      const perf = state.companies[line.companyId]?.linePerformance[line.id];
+      const liveOccupancyPct = fleet.capSum > 0 ? (fleet.paxSum / fleet.capSum) * 100 : 0;
+      const effectiveOccupancyPct = Math.max(perf?.avgOccupancyPct ?? 0, liveOccupancyPct);
+      let crowdingWaitSec = 0;
+      if (effectiveOccupancyPct > crowdingCfg.occupancyThresholdPct) {
+        const overloadRatio = Math.min(
+          1.0,
+          (effectiveOccupancyPct - crowdingCfg.occupancyThresholdPct) /
+            Math.max(1, 100 - crowdingCfg.occupancyThresholdPct)
+        );
+        crowdingWaitSec = estHeadwaySec * crowdingCfg.fullLoadExtraHeadwayMult * overloadRatio;
+      }
+
       // Symmetric fare utility for line-vs-line competition (excluded from pure totalTravelTimeSec)
       const fareUtilitySec =
         (line.fareCents - DEFAULT_FARE_CENTS) * routingCfg.fareUtilityPerCentSec * fareSensitivityMult;
@@ -220,6 +283,13 @@ export class TransitRouter {
         for (let i = 0; i < n; i++) {
           let accRideSec = 0;
           const fromStopId = legs[i].fromStopId;
+          const waitingAtStop = state.stops[fromStopId]?.waiting.length ?? 0;
+          let queueDenialWaitSec = 0;
+          if (waitingAtStop > avgCap) {
+            const queueExcessRatio = Math.min(2.0, (waitingAtStop - avgCap) / avgCap);
+            queueDenialWaitSec = estHeadwaySec * crowdingCfg.queueDenialMultiplier * queueExcessRatio;
+          }
+          const effectiveWaitSec = pureWaitSec + crowdingWaitSec + queueDenialWaitSec;
           const maxSteps = wrapAround ? n : n - i;
           for (let step = 0; step < maxSteps; step++) {
             const j = (i + step) % n;
@@ -227,7 +297,7 @@ export class TransitRouter {
             const toStopId = legs[j].toStopId;
             if (toStopId === fromStopId) break;
             const rideSec = accRideSec + step * 10;
-            const pureTimeSec = Math.max(25, pureWaitSec + rideSec);
+            const pureTimeSec = Math.max(25, effectiveWaitSec + rideSec);
             const weightSec = Math.max(25, pureTimeSec + fareUtilitySec);
             addEdge(fromStopId, {
               toStopId,
@@ -281,6 +351,7 @@ export class TransitRouter {
     this.dirty = false;
     this.lastAllowInterCompanyTransfers = state.allowInterCompanyTransfers;
     this.lastTrafficBucket = getTrafficTimeBucket(state.simTimeSec);
+    this.lastCrowdingSignature = this.computeCrowdingSignature(state);
   }
 
   private computeTree(
@@ -499,15 +570,18 @@ export class TransitRouter {
   ): TransitRouteDecision[] {
     if (originStopId === destinationStopId) return [];
     const trafficBucket = getTrafficTimeBucket(state.simTimeSec);
+    const crowdingSig = this.computeCrowdingSignature(state);
     if (
       this.dirty ||
       this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers ||
-      this.lastTrafficBucket !== trafficBucket
+      this.lastTrafficBucket !== trafficBucket ||
+      this.lastCrowdingSignature !== crowdingSig
     ) {
       if (
         !this.dirty &&
         (this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers ||
-          this.lastTrafficBucket !== trafficBucket)
+          this.lastTrafficBucket !== trafficBucket ||
+          this.lastCrowdingSignature !== crowdingSig)
       ) {
         this.version += 1;
       }

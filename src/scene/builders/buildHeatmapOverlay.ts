@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import {
   STOP_CATCHMENT_RADIUS_M,
   getEdgeCongestion,
+  normalizeHexColor,
   type BlueprintLineForecast,
   type DemandCellAnalytics,
   type LineDetailedAnalytics,
@@ -387,7 +388,8 @@ export function buildBlueprintPreviewGroup(
   mode: TransitMode,
   roadGraph: RoadGraph | null,
   maxAnisotropy: number,
-  isMobile = false
+  isMobile = false,
+  previewColor?: string
 ): OverlayMeshHandle {
   const group = new THREE.Group();
   const disposables: Array<() => void> = [];
@@ -396,8 +398,9 @@ export function buildBlueprintPreviewGroup(
     return { group, dispose: () => {} };
   }
 
-  const accentHex = mode === 'tram' ? 0xf59e0b : mode === 'trolleybus' ? 0x10b981 : 0x38bdf8;
-  const accentCss = mode === 'tram' ? '#f59e0b' : mode === 'trolleybus' ? '#10b981' : '#38bdf8';
+  const defaultCss = mode === 'tram' ? '#f59e0b' : mode === 'trolleybus' ? '#10b981' : '#38bdf8';
+  const accentCss = normalizeHexColor(previewColor) ?? defaultCss;
+  const accentHex = new THREE.Color(accentCss).getHex();
 
   // 1. Smooth organic cumulative destination-demand heatmap from the planned stops
   if (forecast && forecast.cells.length > 0) {
@@ -599,7 +602,8 @@ export function buildBlueprintPreviewGroup(
     c.width = isBidir ? 148 : 96;
     c.height = 96;
     const ctx = c.getContext('2d')!;
-    ctx.fillStyle = isBidir ? '#10b981' : s.existingStopId ? '#10b981' : accentCss;
+    const badgeFill = isBidir ? '#10b981' : s.existingStopId ? '#10b981' : accentCss;
+    ctx.fillStyle = badgeFill;
     ctx.beginPath();
     if (isBidir) {
       ctx.roundRect(10, 12, 128, 72, 36);
@@ -613,7 +617,9 @@ export function buildBlueprintPreviewGroup(
     ctx.font = '900 36px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#0b1221';
+    const badgeColor = new THREE.Color(badgeFill);
+    const luma = 0.299 * badgeColor.r + 0.587 * badgeColor.g + 0.114 * badgeColor.b;
+    ctx.fillStyle = luma < 0.42 ? '#f8fafc' : '#0b1221';
     ctx.fillText(isBidir ? `${idx + 1} ⇄` : String(idx + 1), c.width * 0.5, 50);
 
     const tex = new THREE.CanvasTexture(c);

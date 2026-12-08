@@ -5,6 +5,7 @@ import {
   TRAM_TRACK_COST_PER_100M_CENTS,
   TRANSIT_MODE_LABELS,
   getDifficultyPreset,
+  normalizeHexColor,
   scaleCapexCents,
   type CompanyState,
   type LineLeg,
@@ -406,6 +407,38 @@ export function recomputeLineGeometry(state: WorldState, line: TransitLineState)
     const a = state.stops[fromStopId];
     const b = state.stops[toStopId];
     if (!a || !b || fromStopId === toStopId) return null;
+    if (a.roadNodeId === b.roadNodeId) {
+      // Opposite-curb turnaround on the same road node (e.g. bidirectional terminal stop pair)
+      const startPt: Vec2 = { x: a.curbX, y: a.curbY };
+      const midPt: Vec2 = { x: a.x, y: a.y };
+      const endPt: Vec2 = { x: b.curbX, y: b.curbY };
+      const d1 = Math.hypot(midPt.x - startPt.x, midPt.y - startPt.y);
+      const d2 = Math.hypot(endPt.x - midPt.x, endPt.y - midPt.y);
+      let polyline: Vec2[];
+      if (d1 > 0.4 && d2 > 0.4) {
+        polyline = [startPt, midPt, endPt];
+      } else if (Math.hypot(endPt.x - startPt.x, endPt.y - startPt.y) > 0.4) {
+        polyline = [startPt, endPt];
+      } else {
+        const dx = Math.cos(a.headingRad) * 2.5;
+        const dy = Math.sin(a.headingRad) * 2.5;
+        polyline = [
+          { x: a.x - dx, y: a.y - dy },
+          { x: b.x + dx, y: b.y + dy },
+        ];
+      }
+      let len = 0;
+      for (let k = 1; k < polyline.length; k++) {
+        len += Math.hypot(polyline[k].x - polyline[k - 1].x, polyline[k].y - polyline[k - 1].y);
+      }
+      return {
+        fromStopId,
+        toStopId,
+        edgeIds: [],
+        polyline,
+        lengthMeters: Math.max(8, len),
+      };
+    }
     const path = findShortestRoadPath(state.roadGraph, a.roadNodeId, b.roadNodeId, {
       startHeadingRad,
       endHeadingRad,
@@ -569,6 +602,10 @@ export function pruneOrRerouteWaitingPassengers(
   }
 
   for (const key of Object.keys(state.reservoirs)) {
+    if (deletedStopId && key === `stop:${deletedStopId}`) {
+      delete state.reservoirs[key];
+      continue;
+    }
     const parts = key.split('>');
     if (
       (deletedStopId && (parts[0] === deletedStopId || parts[1] === deletedStopId)) ||
@@ -776,6 +813,7 @@ export function bootstrapStarterLine(
     }
   }
 
+  const company = state.companies[companyId];
   const lineId = nextId('line');
   const line: TransitLineState = {
     id: lineId,
@@ -783,7 +821,7 @@ export function bootstrapStarterLine(
     mode: 'bus',
     code: 'M1',
     name: 'Линия M1',
-    color: LINE_PALETTE[0],
+    color: normalizeHexColor(company?.color) ?? LINE_PALETTE[0],
     stopIds,
     isLoop,
     fareCents: DEFAULT_FARE_CENTS,
@@ -799,7 +837,6 @@ export function bootstrapStarterLine(
   recomputeLineGeometry(state, line);
   state.lines[lineId] = line;
 
-  const company = state.companies[companyId];
   if (company) {
     company.linePerformance[lineId] = createEmptyLinePerformance(lineId);
   }

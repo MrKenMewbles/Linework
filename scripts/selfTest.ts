@@ -25,6 +25,7 @@ import {
   MIN_FARE_CENTS,
   STOP_BUILD_COST_CENTS,
   STOP_REFUND_RATIO,
+  TIME_CONFIG,
   projectPointToRoadGraph,
   samplePolylineChassisPose,
   sampleUpcomingTurnSeverity,
@@ -54,6 +55,7 @@ import {
   computeOverlayAnalytics,
   computePurposeAffinity,
   computeTransitModeShare,
+  getTimeOfDayDemandMultiplier,
 } from '../src/core/sim/demand';
 import {
   computeLineBusLaneUpgrade,
@@ -75,6 +77,7 @@ import { evaluateCompanyMilestones } from '../src/core/economy/progression';
 import {
   MultiplayerRoomManager,
   sanitizeCityConfig,
+  sanitizeHexColor,
   sanitizePlayerName,
   sanitizeRoomCode,
   validateGameCommand,
@@ -3831,16 +3834,16 @@ test('Live OSM POI contracts generate deterministically, pay rewards + stars, an
   const firstEdge = Object.values(ws.roadGraph.edges).find((e) => e.roadClass !== 'tram')!;
   firstEdge.busLane = true;
 
-  // Advance >30 sim seconds to trigger contract evaluation tick (at speed 3, 0.15 real sec = 10.8 sim sec)
+  // Advance >30 sim seconds to trigger contract evaluation tick (at speed 3, 0.15 real sec = 7.2 sim sec)
   engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
-  for (let i = 0; i < 4; i++) engine.advanceRealTime(0.15);
+  for (let i = 0; i < 5; i++) engine.advanceRealTime(0.15);
 
   assert(
     co.completedContractCount === completedBefore + 2,
     `Expected exactly 2 contracts completed (rush_hour + poi_link), got ${co.completedContractCount}`
   );
-  // Advancing another ~43s without new passengers must NOT re-complete replenished rush_hour
-  for (let i = 0; i < 4; i++) engine.advanceRealTime(0.15);
+  // Advancing another ~36s without new passengers must NOT re-complete replenished rush_hour
+  for (let i = 0; i < 5; i++) engine.advanceRealTime(0.15);
   assert(
     co.completedContractCount === completedBefore + 2,
     `Replenished contracts must not auto-complete immediately, got ${co.completedContractCount}`
@@ -3850,7 +3853,7 @@ test('Live OSM POI contracts generate deterministically, pay rewards + stars, an
   assert(co.cashCents > cashBefore, 'Contract completion must pay out cash reward');
   // Advance past the 12h contract replenish cooldown so completed slots respawn back to 3
   ws.simTimeSec += 12 * 3600 + 60;
-  for (let i = 0; i < 4; i++) engine.advanceRealTime(0.15);
+  for (let i = 0; i < 5; i++) engine.advanceRealTime(0.15);
   assert(co.contracts.length === 3, 'Active contracts must replenish back to 3 after 12h cooldown');
 
   // Verify save/load round-trip preserves contracts, contractBonusStars, crisisGrantUsed, and busLaneEdgeIds
@@ -4829,6 +4832,718 @@ test('Centralized balance: short stub & broken line lose money, network effect b
     assert(buyElectric.ok, `Sandbox must allow buying 3★ electric bus at 1★ with 0 cash: ${buyElectric.reason}`);
     assert(sbEngine.getHudSnapshot().difficulty === 'sandbox', 'HUD snapshot must expose sandbox difficulty');
   }
+});
+
+// ---------------------------------------------------------------------------
+// 49. Dense European City (Prague-like), Transparent Time, 3 km Loop, Crowding & Tram vs Articulated
+// ---------------------------------------------------------------------------
+function makeDenseEuropeanCityTile(): NormalizedTileData {
+  const roads: NormalizedTileData['roads'] = [];
+  const xs = [-420, -210, 0, 210, 420];
+  const ys = [-420, -210, 0, 210, 420];
+  let rSeq = 1;
+
+  for (let yi = 0; yi < ys.length; yi++) {
+    const y = ys[yi];
+    for (let xi = 0; xi < xs.length - 1; xi++) {
+      roads.push({
+        id: `dr_h_${rSeq++}`,
+        roadClass: y === 0 ? 'primary' : 'secondary',
+        widthMeters: y === 0 ? 12 : 9.5,
+        speedKmh: y === 0 ? 50 : 40,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 0,
+        name: `Národní ${yi + 1}`,
+        tramTrack: y === 0,
+        points: [
+          { x: xs[xi], y },
+          { x: (xs[xi] + xs[xi + 1]) * 0.5, y },
+          { x: xs[xi + 1], y },
+        ],
+      });
+    }
+  }
+  for (let xi = 0; xi < xs.length; xi++) {
+    const x = xs[xi];
+    for (let yi = 0; yi < ys.length - 1; yi++) {
+      roads.push({
+        id: `dr_v_${rSeq++}`,
+        roadClass: x === 0 ? 'primary' : 'secondary',
+        widthMeters: x === 0 ? 12 : 9.5,
+        speedKmh: x === 0 ? 50 : 40,
+        oneWay: 'both',
+        busAccess: true,
+        layer: 0,
+        name: `Václavská ${xi + 1}`,
+        tramTrack: x === 0,
+        points: [
+          { x, y: ys[yi] },
+          { x, y: (ys[yi] + ys[yi + 1]) * 0.5 },
+          { x, y: ys[yi + 1] },
+        ],
+      });
+    }
+  }
+
+  const buildings: NormalizedTileData['buildings'] = [];
+  const pois: NormalizedTileData['pois'] = [];
+  let bSeq = 1;
+  let pSeq = 1;
+  const bKinds: Array<'residential' | 'commercial' | 'generic' | 'civic'> = [
+    'generic',
+    'residential',
+    'commercial',
+    'generic',
+    'residential',
+    'commercial',
+    'generic',
+    'residential',
+    'civic',
+    'commercial',
+  ];
+  const poiKinds: Array<{ kind: NormalizedTileData['pois'][number]['kind']; weight: number }> = [
+    { kind: 'shop', weight: 2.2 },
+    { kind: 'food', weight: 1.8 },
+    { kind: 'office', weight: 2.6 },
+    { kind: 'culture', weight: 2.4 },
+    { kind: 'hotel', weight: 2.1 },
+    { kind: 'shop', weight: 1.9 },
+    { kind: 'food', weight: 1.7 },
+    { kind: 'station', weight: 3.4 },
+  ];
+
+  // 16 urban blocks x 10 multi-story buildings = 160 buildings, x 8 POIs = 128 POIs
+  for (let xi = 0; xi < xs.length - 1; xi++) {
+    for (let yi = 0; yi < ys.length - 1; yi++) {
+      const bx0 = xs[xi] + 22;
+      const by0 = ys[yi] + 22;
+      const span = 166;
+      for (let bi = 0; bi < 10; bi++) {
+        const col = bi % 5;
+        const row = Math.floor(bi / 5);
+        const cx = bx0 + 18 + col * (span / 5);
+        const cy = by0 + 28 + row * 95;
+        const halfW = 14;
+        const halfH = 22;
+        const kind = bKinds[(xi + yi + bi) % bKinds.length];
+        const heightMeters = 17 + ((xi * 3 + yi * 5 + bi) % 3) * 3.4; // 5-7 floors
+        buildings.push({
+          id: `db_${bSeq++}`,
+          kind,
+          heightMeters,
+          points: [
+            { x: cx - halfW, y: cy - halfH },
+            { x: cx + halfW, y: cy - halfH },
+            { x: cx + halfW, y: cy + halfH },
+            { x: cx - halfW, y: cy + halfH },
+          ],
+        });
+      }
+      for (let pi = 0; pi < 8; pi++) {
+        const spec = poiKinds[(xi + yi + pi) % poiKinds.length];
+        pois.push({
+          id: `dp_${pSeq++}`,
+          name: `Praha Venue ${xi}-${yi}-${pi}`,
+          kind: spec.kind,
+          x: bx0 + 15 + (pi % 4) * 44,
+          y: by0 + 30 + Math.floor(pi / 4) * 90,
+          weight: spec.weight,
+        });
+      }
+    }
+  }
+
+  return {
+    tileId: { z: 14, x: 8848, y: 5545 },
+    tileKey: '14/8848/5545',
+    originLat: 50.0875,
+    originLon: 14.4213,
+    boundsMeters: { minX: -520, maxX: 520, minY: -520, maxY: 520 },
+    source: 'fallback',
+    roads,
+    buildings,
+    landcover: [],
+    pois,
+    streetLabels: [],
+    densityFactor: 1.45,
+  };
+}
+
+test('Dense European city balance, transparent time & 3km loop, crowding penalties, and Articulated vs Tram T3 roles', () => {
+  // 1) Transparent TIME_CONFIG & normalized 24h time curve
+  assert(TIME_CONFIG.gameDayRealMinutesAt1x === 90, `Expected 90 real min/day at 1x, got ${TIME_CONFIG.gameDayRealMinutesAt1x}`);
+  assert(Math.abs(TIME_CONFIG.simSecondsPerRealSec - 16) < 0.01, `Expected simSecondsPerRealSec=16, got ${TIME_CONFIG.simSecondsPerRealSec}`);
+  assert(Math.abs(TIME_CONFIG.busPhysicalTimeScale - 0.35) < 0.005, `Expected busPhysicalTimeScale=0.35, got ${TIME_CONFIG.busPhysicalTimeScale}`);
+  assert(Math.abs(TIME_CONFIG.busDwellTimeScale - 0.375) < 0.005, `Expected busDwellTimeScale=0.375, got ${TIME_CONFIG.busDwellTimeScale}`);
+  assert(
+    JSON.stringify(TIME_CONFIG.allowedSpeeds) === JSON.stringify([0, 1, 2, 3]),
+    `Expected allowedSpeeds [0,1,2,3], got ${JSON.stringify(TIME_CONFIG.allowedSpeeds)}`
+  );
+
+  let curveSum = 0;
+  const curveSamples = 288;
+  for (let i = 0; i < curveSamples; i++) {
+    curveSum += getTimeOfDayDemandMultiplier((i / curveSamples) * 86400).total;
+  }
+  const curveMean = curveSum / curveSamples;
+  assert(
+    Math.abs(curveMean - 1.0) <= 0.01,
+    `24h time-of-day demand curve mean must be 1.0 ± 0.01, got ${curveMean.toFixed(4)}`
+  );
+
+  // 2) Role differentiation: Articulated Bus vs Tram T3
+  assert(BUS_MODELS.articulated.capacity === 95, `Expected articulated capacity 95, got ${BUS_MODELS.articulated.capacity}`);
+  assert(BUS_MODELS.articulated.unlockStars === 2, `Expected articulated unlockStars 2, got ${BUS_MODELS.articulated.unlockStars}`);
+  assert(BUS_MODELS.tram_classic.capacity === 150, `Expected tram_classic capacity 150, got ${BUS_MODELS.tram_classic.capacity}`);
+  const articUpkeepPerSeat = BUS_MODELS.articulated.dailyUpkeepCents / BUS_MODELS.articulated.capacity;
+  const tramUpkeepPerSeat = BUS_MODELS.tram_classic.dailyUpkeepCents / BUS_MODELS.tram_classic.capacity;
+  assert(
+    tramUpkeepPerSeat < articUpkeepPerSeat * 0.75,
+    `Tram T3 OPEX/seat (€${(tramUpkeepPerSeat / 100).toFixed(2)}) must be substantially lower than Articulated (€${(articUpkeepPerSeat / 100).toFixed(2)})`
+  );
+
+  const buildStop = (engine: CoreEngine, x: number, y: number, name: string, stopKind: 'bus' | 'tram' = 'bus'): string => {
+    const ws = engine.getState();
+    const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 80, stopKind === 'tram');
+    assert(proj !== null, `Dense city projection failed at (${x},${y})`);
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      name,
+      stopKind,
+      edgeId: proj!.edgeId,
+      distAlongEdge: proj!.distAlongEdge,
+      snapX: proj!.snapX,
+      snapY: proj!.snapY,
+    });
+    assert(res.ok && res.createdId, `Dense city stop failed: ${res.reason}`);
+    return res.createdId!;
+  };
+
+  // 3) Dense Prague-like city on very_hard: starter 1-bus line revenue / OPEX <= 2.4
+  {
+    const tile = makeDenseEuropeanCityTile();
+    assert(tile.buildings.length >= 150 && tile.pois.length >= 120, 'Dense city tile must have >=150 buildings and >=120 POIs');
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'very_hard' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 5_000_000;
+
+    const sIds = [
+      buildStop(engine, -360, 0, 'Smíchov'),
+      buildStop(engine, -120, 0, 'Národní'),
+      buildStop(engine, 120, 0, 'Můstek'),
+      buildStop(engine, 360, 0, 'Florenc'),
+    ];
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    const setRes = engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: sIds });
+    assert(setRes.ok, `Dense Prague SET_LINE_STOPS failed: ${setRes.reason}`);
+    const buyRes = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+    assert(buyRes.ok, `Dense Prague BUY_BUS failed: ${buyRes.reason}`);
+
+    engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
+    let prevDay = ws.day;
+    let daysDone = 0;
+    const ratios: number[] = [];
+    let lastPax = 0;
+    let lastRev = 0;
+    let lastCost = 0;
+    while (daysDone < 3) {
+      ws.activeEvents = [];
+      engine.advanceRealTime(0.15);
+      if (ws.day > prevDay) {
+        prevDay = ws.day;
+        daysDone += 1;
+        const perf = co.linePerformance[lineId];
+        if (perf && perf.lastDayCostCents > 0) {
+          ratios.push(perf.lastDayRevenueCents / perf.lastDayCostCents);
+          lastPax = perf.lastDayBoardings;
+          lastRev = perf.lastDayRevenueCents;
+          lastCost = perf.lastDayCostCents;
+        }
+      }
+    }
+    const fullDayRatios = ratios.slice(1);
+    const avgRatio = fullDayRatios.reduce((s, r) => s + r, 0) / fullDayRatios.length;
+    console.log(
+      `        [Dense Prague very_hard 1-bus] pax=${lastPax}/d, rev=€${(lastRev / 100).toFixed(0)}, opex=€${(lastCost / 100).toFixed(0)}, rev/opex=${avgRatio.toFixed(2)}`
+    );
+    assert(
+      avgRatio <= 2.4,
+      `Dense European city on very_hard must not exploit revenue/OPEX (> 2.4), got ${avgRatio.toFixed(2)}`
+    );
+  }
+
+  // 4) ~3 km loop takes < 25 in-game minutes on clock
+  {
+    const tile = makeDenseEuropeanCityTile();
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 5_000_000;
+
+    // 4-stop mid-block loop around [-420..420] x [-420..210]: ~2940m (~3 km)
+    const loopStops = [
+      buildStop(engine, -420, -105, 'Loop-1'),
+      buildStop(engine, 105, -420, 'Loop-2'),
+      buildStop(engine, 420, 105, 'Loop-3'),
+      buildStop(engine, -105, 210, 'Loop-4'),
+    ];
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    const loopSetRes = engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: loopStops, isLoop: true });
+    assert(loopSetRes.ok, `3km loop SET_LINE_STOPS failed: ${loopSetRes.reason}`);
+    const loopBuyRes = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+    assert(loopBuyRes.ok && loopBuyRes.createdId, `3km loop BUY_BUS failed: ${loopBuyRes.reason}`);
+    const busId = loopBuyRes.createdId!;
+    const line = ws.lines[lineId];
+    assert(line.isLoop && line.totalLengthMeters >= 2400 && line.totalLengthMeters <= 3600, `Expected ~3 km loop, got ${line.totalLengthMeters.toFixed(0)}m`);
+
+    // Measure 1 complete lap after bus leaves stop 0 on leg 0
+    engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 1 });
+    ws.simTimeSec = 11 * 3600; // Off-peak 11:00 for clean nominal lap timing
+    const bus = ws.buses[busId];
+    let lapStartSimSec = -1;
+    let sawMidLoop = false;
+    let lapEndSimSec = -1;
+    for (let tick = 0; tick < 8000; tick++) {
+      ws.activeEvents = [];
+      engine.advanceRealTime(0.15);
+      if (lapStartSimSec < 0 && bus.legIndex === 0 && bus.distanceOnLeg > 5) {
+        lapStartSimSec = ws.simTimeSec;
+      } else if (lapStartSimSec >= 0 && bus.legIndex >= 2) {
+        sawMidLoop = true;
+      } else if (sawMidLoop && bus.legIndex === 0) {
+        lapEndSimSec = ws.simTimeSec;
+        break;
+      }
+    }
+    assert(lapStartSimSec >= 0 && lapEndSimSec > lapStartSimSec, 'Bus failed to complete a 3 km loop');
+    const lapMinutes = (lapEndSimSec - lapStartSimSec) / 60;
+    console.log(
+      `        [3km Loop Clock Test] length=${Math.round(line.totalLengthMeters)}m, lapTime=${lapMinutes.toFixed(1)} sim-min`
+    );
+    assert(
+      lapMinutes > 4 && lapMinutes < 25,
+      `~3 km loop must complete in < 25 in-game minutes, got ${lapMinutes.toFixed(1)} min`
+    );
+
+    // 5) Crowding & queue-denial penalties in TransitRouter
+    const router = new TransitRouter();
+    const baseRoute = router.findRoute(ws, loopStops[0], loopStops[2]);
+    assert(baseRoute !== null && baseRoute.reachable, 'Base route must be reachable');
+
+    // Set avgOccupancyPct = 100 without manual invalidate() to test automatic crowding invalidation
+    co.linePerformance[lineId] = {
+      lineId,
+      todayBoardings: 100,
+      todayAbandoned: 0,
+      todayRevenueCents: 18000,
+      todayCostCents: 10000,
+      lastDayBoardings: 100,
+      lastDayRevenueCents: 18000,
+      lastDayCostCents: 10000,
+      avgOccupancyPct: 100,
+      headwayMin: 12,
+    };
+    const crowdedRoute = router.findRoute(ws, loopStops[0], loopStops[2]);
+    assert(crowdedRoute !== null && crowdedRoute.reachable, 'Crowded route must still be reachable');
+    assert(
+      crowdedRoute!.generalizedCostSec > baseRoute!.generalizedCostSec * 1.15,
+      `100% occupancy must substantially raise generalizedCostSec (${baseRoute!.generalizedCostSec.toFixed(0)}s -> ${crowdedRoute!.generalizedCostSec.toFixed(0)}s)`
+    );
+
+    // Add stop queue exceeding vehicle capacity (80 waiting > 55 diesel capacity)
+    const originStop = ws.stops[loopStops[0]];
+    for (let i = 0; i < 80; i++) {
+      originStop.waiting.push({
+        id: `crowd_pax_${i}`,
+        originStopId: loopStops[0],
+        destinationStopId: loopStops[2],
+        nextLineId: lineId,
+        nextAlighStopId: loopStops[2],
+        waitTimeSec: 0,
+        maxPatienceSec: 1800,
+        fareCents: 180,
+        isTransfer: false,
+      });
+    }
+    const queueRoute = router.findRoute(ws, loopStops[0], loopStops[2]);
+    assert(queueRoute !== null && queueRoute.reachable, 'Queue-crowded route must be reachable');
+    assert(
+      queueRoute!.generalizedCostSec > crowdedRoute!.generalizedCostSec,
+      `Overflowing stop queue (>capacity) must further raise generalizedCostSec (${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> ${queueRoute!.generalizedCostSec.toFixed(0)}s)`
+    );
+    console.log(
+      `        [Crowding Feedback] base=${baseRoute!.generalizedCostSec.toFixed(0)}s -> occ100%=${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> queue80=${queueRoute!.generalizedCostSec.toFixed(0)}s`
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 50. Custom Arbitrary RGB/HEX Colors for Lines & Companies (Core + Server Validation)
+// ---------------------------------------------------------------------------
+test('Custom HEX colors work for starter network, BUILD_PLANNED_LINE, SET_LINE_COLOR, SET_COMPANY_COLOR, and strict server validation', () => {
+  const tile = makeSyntheticCityTile();
+  const customCity: CityConfig = {
+    ...TEST_CITY,
+    playerName: 'МетроПлюс',
+    playerColor: '#00A562',
+  };
+  const engine = new CoreEngine(customCity, [tile], 'company-1', true);
+  const ws = engine.getState();
+
+  // 1) Starter company & starter line M1 inherit normalized city.playerColor
+  assert(
+    ws.companies['company-1'].color === '#00a562',
+    `Expected starter company color #00a562, got ${ws.companies['company-1'].color}`
+  );
+  assert(
+    ws.companies['company-1'].name === 'МетроПлюс',
+    `Expected starter company name МетроПлюс, got ${ws.companies['company-1'].name}`
+  );
+  const starterLines = Object.values(ws.lines).filter((l) => l.companyId === 'company-1');
+  assert(starterLines.length >= 1, 'Expected starter line M1 to exist');
+  assert(
+    starterLines[0].color === '#00a562',
+    `Expected starter line M1 to inherit company color #00a562, got ${starterLines[0].color}`
+  );
+
+  // 2) BUILD_PLANNED_LINE persists exact custom HEX color
+  const pA = projectPointToRoadGraph(ws.roadGraph, -260, 0, 60, false)!;
+  const pB = projectPointToRoadGraph(ws.roadGraph, 260, 0, 60, false)!;
+  const plannedStops: PlannedStopDraft[] = [
+    {
+      tempId: 'c1',
+      stopKind: 'bus',
+      edgeId: pA.edgeId,
+      distAlongEdge: pA.distAlongEdge,
+      snapX: pA.snapX,
+      snapY: pA.snapY,
+      curbX: pA.snapX,
+      curbY: pA.snapY + 3,
+      headingRad: 0,
+      label: 'Запад',
+    },
+    {
+      tempId: 'c2',
+      stopKind: 'bus',
+      edgeId: pB.edgeId,
+      distAlongEdge: pB.distAlongEdge,
+      snapX: pB.snapX,
+      snapY: pB.snapY,
+      curbX: pB.snapX,
+      curbY: pB.snapY + 3,
+      headingRad: 0,
+      label: 'Восток',
+    },
+  ];
+  const buildRes = engine.dispatch({
+    type: 'BUILD_PLANNED_LINE',
+    companyId: 'company-1',
+    mode: 'bus',
+    isLoop: false,
+    stops: plannedStops,
+    color: '#9B2242',
+  });
+  assert(buildRes.ok && buildRes.createdId, `BUILD_PLANNED_LINE failed: ${buildRes.reason}`);
+  const customLineId = buildRes.createdId!;
+  assert(
+    ws.lines[customLineId].color === '#9b2242',
+    `Expected planned line color #9b2242, got ${ws.lines[customLineId].color}`
+  );
+
+  // 3) SET_LINE_COLOR & SET_COMPANY_COLOR succeed for owner, reject invalid colors & cross-company hijack
+  const setLineOk = engine.dispatch({
+    type: 'SET_LINE_COLOR',
+    companyId: 'company-1',
+    lineId: customLineId,
+    color: '#FF55AA',
+  });
+  assert(setLineOk.ok, `SET_LINE_COLOR should succeed: ${setLineOk.reason}`);
+  assert(
+    ws.lines[customLineId].color === '#ff55aa',
+    `Expected normalized line color #ff55aa, got ${ws.lines[customLineId].color}`
+  );
+
+  const setCompOk = engine.dispatch({
+    type: 'SET_COMPANY_COLOR',
+    companyId: 'company-1',
+    color: '#1234AB',
+  });
+  assert(setCompOk.ok, `SET_COMPANY_COLOR should succeed: ${setCompOk.reason}`);
+  assert(
+    engine.getHudSnapshot('company-1').companyColor === '#1234ab',
+    `Expected HUD companyColor #1234ab, got ${engine.getHudSnapshot('company-1').companyColor}`
+  );
+
+  const badColors = ['red', '#123', '#zzzzzz', '#123456;background:url(x)', '', 'rgb(1,2,3)'];
+  for (const bad of badColors) {
+    const rLine = engine.dispatch({
+      type: 'SET_LINE_COLOR',
+      companyId: 'company-1',
+      lineId: customLineId,
+      color: bad,
+    });
+    assert(!rLine.ok, `SET_LINE_COLOR must reject invalid color "${bad}"`);
+    const rComp = engine.dispatch({
+      type: 'SET_COMPANY_COLOR',
+      companyId: 'company-1',
+      color: bad,
+    });
+    assert(!rComp.ok, `SET_COMPANY_COLOR must reject invalid color "${bad}"`);
+  }
+
+  engine.addCompany('company-2', 'Соперник', '#f97316', false);
+  const hijack = engine.dispatch({
+    type: 'SET_LINE_COLOR',
+    companyId: 'company-2',
+    lineId: customLineId,
+    color: '#00ff00',
+  });
+  assert(!hijack.ok, 'SET_LINE_COLOR must reject cross-company recolor attempt');
+  assert(
+    ws.lines[customLineId].color === '#ff55aa',
+    'Line color must remain unchanged after rejected cross-company attempt'
+  );
+
+  // 4) Server sanitizeHexColor, sanitizeCityConfig, and validateGameCommand
+  assert(sanitizeHexColor('#00A562') === '#00a562', 'sanitizeHexColor normalizes valid hex');
+  assert(sanitizeHexColor('javascript:alert(1)') === null, 'sanitizeHexColor rejects injection');
+  assert(sanitizeHexColor('#12345') === null, 'sanitizeHexColor rejects short hex');
+
+  const cleanCityValid = sanitizeCityConfig({ ...TEST_CITY, playerColor: '#ABCDEF' });
+  assert(cleanCityValid?.playerColor === '#abcdef', 'sanitizeCityConfig preserves valid playerColor');
+  const cleanCityBad = sanitizeCityConfig({ ...TEST_CITY, playerColor: 'red;color:blue' });
+  assert(cleanCityBad?.playerColor === undefined, 'sanitizeCityConfig strips invalid playerColor');
+
+  const vLineOk = validateGameCommand(
+    { type: 'SET_LINE_COLOR', companyId: 'spoofed', lineId: customLineId, color: '#00A562' },
+    'company-1'
+  );
+  assert(
+    vLineOk.ok &&
+      vLineOk.command.type === 'SET_LINE_COLOR' &&
+      vLineOk.command.companyId === 'company-1' &&
+      vLineOk.command.color === '#00a562',
+    'validateGameCommand accepts valid SET_LINE_COLOR and enforces session companyId'
+  );
+
+  const vCompOk = validateGameCommand(
+    { type: 'SET_COMPANY_COLOR', companyId: 'spoofed', color: '#E11D48' },
+    'company-1'
+  );
+  assert(
+    vCompOk.ok &&
+      vCompOk.command.type === 'SET_COMPANY_COLOR' &&
+      vCompOk.command.companyId === 'company-1' &&
+      vCompOk.command.color === '#e11d48',
+    'validateGameCommand accepts valid SET_COMPANY_COLOR'
+  );
+
+  const vPlanOk = validateGameCommand(
+    {
+      type: 'BUILD_PLANNED_LINE',
+      companyId: 'company-1',
+      mode: 'bus',
+      isLoop: false,
+      stops: plannedStops,
+      color: '#00A562',
+    },
+    'company-1'
+  );
+  assert(
+    vPlanOk.ok &&
+      vPlanOk.command.type === 'BUILD_PLANNED_LINE' &&
+      vPlanOk.command.color === '#00a562',
+    'validateGameCommand preserves valid color on BUILD_PLANNED_LINE'
+  );
+
+  for (const bad of badColors) {
+    assert(
+      !validateGameCommand({ type: 'SET_LINE_COLOR', lineId: customLineId, color: bad }, 'company-1').ok,
+      `validateGameCommand must reject bad SET_LINE_COLOR "${bad}"`
+    );
+    assert(
+      !validateGameCommand({ type: 'SET_COMPANY_COLOR', color: bad }, 'company-1').ok,
+      `validateGameCommand must reject bad SET_COMPANY_COLOR "${bad}"`
+    );
+    assert(
+      !validateGameCommand(
+        {
+          type: 'BUILD_PLANNED_LINE',
+          mode: 'bus',
+          isLoop: false,
+          stops: plannedStops,
+          color: bad,
+        },
+        'company-1'
+      ).ok,
+      `validateGameCommand must reject bad BUILD_PLANNED_LINE color "${bad}"`
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 51. Regression: Prompt Per-Stop Passenger Spawning & Bidirectional Terminal Stops
+// ---------------------------------------------------------------------------
+test('Multi-stop lines spawn passengers promptly via per-stop reservoirs and bidirectional terminal stops stay valid', () => {
+  const tile = makeDenseEuropeanCityTile();
+
+  // 1) Multi-stop (6 stops, 30 OD pairs) line must spawn passengers promptly at 1x speed
+  //    instead of starving for minutes behind 30 cold-start zero-initialized OD reservoirs.
+  const runMultiStop = () => {
+    const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const coords = [
+      { x: -360, y: -210 },
+      { x: -120, y: -210 },
+      { x: 120, y: -210 },
+      { x: 360, y: 0 },
+      { x: 120, y: 210 },
+      { x: -360, y: 210 },
+    ];
+    const stopIds = coords.map((c, idx) => {
+      const p = projectPointToRoadGraph(ws.roadGraph, c.x, c.y, 80, false)!;
+      assert(p !== null && p.isValidStopSpot, `Valid stop spot #${idx}`);
+      const r = engine.dispatch({
+        type: 'BUILD_STOP',
+        companyId: 'company-1',
+        edgeId: p.edgeId,
+        distAlongEdge: p.distAlongEdge,
+        snapX: p.snapX,
+        snapY: p.snapY,
+        name: `Multi-${idx}`,
+      });
+      assert(r.ok && Boolean(r.createdId), `BUILD_STOP Multi-${idx} failed`);
+      return r.createdId!;
+    });
+
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    assert(
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId,
+        stopIds,
+        isLoop: false,
+      }).ok,
+      '6-stop line configured'
+    );
+    assert(
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId }).ok,
+      'Bus purchased for 6-stop line'
+    );
+
+    let firstPaxRealSec = Infinity;
+    for (let tick = 1; tick <= 600; tick++) {
+      engine.advanceRealTime(0.05); // 30 real seconds at 1x speed
+      const snap = engine.getHudSnapshot('company-1');
+      if (firstPaxRealSec === Infinity && (snap.totalWaiting > 0 || snap.totalPassengersCarried > 0)) {
+        firstPaxRealSec = tick * 0.05;
+      }
+    }
+    const snap = engine.getHudSnapshot('company-1');
+    const resKeys = Object.keys(ws.reservoirs);
+    return {
+      firstPaxRealSec,
+      totalWaiting: snap.totalWaiting,
+      totalCarried: snap.totalPassengersCarried,
+      resKeys,
+      stopIds,
+      engine,
+      ws,
+    };
+  };
+
+  const runA = runMultiStop();
+  const runB = runMultiStop();
+  assert(
+    runA.firstPaxRealSec <= 25,
+    `Expected first passenger on 6-stop line within 25 real sec at 1x, got ${runA.firstPaxRealSec}s`
+  );
+  assert(
+    runA.totalWaiting + runA.totalCarried >= 2,
+    `Expected >= 2 passengers spawned within 30 real sec, got ${runA.totalWaiting + runA.totalCarried}`
+  );
+  assert(
+    runA.resKeys.length <= runA.stopIds.length && runA.resKeys.every((k) => k.startsWith('stop:')),
+    `Expected O(stops) per-stop reservoirs, got ${runA.resKeys.length} keys`
+  );
+  assert(
+    runA.firstPaxRealSec === runB.firstPaxRealSec &&
+      runA.totalWaiting === runB.totalWaiting &&
+      runA.totalCarried === runB.totalCarried,
+    'Per-stop reservoir weighted sampling must remain bit-for-bit deterministic for identical seeds'
+  );
+
+  // Removing a stop must prune its `stop:<id>` reservoir
+  const removedStopId = runA.stopIds[0];
+  assert(
+    runA.engine.dispatch({ type: 'REMOVE_STOP', companyId: 'company-1', stopId: removedStopId }).ok,
+    'REMOVE_STOP succeeds'
+  );
+  assert(
+    runA.ws.reservoirs[`stop:${removedStopId}`] === undefined,
+    'REMOVE_STOP must prune per-stop reservoir key'
+  );
+
+  // 2) BUILD_PLANNED_LINE with bidirectional=true on ALL stops (including terminals) must NOT be broken
+  const engine2 = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws2 = engine2.getState();
+  const bidirCoords = [
+    { x: -360, y: 0, label: 'West Term' },
+    { x: -120, y: 0, label: 'Mid' },
+    { x: 360, y: 0, label: 'East Term' },
+  ];
+  const bidirDrafts: PlannedStopDraft[] = bidirCoords.map((c, idx) => {
+    const p = projectPointToRoadGraph(ws2.roadGraph, c.x, c.y, 80, false)!;
+    assert(p !== null && p.isValidStopSpot && !p.isOneWay, `Valid two-way spot for ${c.label}`);
+    return {
+      tempId: `bd_${idx}`,
+      stopKind: 'bus',
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      curbX: p.curbX,
+      curbY: p.curbY,
+      headingRad: p.headingRad,
+      bidirectional: true,
+      isOneWay: p.isOneWay,
+      oppositeCurbX: p.oppositeCurbX,
+      oppositeCurbY: p.oppositeCurbY,
+      oppositeHeadingRad: p.oppositeHeadingRad,
+      label: c.label,
+    };
+  });
+
+  const buildRes = engine2.dispatch({
+    type: 'BUILD_PLANNED_LINE',
+    companyId: 'company-1',
+    mode: 'bus',
+    isLoop: false,
+    stops: bidirDrafts,
+  });
+  assert(buildRes.ok && Boolean(buildRes.createdId), `Bidirectional BUILD_PLANNED_LINE failed: ${buildRes.reason}`);
+  const bidirLine = ws2.lines[buildRes.createdId!];
+  assert(
+    !bidirLine.isBroken && bidirLine.issues.length === 0,
+    `Bidirectional terminal stops must NOT break line: ${JSON.stringify(bidirLine.issues)}`
+  );
+  assert(
+    engine2.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: bidirLine.id }).ok,
+    'Buy bus on bidirectional terminal line'
+  );
+
+  for (let tick = 0; tick < 2400; tick++) {
+    engine2.advanceRealTime(0.05); // 2 real min at 1x
+  }
+  const snap2 = engine2.getHudSnapshot('company-1');
+  assert(
+    snap2.totalPassengersCarried > 0 && snap2.todayLedger.fareRevenueCents > 0,
+    `Bidirectional terminal line must spawn, board, and carry passengers (carried=${snap2.totalPassengersCarried}, waiting=${snap2.totalWaiting})`
+  );
 });
 
 runAsyncTests().then(() => {

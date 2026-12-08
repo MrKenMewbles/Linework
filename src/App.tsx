@@ -83,8 +83,12 @@ export default function App() {
           hasSavedGame={hasSavedGame}
           initialRoomCode={initialRoomCode}
           onStartCity={(city) => void startNewCity(city)}
-          onCreateRoom={(city, playerName) => void createMultiplayerRoom(city, playerName)}
-          onJoinRoom={(roomCode, playerName) => void joinMultiplayerRoom(roomCode, playerName)}
+          onCreateRoom={(city, playerName, playerColor) =>
+            void createMultiplayerRoom(city, playerName, playerColor)
+          }
+          onJoinRoom={(roomCode, playerName, playerColor) =>
+            void joinMultiplayerRoom(roomCode, playerName, playerColor)
+          }
           onContinueSave={() => void loadFromLocalStorage()}
           onImportSave={(file) => void actions.importSaveFile(file)}
           onOpenArchitecture={() => setArchOpen(true)}

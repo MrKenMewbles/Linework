@@ -1,6 +1,8 @@
 import { useCallback, useRef, useState } from 'react';
 import {
+  LINE_PALETTE,
   computeNodeLanePlacement,
+  normalizeHexColor,
   type BlueprintLineForecast,
   type CommandResult,
   type GameCommand,
@@ -15,6 +17,7 @@ import type { SoundEngine } from '../../audio/SoundEngine';
 export interface BlueprintPlanState {
   active: boolean;
   mode: TransitMode;
+  color: string;
   isLoop: boolean;
   stops: PlannedStopDraft[];
   redoStack: PlannedStopDraft[];
@@ -30,11 +33,23 @@ type CommandPayload = GameCommand extends infer C
 const EMPTY_PLAN: BlueprintPlanState = {
   active: false,
   mode: 'bus',
+  color: LINE_PALETTE[0],
   isLoop: false,
   stops: [],
   redoStack: [],
   forecast: null,
 };
+
+function pickUnusedPlanColor(transport: IGameTransport | null): string {
+  if (!transport) return LINE_PALETTE[0];
+  const ws = transport.getWorldState();
+  const used = new Set(Object.values(ws.lines).map((l) => l.color.toLowerCase()));
+  for (const c of LINE_PALETTE) {
+    if (!used.has(c.toLowerCase())) return c;
+  }
+  const ownCount = Object.values(ws.lines).filter((l) => l.companyId === transport.companyId).length;
+  return LINE_PALETTE[ownCount % LINE_PALETTE.length];
+}
 
 interface UseBlueprintPlannerDeps {
   transportRef: React.MutableRefObject<IGameTransport | null>;
@@ -71,16 +86,21 @@ export function useBlueprintPlanner({
   const prevOverlayBeforePlanRef = useRef<OverlayMapMode>('none');
 
   const syncBlueprintToScene = useCallback(
-    (stops: PlannedStopDraft[], mode: TransitMode, isLoop: boolean): BlueprintLineForecast | null => {
+    (
+      stops: PlannedStopDraft[],
+      mode: TransitMode,
+      isLoop: boolean,
+      color: string
+    ): BlueprintLineForecast | null => {
       const transport = transportRef.current;
       const scene = sceneRef.current;
       if (!transport || !scene) return null;
       if (stops.length === 0) {
-        scene.setBlueprintPreview([], null, mode);
+        scene.setBlueprintPreview([], null, mode, color);
         return null;
       }
       const forecast = transport.getBlueprintForecast(stops, mode, isLoop);
-      scene.setBlueprintPreview(stops, forecast, mode);
+      scene.setBlueprintPreview(stops, forecast, mode, color);
       return forecast;
     },
     [sceneRef, transportRef]
@@ -92,6 +112,7 @@ export function useBlueprintPlanner({
       const cleared: BlueprintPlanState = {
         active: false,
         mode: planRef.current.mode,
+        color: planRef.current.color,
         isLoop: false,
         stops: [],
         redoStack: [],
@@ -99,7 +120,7 @@ export function useBlueprintPlanner({
       };
       planRef.current = cleared;
       setPlan(cleared);
-      sceneRef.current?.setBlueprintPreview([], null, cleared.mode);
+      sceneRef.current?.setBlueprintPreview([], null, cleared.mode, cleared.color);
       if (toolRef.current === 'plan_line') {
         toolRef.current = 'inspect';
         setToolState('inspect');
@@ -121,9 +142,11 @@ export function useBlueprintPlanner({
       applyOverlayMode('potential');
       clearSelectionsForPlanning();
 
+      const initialColor = pickUnusedPlanColor(transportRef.current);
       const next: BlueprintPlanState = {
         active: true,
         mode,
+        color: initialColor,
         isLoop: false,
         stops: [],
         redoStack: [],
@@ -131,7 +154,7 @@ export function useBlueprintPlanner({
       };
       planRef.current = next;
       setPlan(next);
-      sceneRef.current?.setBlueprintPreview([], null, mode);
+      sceneRef.current?.setBlueprintPreview([], null, mode, initialColor);
       toolRef.current = 'plan_line';
       setToolState('plan_line');
       sceneRef.current?.setTool('plan_line');
@@ -144,7 +167,23 @@ export function useBlueprintPlanner({
       sceneRef,
       setToolState,
       toolRef,
+      transportRef,
     ]
+  );
+
+  const setPlanColor = useCallback(
+    (rawColor: string) => {
+      const normalized = normalizeHexColor(rawColor);
+      if (!normalized) return;
+      const cur = planRef.current;
+      const next: BlueprintPlanState = { ...cur, color: normalized };
+      planRef.current = next;
+      setPlan(next);
+      if (cur.active && cur.stops.length > 0) {
+        sceneRef.current?.setBlueprintPreview(cur.stops, cur.forecast, cur.mode, normalized);
+      }
+    },
+    [sceneRef]
   );
 
   const setPlanMode = useCallback(
@@ -158,7 +197,7 @@ export function useBlueprintPlanner({
       const updatedStops: PlannedStopDraft[] = cur.stops
         .filter((s) => !s.existingStopId || s.stopKind === nextStopKind)
         .map((s) => ({ ...s, stopKind: nextStopKind }));
-      const forecast = syncBlueprintToScene(updatedStops, mode, cur.isLoop);
+      const forecast = syncBlueprintToScene(updatedStops, mode, cur.isLoop, cur.color);
       const next: BlueprintPlanState = {
         ...cur,
         mode,
@@ -176,7 +215,7 @@ export function useBlueprintPlanner({
     const cur = planRef.current;
     if (!cur.active) return;
     const nextLoop = !cur.isLoop;
-    const forecast = syncBlueprintToScene(cur.stops, cur.mode, nextLoop);
+    const forecast = syncBlueprintToScene(cur.stops, cur.mode, nextLoop, cur.color);
     const next: BlueprintPlanState = { ...cur, isLoop: nextLoop, forecast };
     planRef.current = next;
     setPlan(next);
@@ -187,7 +226,7 @@ export function useBlueprintPlanner({
     if (!cur.active || cur.stops.length === 0) return;
     const removed = cur.stops[cur.stops.length - 1];
     const updatedStops = cur.stops.slice(0, -1);
-    const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+    const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop, cur.color);
     const next: BlueprintPlanState = {
       ...cur,
       stops: updatedStops,
@@ -204,7 +243,7 @@ export function useBlueprintPlanner({
     const restored = cur.redoStack[cur.redoStack.length - 1];
     const nextRedo = cur.redoStack.slice(0, -1);
     const updatedStops = [...cur.stops, restored];
-    const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+    const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop, cur.color);
     const next: BlueprintPlanState = {
       ...cur,
       stops: updatedStops,
@@ -234,7 +273,7 @@ export function useBlueprintPlanner({
         const updatedStops = cur.stops.map((s, idx) =>
           idx === clickedIdx ? { ...s, bidirectional: nextBidir } : s
         );
-        const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+        const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop, cur.color);
         const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
         planRef.current = next;
         setPlan(next);
@@ -278,7 +317,7 @@ export function useBlueprintPlanner({
         label: target.streetName || `Станция #${cur.stops.length + 1}`,
       };
       const updatedStops = [...cur.stops, draft];
-      const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+      const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop, cur.color);
       const next: BlueprintPlanState = { ...cur, stops: updatedStops, redoStack: [], forecast };
       planRef.current = next;
       setPlan(next);
@@ -317,7 +356,7 @@ export function useBlueprintPlanner({
           const updatedStops = cur.stops.map((s, idx) =>
             idx === existingIdx ? { ...s, bidirectional: nextBidir } : s
           );
-          const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+          const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop, cur.color);
           const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
           planRef.current = next;
           setPlan(next);
@@ -359,7 +398,7 @@ export function useBlueprintPlanner({
         label: st.name,
       };
       const updatedStops = [...cur.stops, draft];
-      const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+      const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop, cur.color);
       const next: BlueprintPlanState = { ...cur, stops: updatedStops, redoStack: [], forecast };
       planRef.current = next;
       setPlan(next);
@@ -379,6 +418,7 @@ export function useBlueprintPlanner({
       mode: cur.mode,
       isLoop: cur.isLoop,
       stops: cur.stops,
+      color: cur.color,
     });
     if (res.ok && res.createdId) {
       soundRef.current?.playRouteConnected();
@@ -400,6 +440,7 @@ export function useBlueprintPlanner({
     planRef,
     startBlueprintPlan,
     setPlanMode,
+    setPlanColor,
     togglePlanLoop,
     undoPlanStop,
     redoPlanStop,

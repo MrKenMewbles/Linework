@@ -42,6 +42,7 @@ export type ClientToServerMessage =
       type: 'room:create';
       reqId: string;
       playerName: string;
+      playerColor?: string;
       city: CityConfig;
     }
   | {
@@ -49,6 +50,7 @@ export type ClientToServerMessage =
       reqId: string;
       roomCode: string;
       playerName: string;
+      playerColor?: string;
       reconnectToken?: string;
     }
   | {

@@ -27,6 +27,7 @@ import {
   type InteractionTool,
 } from '../../scene';
 import { SoundEngine } from '../../audio/SoundEngine';
+import { saveStoredPlayerColor } from '../components/ColorPickerField';
 import { useBlueprintPlanner, type BlueprintPlanState } from './useBlueprintPlanner';
 import { useLineEditor } from './useLineEditor';
 
@@ -625,7 +626,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   );
 
   const createMultiplayerRoom = useCallback(
-    async (city: CityConfig, playerName: string) => {
+    async (city: CityConfig, playerName: string, playerColor?: string) => {
       teardownSession();
       setPhase('loading');
       setLoadingStatus(`Создание комнаты в ${city.name}...`);
@@ -635,6 +636,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         const wsTransport = await WebSocketGameTransport.createRoom({
           city,
           playerName,
+          playerColor,
           tileProvider: provider,
         });
         transportRef.current = wsTransport;
@@ -658,7 +660,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   );
 
   const joinMultiplayerRoom = useCallback(
-    async (roomCode: string, playerName: string) => {
+    async (roomCode: string, playerName: string, playerColor?: string) => {
       const cleaned = roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
       if (cleaned.length < 4) {
         pushToast('Введите корректный код комнаты', 'warn');
@@ -673,6 +675,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         const wsTransport = await WebSocketGameTransport.joinRoom({
           roomCode: cleaned,
           playerName,
+          playerColor,
           tileProvider: provider,
         });
         transportRef.current = wsTransport;
@@ -912,6 +915,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setSpeed: (speed: SimSpeed) => void sendCommand({ type: 'SET_SPEED', speed }),
     startBlueprintPlan: blueprint.startBlueprintPlan,
     setPlanMode: blueprint.setPlanMode,
+    setPlanColor: blueprint.setPlanColor,
     togglePlanLoop: blueprint.togglePlanLoop,
     undoPlanStop: blueprint.undoPlanStop,
     redoPlanStop: blueprint.redoPlanStop,
@@ -920,6 +924,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     toggleLineLoop: (lineId: string) => void sendCommand({ type: 'TOGGLE_LINE_LOOP', lineId }),
     setLineFare: (lineId: string, fareCents: number) =>
       void sendCommand({ type: 'SET_LINE_FARE', lineId, fareCents }),
+    setLineColor: (lineId: string, color: string) =>
+      void sendCommand({ type: 'SET_LINE_COLOR', lineId, color }),
+    setCompanyColor: (color: string) => {
+      void sendCommand({ type: 'SET_COMPANY_COLOR', color }).then((res) => {
+        if (res.ok) {
+          saveStoredPlayerColor(color);
+        }
+      });
+    },
     setAllFares: (fareCents: number) => {
       void sendCommand({ type: 'SET_ALL_FARES', fareCents }).then((res) => {
         if (res.ok) {
@@ -990,6 +1003,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     zoomIn: () => sceneRef.current?.zoomBy(0.78),
     zoomOut: () => sceneRef.current?.zoomBy(1.28),
     resetCamera: () => sceneRef.current?.resetCamera(),
+    rotateCameraBy: (deltaRad: number) => sceneRef.current?.rotateCameraBy(deltaRad),
     focusPoint: (x: number, y: number, dist?: number) => {
       setFollowBusState(false);
       sceneRef.current?.setFollowBus(false);

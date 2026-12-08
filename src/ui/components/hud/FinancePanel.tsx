@@ -8,6 +8,7 @@ import {
   STOP_DAILY_UPKEEP_CENTS,
   computeFareDemandFactor,
   computeLedgerOperatingSurplusCents,
+  scaleOpexCents,
   type GameHudSnapshot,
   type LoanTierId,
 } from '../../../core';
@@ -51,19 +52,25 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
   const activeLedger = showingYesterday ? lastCompletedLedger : snapshot.todayLedger;
   const ledgerNetCents = computeLedgerOperatingSurplusCents(activeLedger);
 
-  // Full 24h fixed upkeep rates for the player's current fleet & stops
-  let dailyFleetUpkeepCents = 0;
+  // Full 24h fixed upkeep rates for the player's current fleet & stops (scaled by difficulty OPEX multiplier)
+  let rawFleetUpkeepCents = 0;
   let myBusCount = 0;
   for (const b of snapshot.buses) {
     if (b.companyId !== snapshot.companyId) continue;
     myBusCount += 1;
-    dailyFleetUpkeepCents += BUS_MODELS[b.modelId]?.dailyUpkeepCents ?? 0;
+    rawFleetUpkeepCents += BUS_MODELS[b.modelId]?.dailyUpkeepCents ?? 0;
   }
+  const dailyFleetUpkeepCents = Math.round(scaleOpexCents(rawFleetUpkeepCents, snapshot.difficulty));
   let myStopCount = 0;
   for (const s of snapshot.stops) {
     if (s.companyId === snapshot.companyId) myStopCount += 1;
   }
-  const dailyStopsUpkeepCents = myStopCount * STOP_DAILY_UPKEEP_CENTS;
+  const scaledStopUpkeepCents = Math.round(
+    scaleOpexCents(STOP_DAILY_UPKEEP_CENTS, snapshot.difficulty)
+  );
+  const dailyStopsUpkeepCents = Math.round(
+    scaleOpexCents(myStopCount * STOP_DAILY_UPKEEP_CENTS, snapshot.difficulty)
+  );
 
   // Elapsed simulated time in the current day (Day 1 begins at 07:30)
   const daySec = ((snapshot.simTimeSec % 86400) + 86400) % 86400;
@@ -188,7 +195,7 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
                 Содержание остановок ({myStopCount})
                 <InfoTip
                   align="left"
-                  text="Уборка, освещение и обслуживание всех построенных остановок и станций (€12/сут за каждую)."
+                  text={`Уборка, освещение и обслуживание всех построенных остановок и станций (${fmtEuro(scaledStopUpkeepCents)}/сут за каждую).`}
                 />
               </span>
               {!showingYesterday && dailyStopsUpkeepCents > 0 && (

@@ -8,8 +8,10 @@ import {
 } from '../state';
 import type { FinanceManager } from '../economy/finance';
 import {
+  computeDailyTripsFromDemographics,
   computePurposeAffinity,
   computeTransitModeShare,
+  computeVirtualMetroAttraction,
   getTimeOfDayDemandMultiplier,
   STOP_CATCHMENT_RADIUS_M,
   type StopCatchmentProfile,
@@ -23,7 +25,6 @@ const MIN_CELL_TO_DEST_METERS = DEMAND_CONFIG.minCellToDestMeters;
 const WALK_SPEED_SIM_MPS = DEMAND_CONFIG.logit.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
 const CHOICE_LOGIT_BETA = DEMAND_CONFIG.logit.beta;
 const FLOW_CACHE_TTL_SIM_SEC = DEMAND_CONFIG.flowCacheTtlSimSec;
-const CELL_CONCAVE_SCALE = DEMAND_CONFIG.cellConcaveScale;
 
 export interface CachedFlowEntry {
   resKey: string;
@@ -35,6 +36,14 @@ export interface CachedFlowEntry {
   flowPerSec: number;
 }
 
+interface StopFlowGroup {
+  fromStopId: string;
+  resKey: string;
+  totalFlowPerSec: number;
+  entries: CachedFlowEntry[];
+  cumulativeFlows: number[];
+}
+
 interface PassengerFlowCache {
   router: TransitRouter;
   routerVersion: number;
@@ -43,10 +52,58 @@ interface PassengerFlowCache {
   demandCellCount: number;
   computedAtSimSec: number;
   entries: CachedFlowEntry[];
+  stopGroups: StopFlowGroup[];
 }
 
 /** In-memory per-WorldState flow cache (never serialized into save files). */
 const flowCacheByWorld = new WeakMap<WorldState, PassengerFlowCache>();
+
+function buildStopFlowGroups(entries: CachedFlowEntry[]): StopFlowGroup[] {
+  const byStop = new Map<string, CachedFlowEntry[]>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.flowPerSec <= 0) continue;
+    let list = byStop.get(entry.fromStopId);
+    if (!list) {
+      list = [];
+      byStop.set(entry.fromStopId, list);
+    }
+    list.push(entry);
+  }
+
+  const groups: StopFlowGroup[] = [];
+  for (const [fromStopId, list] of byStop.entries()) {
+    const cumulativeFlows = new Array<number>(list.length);
+    let running = 0;
+    for (let i = 0; i < list.length; i++) {
+      running += list[i].flowPerSec;
+      cumulativeFlows[i] = running;
+    }
+    if (running <= 0) continue;
+    groups.push({
+      fromStopId,
+      resKey: `stop:${fromStopId}`,
+      totalFlowPerSec: running,
+      entries: list,
+      cumulativeFlows,
+    });
+  }
+  return groups;
+}
+
+function pickWeightedFlowEntry(group: StopFlowGroup, rng: SeededRng): CachedFlowEntry {
+  if (group.entries.length === 1) return group.entries[0];
+  const target = rng.next() * group.totalFlowPerSec;
+  const cum = group.cumulativeFlows;
+  let lo = 0;
+  let hi = cum.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (target <= cum[mid]) hi = mid;
+    else lo = mid + 1;
+  }
+  return group.entries[lo];
+}
 
 function buildEventsSignature(state: WorldState): string {
   if (state.activeEvents.length === 0) return '';
@@ -161,9 +218,8 @@ function recomputePassengerFlows(
     }
   }
 
-  const rateScale = DEMAND_CONFIG.baseFlowRateScale * timeCurve.total * globalDemandMult;
-  // Fixed external metropolis demand scale: unlocking a new tile does NOT shrink existing tile-1 ridership
-  const cityScale = DEMAND_CONFIG.externalMetroDemandScale;
+  const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
+  const secondsPerDay = DEMAND_CONFIG.trips.secondsPerDay;
 
   // Aggregated flat flow map keyed by (fromStopId > toStopId > firstLineId)
   const flowMap = new Map<string, CachedFlowEntry>();
@@ -173,24 +229,23 @@ function recomputePassengerFlows(
     if (nearStops.length === 0) continue;
 
     const cell = state.demandCells[ci];
+    const cellDailyTrips = computeDailyTripsFromDemographics(
+      cell.residents,
+      cell.jobs,
+      cell.visitors
+    );
+    if (cellDailyTrips <= 0.1) continue;
+
+    // Transparent cell departures (people/sim-sec across all modes & destinations)
+    const cellTripsPerSec =
+      (cellDailyTrips / secondsPerDay) * timeCurve.total * globalDemandMult;
+
     const cellProf: StopCatchmentProfile = {
       res: cell.residentialWeight,
       work: cell.workWeight,
       fun: cell.funWeight,
     };
     const normCell = Math.max(1, cellProf.res + cellProf.work + cellProf.fun);
-    const cellOrigWeight =
-      cellProf.res * (0.7 + timeCurve.morningCommuteBias * 1.1) +
-      cellProf.work * (0.45 + timeCurve.eveningReturnBias * 1.15) +
-      cellProf.fun * 0.6;
-    if (cellOrigWeight <= 0.05) continue;
-
-    // Concave scaling applied ONCE at the cell level so placing extra stops never duplicates cell population
-    const cellEffOrig =
-      Math.min(
-        DEMAND_CONFIG.cellMaxEffOrig,
-        Math.pow(cellOrigWeight, DEMAND_CONFIG.cellConcaveExponent)
-      ) * CELL_CONCAVE_SCALE;
 
     interface CellDestChoice {
       toStopId: string;
@@ -205,7 +260,7 @@ function recomputePassengerFlows(
 
     const reachableDests: CellDestChoice[] = [];
     let effectiveReachableDestWeight = 0;
-    let spatialReachWeight = 0;
+    let reachableDestAttraction = 0;
     const reachableLineIds = new Set<string>();
     let hasTransferReach = false;
 
@@ -327,20 +382,22 @@ function recomputePassengerFlows(
           : rideDist <= minRideM
             ? 0.05
             : 0.05 + ((rideDist - minRideM) / 30) * 0.95;
-      spatialReachWeight +=
-        (purposePull * spatialShortFactor) / (1 + 0.15 * Math.max(0, minTransfers));
+      const toStopAttraction = toProf.res + toProf.work + toProf.fun;
+      reachableDestAttraction +=
+        (toStopAttraction * spatialShortFactor) / (1 + 0.15 * Math.max(0, minTransfers));
     }
 
     if (reachableDests.length === 0 || effectiveReachableDestWeight <= 0) continue;
 
     // Network synergy: connecting a cell into a multi-line transfer network raises transit adoption
-    const effectiveLineCount = reachableLineIds.size + (hasTransferReach && reachableLineIds.size === 1 ? 1 : 0);
+    const effectiveLineCount =
+      reachableLineIds.size + (hasTransferReach && reachableLineIds.size === 1 ? 1 : 0);
     const networkSynergy =
       1 + DEMAND_CONFIG.networkLineSynergyBonus * Math.min(3, Math.max(0, effectiveLineCount - 1));
-    const reachExp = DEMAND_CONFIG.networkReachExponent;
-    const wPow = Math.pow(spatialReachWeight * networkSynergy, reachExp);
-    const cPow = Math.pow(cityScale, reachExp);
-    const networkReachFactor = Math.min(1.0, wPow / (wPow + cPow));
+    const networkReachFactor = Math.min(
+      1.0,
+      (reachableDestAttraction * networkSynergy) / virtualMetroAttraction
+    );
 
     for (const dest of reachableDests) {
       const destShare = dest.destEffectiveWeight / effectiveReachableDestWeight;
@@ -351,14 +408,12 @@ function recomputePassengerFlows(
         if (!line) continue;
 
         const originBoost = stopEventBonus.get(cand.fromStopId) ?? 1.0;
-        const modeQualityFactor = 0.25 + cand.modeShare * 1.15;
         const flowPerSec =
-          cellEffOrig *
+          cellTripsPerSec *
+          networkReachFactor *
           destShare *
           cand.prob *
-          networkReachFactor *
-          modeQualityFactor *
-          rateScale *
+          cand.modeShare *
           line.utilization *
           Math.max(originBoost, destBoost);
 
@@ -386,14 +441,10 @@ function recomputePassengerFlows(
   return Array.from(flowMap.values());
 }
 
-/**
- * Returns the cached flat passenger arrival flow array, recomputing only when the transit graph
- * version changes, active events change, or 600 sim-seconds (10 sim-minutes) have elapsed.
- */
-export function getCachedPassengerFlows(
+function getCachedPassengerFlowData(
   state: WorldState,
   router: TransitRouter
-): CachedFlowEntry[] {
+): PassengerFlowCache {
   const eventsSig = buildEventsSignature(state);
   const routerVersion = router.getVersion();
   const cached = flowCacheByWorld.get(state);
@@ -407,21 +458,22 @@ export function getCachedPassengerFlows(
     cached.demandCellCount === state.demandCells.length &&
     Math.abs(state.simTimeSec - cached.computedAtSimSec) < FLOW_CACHE_TTL_SIM_SEC
   ) {
-    return cached.entries;
+    return cached;
   }
 
   const entries = recomputePassengerFlows(state, router);
-  const activeFlowKeys = new Set<string>();
-  for (let i = 0; i < entries.length; i++) {
-    activeFlowKeys.add(entries[i].resKey);
+  const stopGroups = buildStopFlowGroups(entries);
+  const activeReservoirKeys = new Set<string>();
+  for (let i = 0; i < stopGroups.length; i++) {
+    activeReservoirKeys.add(stopGroups[i].resKey);
   }
   for (const existingKey of Object.keys(state.reservoirs)) {
-    if (!activeFlowKeys.has(existingKey)) {
+    if (!activeReservoirKeys.has(existingKey)) {
       delete state.reservoirs[existingKey];
     }
   }
 
-  flowCacheByWorld.set(state, {
+  const nextCache: PassengerFlowCache = {
     router,
     routerVersion: router.getVersion(),
     allowInterCompanyTransfers: state.allowInterCompanyTransfers,
@@ -429,13 +481,28 @@ export function getCachedPassengerFlows(
     demandCellCount: state.demandCells.length,
     computedAtSimSec: state.simTimeSec,
     entries,
-  });
-  return entries;
+    stopGroups,
+  };
+  flowCacheByWorld.set(state, nextCache);
+  return nextCache;
 }
 
 /**
- * Steps passenger arrivals using cached cell-level Logit flows over fractional OD reservoirs,
- * and advances stop queue waiting timers & abandonment.
+ * Returns the cached flat passenger arrival flow array, recomputing only when the transit graph
+ * version changes, active events change, or 600 sim-seconds (10 sim-minutes) have elapsed.
+ */
+export function getCachedPassengerFlows(
+  state: WorldState,
+  router: TransitRouter
+): CachedFlowEntry[] {
+  return getCachedPassengerFlowData(state, router).entries;
+}
+
+/**
+ * Steps passenger arrivals using cached cell-level Logit flows aggregated into per-stop
+ * fractional reservoirs (with deterministic weighted OD sampling via SeededRng so multi-stop
+ * networks never starve behind N^2 cold-start accumulators), and advances stop queue waiting
+ * timers & abandonment.
  */
 export function stepPassengers(
   state: WorldState,
@@ -449,26 +516,33 @@ export function stepPassengers(
   if (stops.length < 2) return;
 
   const preset = getDifficultyPreset(state.city.difficulty);
-  const flows = getCachedPassengerFlows(state, router);
+  const { stopGroups } = getCachedPassengerFlowData(state, router);
 
-  // Fast O(flows) tick loop: advance fractional reservoirs and spawn waiting passengers
-  for (let i = 0; i < flows.length; i++) {
-    const entry = flows[i];
-    const fromStop = state.stops[entry.fromStopId];
+  // Fast O(activeStops) tick loop: advance per-stop arrival reservoirs and spawn waiting passengers
+  for (let i = 0; i < stopGroups.length; i++) {
+    const group = stopGroups[i];
+    const fromStop = state.stops[group.fromStopId];
     if (!fromStop || fromStop.waiting.length >= STOP_MAX_QUEUE) continue;
 
-    let res = state.reservoirs[entry.resKey];
+    let res = state.reservoirs[group.resKey];
     if (!res) {
-      res = { fromStopId: entry.fromStopId, toStopId: entry.toStopId, accumulator: 0 };
-      state.reservoirs[entry.resKey] = res;
+      // Seed each newly active stop with a deterministic sub-1.0 arrival phase so active stops
+      // begin receiving riders promptly instead of waiting through an empty cold-start cycle.
+      res = {
+        fromStopId: group.fromStopId,
+        toStopId: '*',
+        accumulator: rng.range(0.55, 0.96),
+      };
+      state.reservoirs[group.resKey] = res;
     }
 
-    res.accumulator += entry.flowPerSec * dtSimSec;
-    const isTrolleyLine = state.lines[entry.firstLineId]?.mode === 'trolleybus';
-    const patienceMult =
-      (isTrolleyLine ? DEMAND_CONFIG.trolleybusPatienceMult : 1.0) * preset.patienceMult;
+    res.accumulator += group.totalFlowPerSec * dtSimSec;
     while (res.accumulator >= 1.0 && fromStop.waiting.length < STOP_MAX_QUEUE) {
       res.accumulator -= 1.0;
+      const entry = pickWeightedFlowEntry(group, rng);
+      const isTrolleyLine = state.lines[entry.firstLineId]?.mode === 'trolleybus';
+      const patienceMult =
+        (isTrolleyLine ? DEMAND_CONFIG.trolleybusPatienceMult : 1.0) * preset.patienceMult;
       const p: StopPassenger = {
         id: nextId(),
         originStopId: entry.fromStopId,

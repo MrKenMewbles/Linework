@@ -22,6 +22,8 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
+  RotateCw,
   Route,
   Save,
   Search,
@@ -64,6 +66,7 @@ import { MultiplayerPanel } from './hud/MultiplayerPanel';
 import { BottomContextBar } from './hud/BottomContextBar';
 import { MobileBottomSheet } from './hud/MobileBottomSheet';
 import { MapSearchBar } from './hud/MapSearchBar';
+import { ColorPickerField } from './ColorPickerField';
 
 type SidePanelId = 'lines' | 'fleet' | 'finance' | 'contracts' | 'multiplayer' | 'city';
 type MobileCityTab = 'contracts' | 'finance' | 'layers' | 'multiplayer';
@@ -104,6 +107,7 @@ interface GameHUDProps {
     setSpeed: (s: SimSpeed) => void;
     startBlueprintPlan: (mode?: TransitMode) => void;
     setPlanMode: (mode: TransitMode) => void;
+    setPlanColor: (color: string) => void;
     togglePlanLoop: () => void;
     undoPlanStop: () => void;
     redoPlanStop: () => void;
@@ -111,6 +115,8 @@ interface GameHUDProps {
     confirmBlueprintPlan: () => Promise<string | null | void>;
     toggleLineLoop: (lineId: string) => void;
     setLineFare: (lineId: string, fareCents: number) => void;
+    setLineColor: (lineId: string, color: string) => void;
+    setCompanyColor: (color: string) => void;
     setAllFares: (fareCents: number) => void;
     toggleHeadwayHold: (lineId: string) => void;
     buildBusLane: (lineId: string) => void;
@@ -128,6 +134,7 @@ interface GameHUDProps {
     zoomIn: () => void;
     zoomOut: () => void;
     resetCamera: () => void;
+    rotateCameraBy: (deltaRad: number) => void;
     focusPoint: (x: number, y: number, dist?: number) => void;
     searchMap: (query: string) => MapSearchResult[];
     focusSearchResult: (result: MapSearchResult) => void;
@@ -322,6 +329,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   useEffect(() => {
     if (!menuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('[data-color-picker-popover]')) return;
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
       }
@@ -628,6 +637,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
                 {menuOpen && (
                   <div className="absolute right-0 mt-1.5 w-60 rounded-xl bg-[#0D1628] border border-slate-700/90 shadow-2xl py-1.5 text-xs z-40">
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-800/90 mb-1">
+                      <span className="text-slate-300 font-medium truncate">Цвет компании</span>
+                      <ColorPickerField
+                        value={snapshot.companyColor}
+                        onChange={actions.setCompanyColor}
+                        size="xs"
+                        showHexText
+                        title="Цвет вашей компании"
+                      />
+                    </div>
+
                     <button
                       onClick={() => {
                         setMenuOpen(false);
@@ -762,6 +782,28 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+
+          {/* Mobile-only clean map rotation buttons (±45°) since pinch is pure zoom */}
+          <div className="flex md:hidden justify-end">
+            <div className="pointer-events-auto inline-flex items-center gap-0.5 p-0.5 rounded-xl bg-[#0D1628]/90 border border-slate-700/75 shadow-lg">
+              <button
+                onClick={() => actions.rotateCameraBy(-Math.PI / 4)}
+                aria-label="Повернуть карту влево на 45°"
+                title="Повернуть влево (-45°)"
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-200 active:bg-slate-700 hover:bg-slate-800 cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => actions.rotateCameraBy(Math.PI / 4)}
+                aria-label="Повернуть карту вправо на 45°"
+                title="Повернуть вправо (+45°)"
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-200 active:bg-slate-700 hover:bg-slate-800 cursor-pointer"
+              >
+                <RotateCw className="w-4 h-4" />
+              </button>
             </div>
           </div>
 
@@ -1157,6 +1199,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     onToggleLineLoop={actions.toggleLineLoop}
                     onFocusPoint={actions.focusPoint}
                     onSetLineFare={actions.setLineFare}
+                    onSetLineColor={actions.setLineColor}
                     onOpenLineStats={actions.openLineStats}
                     onSetLineLoadMap={actions.setLineLoadMap}
                     onToggleHeadwayHold={actions.toggleHeadwayHold}
@@ -1201,6 +1244,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     multiplayer={multiplayer}
                     onlineCount={onlineCount}
                     onCopyInviteLink={actions.copyInviteLink}
+                    onSetCompanyColor={actions.setCompanyColor}
                   />
                 )}
               </div>
@@ -1321,6 +1365,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 actions.focusPoint(x, y, dist);
               }}
               onSetLineFare={actions.setLineFare}
+              onSetLineColor={actions.setLineColor}
               onOpenLineStats={(id) => {
                 setOpenPanel(null);
                 actions.openLineStats(id);
@@ -1471,6 +1516,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                         multiplayer={multiplayer}
                         onlineCount={onlineCount}
                         onCopyInviteLink={actions.copyInviteLink}
+                        onSetCompanyColor={actions.setCompanyColor}
                       />
                     </div>
                   )}
@@ -1528,6 +1574,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           onSetLinesVisibility={actions.setLinesVisibility}
           selectStop={selectStop}
           onSetPlanMode={actions.setPlanMode}
+          onSetPlanColor={actions.setPlanColor}
           onTogglePlanLoop={actions.togglePlanLoop}
           onUndoPlanStop={actions.undoPlanStop}
           onRedoPlanStop={actions.redoPlanStop}

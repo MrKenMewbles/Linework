@@ -1,6 +1,7 @@
 import {
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
+  DEMAND_CONFIG,
   getDifficultyPreset,
   type LineDetailedAnalytics,
   type LineLeg,
@@ -18,9 +19,12 @@ import {
 import type { Vec2 } from '../types/map';
 import {
   AVG_DAILY_TIME_CURVE,
+  computeBuildingDemographics,
+  computeDailyTripsFromDemographics,
   computeModeSplitBreakdown,
   computePurposeAffinity,
   computeTransitModeShare,
+  computeVirtualMetroAttraction,
   STOP_CATCHMENT_RADIUS_M,
   type StopCatchmentProfile,
 } from './demand';
@@ -68,31 +72,10 @@ function buildingCentroidAndArea(points: Vec2[]): { cx: number; cy: number; area
   return { cx: sx / n, cy: sy / n, area: Math.abs(twiceArea) * 0.5 };
 }
 
-function accumulateBuildingDemographics(
-  bldg: { heightMeters: number; kind: string },
-  area: number,
-  acc: { residents: number; jobs: number }
-): void {
-  const floors = Math.max(1, Math.min(35, Math.round(bldg.heightMeters / 3.4)));
-  const floorArea = Math.min(18000, area * floors);
-
-  if (bldg.kind === 'residential') {
-    acc.residents += floorArea / 36;
-  } else if (bldg.kind === 'commercial') {
-    acc.jobs += (floorArea * 0.85) / 28;
-    acc.residents += (floorArea * 0.12) / 40;
-  } else if (bldg.kind === 'civic') {
-    acc.jobs += (floorArea * 0.65) / 32;
-  } else {
-    // Generic urban European/Asian mixed-use block (housing upper floors + ground-floor shops)
-    acc.residents += (floorArea * 0.55) / 38;
-    acc.jobs += (floorArea * 0.35) / 34;
-  }
-}
-
 /**
  * Estimates residents, jobs/workplaces, and POI counts within a stop's 280m walking catchment
- * directly from real OSM building floor areas and POIs so players understand WHY people ride here.
+ * directly from real OSM building floor areas and POIs using the same single-source-of-truth
+ * demographics formula as demand cell generation.
  */
 export function computeStopCatchmentStats(
   state: WorldState,
@@ -120,7 +103,9 @@ export function computeStopCatchmentStats(
       const dx = cx - x;
       const dy = cy - y;
       if (dx * dx + dy * dy > r2) continue;
-      accumulateBuildingDemographics(bldg, area, totals);
+      const demo = computeBuildingDemographics(bldg.heightMeters, bldg.kind, area);
+      totals.residents += demo.residents;
+      totals.jobs += demo.jobs;
     }
   }
 
@@ -204,14 +189,8 @@ function estimateLineLegModelPaxPerHour(
     stopProfiles.set(sid, { res, work, fun });
   }
 
-  let totalCityDestWeight = 0;
-  for (const cell of state.demandCells) {
-    totalCityDestWeight +=
-      cell.workWeight * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.2) +
-      cell.residentialWeight * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
-      cell.funWeight * 0.8;
-  }
-  const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
+  const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
+  const fareSensitivityMult = getDifficultyPreset(state.city.difficulty).fareSensitivityMult;
   const legPaxPerHour = new Array<number>(allLegs.length).fill(0);
 
   // For every ordered pair (fromIdx -> toIdx) reachable along the directed leg sequence
@@ -221,11 +200,8 @@ function estimateLineLegModelPaxPerHour(
     const origProf = stopProfiles.get(originId);
     if (!origSt || !origProf) continue;
 
-    const oWeight =
-      origProf.res * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.1) +
-      origProf.work * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
-      origProf.fun * 0.6;
-    const effOrig = Math.min(115, Math.pow(Math.max(4, oWeight), 0.66));
+    const origHourlyTrips =
+      computeDailyTripsFromDemographics(origProf.res, origProf.work, origProf.fun) / 24;
     const normOrig = Math.max(1, origProf.res + origProf.work + origProf.fun);
 
     // Walk forward along legs to collect reachable destinations along this direction/loop
@@ -237,6 +213,7 @@ function estimateLineLegModelPaxPerHour(
     }> = [];
     const seenDest = new Set<string>([originId]);
     let effectiveDestSum = 0;
+    let reachableDestAttraction = 0;
     const walked: number[] = [];
     let accDist = 0;
 
@@ -264,13 +241,21 @@ function estimateLineLegModelPaxPerHour(
 
       const purposePull =
         computePurposeAffinity(origProf, targetProf, AVG_DAILY_TIME_CURVE) / normOrig;
+      const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
+      const shortRideFactor =
+        straightDist >= minRideM + 30
+          ? 1.0
+          : straightDist <= minRideM
+            ? 0.05
+            : 0.05 + ((straightDist - minRideM) / 30) * 0.95;
       const modeShare = computeTransitModeShare(
         straightDist,
         transitTimeSec,
         0,
-        line.fareCents
+        line.fareCents,
+        fareSensitivityMult
       );
-      const effectiveWeight = purposePull * modeShare;
+      const effectiveWeight = purposePull * shortRideFactor * modeShare;
       if (effectiveWeight <= 0.01) continue;
 
       destCandidates.push({
@@ -280,19 +265,14 @@ function estimateLineLegModelPaxPerHour(
         modeShare,
       });
       effectiveDestSum += effectiveWeight;
+      reachableDestAttraction += purposePull;
     }
 
     if (effectiveDestSum <= 0) continue;
-    const reachFactor = Math.min(
-      1.0,
-      Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
-    );
-
-    // Synchronized with stepPassengers: 0.63 avg daily curve * 0.00120 rateScale * 3600 sec/h = 2.72
-    const hourlyBase = effOrig * reachFactor * Math.max(0.55, line.utilization) * 2.72;
+    const reachFactor = Math.min(1.0, reachableDestAttraction / virtualMetroAttraction);
+    const hourlyBase = origHourlyTrips * reachFactor * Math.max(0.55, line.utilization);
     for (const c of destCandidates) {
-      const modeQualityFactor = 0.55 + c.modeShare * 0.85;
-      const pairHourly = hourlyBase * (c.effectiveWeight / effectiveDestSum) * modeQualityFactor;
+      const pairHourly = hourlyBase * (c.effectiveWeight / effectiveDestSum) * c.modeShare;
       for (const lIdx of c.legIndices) {
         legPaxPerHour[lIdx] += pairHourly;
       }
@@ -685,7 +665,9 @@ export function computeLineDetailedAnalytics(
           return dx * dx + dy * dy <= r2;
         });
         if (!inside) continue;
-        accumulateBuildingDemographics(bldg, area, lineCatchment);
+        const demo = computeBuildingDemographics(bldg.heightMeters, bldg.kind, area);
+        lineCatchment.residents += demo.residents;
+        lineCatchment.jobs += demo.jobs;
       }
       for (const poi of tile.pois) {
         const inside = lineStopObjs.some((st) => {

@@ -68,6 +68,7 @@ export type GameCommand =
       isLoop: boolean;
       stops: PlannedStopDraft[];
       name?: string;
+      color?: string;
     }
   | { type: 'APPEND_STOP_TO_LINE'; companyId: string; lineId: string; stopId: string }
   | {
@@ -87,6 +88,8 @@ export type GameCommand =
     }
   | { type: 'TOGGLE_LINE_LOOP'; companyId: string; lineId: string }
   | { type: 'SET_LINE_FARE'; companyId: string; lineId: string; fareCents: number }
+  | { type: 'SET_LINE_COLOR'; companyId: string; lineId: string; color: string }
+  | { type: 'SET_COMPANY_COLOR'; companyId: string; color: string }
   | { type: 'SET_ALL_FARES'; companyId: string; fareCents: number }
   | { type: 'TOGGLE_HEADWAY_HOLD'; companyId: string; lineId: string }
   | { type: 'DELETE_LINE'; companyId: string; lineId: string }

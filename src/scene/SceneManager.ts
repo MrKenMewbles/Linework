@@ -205,8 +205,6 @@ export class SceneManager {
   private isRotating = false;
   private hadMultiTouch = false;
   private prevPinchDist = 0;
-  private prevPinchAngle = 0;
-  private prevPinchMidY = 0;
   private lastPointerPos = { x: 0, y: 0 };
   private draggedDistance = 0;
 
@@ -261,6 +259,7 @@ export class SceneManager {
     const aspect = (container.clientWidth || 1280) / Math.max(1, container.clientHeight || 720);
     this.camera = new THREE.PerspectiveCamera(44, aspect, 4, 6500);
     this.cameraRig = new CameraRig(this.camera);
+    this.cameraRig.setMobilePitchLock(this.isMobile);
 
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRenderTarget = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
@@ -490,7 +489,8 @@ export class SceneManager {
   setBlueprintPreview(
     plannedStops: PlannedStopDraft[],
     forecast: BlueprintLineForecast | null,
-    mode: TransitMode
+    mode: TransitMode,
+    previewColor?: string
   ): void {
     this.planMode = mode;
     if (this.blueprintHandle) {
@@ -510,7 +510,8 @@ export class SceneManager {
         mode,
         this.currentRoadGraph,
         this.renderer.capabilities.getMaxAnisotropy(),
-        this.isMobile
+        this.isMobile,
+        previewColor
       );
       this.blueprintRoot.add(this.blueprintHandle.group);
     }
@@ -652,6 +653,10 @@ export class SceneManager {
 
   resetCamera(): void {
     this.cameraRig.reset();
+  }
+
+  rotateCameraBy(deltaRad: number): void {
+    this.cameraRig.rotateYawBy(deltaRad);
   }
 
   private rebuildDebugGraphIfNeeded(roadGraph: RoadGraph): void {
@@ -1008,7 +1013,7 @@ export class SceneManager {
     };
   }
 
-  private getTwoPointerMetrics(): { dist: number; angle: number; midY: number } | null {
+  private getTwoPointerMetrics(): { dist: number } | null {
     if (this.activePointers.size < 2) return null;
     const iter = this.activePointers.values();
     const a = iter.next().value;
@@ -1018,8 +1023,6 @@ export class SceneManager {
     const dy = b.y - a.y;
     return {
       dist: Math.max(12, Math.hypot(dx, dy)),
-      angle: Math.atan2(dy, dx),
-      midY: (a.y + b.y) * 0.5,
     };
   }
 
@@ -1046,8 +1049,6 @@ export class SceneManager {
       const metrics = this.getTwoPointerMetrics();
       if (metrics) {
         this.prevPinchDist = metrics.dist;
-        this.prevPinchAngle = metrics.angle;
-        this.prevPinchMidY = metrics.midY;
       }
     }
   };
@@ -1063,24 +1064,10 @@ export class SceneManager {
       if (this.activePointers.size >= 2) {
         const metrics = this.getTwoPointerMetrics();
         if (metrics && this.prevPinchDist > 0) {
+          // Two-finger gesture on touchscreens performs clean pinch zoom only (no accidental twist or tilt)
           const ratio = this.prevPinchDist / metrics.dist;
           this.cameraRig.applyPinchZoom(ratio);
-
-          let dAngle = metrics.angle - this.prevPinchAngle;
-          while (dAngle > Math.PI) dAngle -= Math.PI * 2;
-          while (dAngle < -Math.PI) dAngle += Math.PI * 2;
-          if (Math.abs(dAngle) > 0.002) {
-            this.cameraRig.applyTwistRotate(dAngle);
-          }
-
-          const dMidY = metrics.midY - this.prevPinchMidY;
-          if (Math.abs(dMidY) > 0.5) {
-            this.cameraRig.applyTwoFingerTilt(dMidY);
-          }
-
           this.prevPinchDist = metrics.dist;
-          this.prevPinchAngle = metrics.angle;
-          this.prevPinchMidY = metrics.midY;
         }
         return;
       }

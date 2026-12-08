@@ -10,6 +10,7 @@ import {
   TRAM_STOP_BUILD_COST_CENTS,
   TRANSIT_MODE_LABELS,
   getDifficultyPreset,
+  normalizeHexColor,
   scaleCapexCents,
   type CompanyState,
   type TransitLineState,
@@ -83,7 +84,7 @@ export function handleCreateLine(
   const companyLines = Object.values(state.lines).filter((l) => l.companyId === company.id);
   const code = nextLineCode(state, company.id, mode);
   const lineId = nextId('line');
-  const color = cmd.color || pickNextLineColor(state, company.id, companyLines.length);
+  const color = normalizeHexColor(cmd.color) ?? pickNextLineColor(state, company.id, companyLines.length);
 
   state.lines[lineId] = {
     id: lineId,
@@ -448,7 +449,7 @@ export function handleBuildPlannedLine(
   const companyLines = Object.values(state.lines).filter((l) => l.companyId === company.id);
   const code = nextLineCode(state, company.id, cmd.mode);
   const lineId = nextId('line');
-  const color = pickNextLineColor(state, company.id, companyLines.length);
+  const color = normalizeHexColor(cmd.color) ?? pickNextLineColor(state, company.id, companyLines.length);
 
   const finalIsLoop =
     (hasBidirectional && resolvedStopIds.length >= 3) ||
@@ -928,5 +929,23 @@ export function handleBuildBusLane(
     if (edge) edge.busLane = true;
   }
   router.invalidate();
+  return { ok: true };
+}
+
+export function handleSetLineColor(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'SET_LINE_COLOR' }>
+): CommandResult {
+  const { state } = ctx;
+  const line = state.lines[cmd.lineId];
+  if (!line || line.companyId !== company.id) {
+    return { ok: false, reason: 'Линия не найдена' };
+  }
+  const normalized = normalizeHexColor(cmd.color);
+  if (!normalized) {
+    return { ok: false, reason: 'Некорректный HEX-цвет линии (ожидается #RRGGBB)' };
+  }
+  line.color = normalized;
   return { ok: true };
 }

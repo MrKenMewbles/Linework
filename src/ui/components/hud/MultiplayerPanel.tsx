@@ -3,12 +3,14 @@ import { Copy } from 'lucide-react';
 import type { GameHudSnapshot } from '../../../core';
 import type { MultiplayerSessionInfo } from '../../../net/protocol';
 import { fmtEuro } from '../../utils/format';
+import { ColorPickerField } from '../ColorPickerField';
 
 interface MultiplayerPanelProps {
   snapshot: GameHudSnapshot;
   multiplayer: MultiplayerSessionInfo | null;
   onlineCount: number;
   onCopyInviteLink: () => void;
+  onSetCompanyColor: (color: string) => void;
 }
 
 export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
@@ -16,6 +18,7 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
   multiplayer,
   onlineCount,
   onCopyInviteLink,
+  onSetCompanyColor,
 }) => {
   return (
     <>
@@ -74,10 +77,19 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="font-mono text-slate-400 text-[11px] w-4">#{idx + 1}</span>
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: comp.color }}
-                  />
+                  {isMe ? (
+                    <ColorPickerField
+                      value={comp.color}
+                      onChange={onSetCompanyColor}
+                      size="xs"
+                      title="Цвет вашей компании"
+                    />
+                  ) : (
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: comp.color }}
+                    />
+                  )}
                   <span className="font-semibold text-white truncate">{comp.name}</span>
                   {isMe && <span className="text-[10px] text-sky-300 font-medium">(Вы)</span>}
                   {playerMeta?.isHost && <span className="text-[10px] text-amber-300">Хост</span>}

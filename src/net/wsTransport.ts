@@ -254,6 +254,7 @@ export class WebSocketGameTransport implements IGameTransport {
   static createRoom(params: {
     city: CityConfig;
     playerName: string;
+    playerColor?: string;
     tileProvider: MapTileProvider;
   }): Promise<WebSocketGameTransport> {
     return WebSocketGameTransport.connectAndHandshake(
@@ -261,6 +262,7 @@ export class WebSocketGameTransport implements IGameTransport {
         type: 'room:create',
         reqId,
         playerName: params.playerName,
+        playerColor: params.playerColor,
         city: params.city,
       }),
       params.playerName,
@@ -271,6 +273,7 @@ export class WebSocketGameTransport implements IGameTransport {
   static joinRoom(params: {
     roomCode: string;
     playerName: string;
+    playerColor?: string;
     tileProvider: MapTileProvider;
   }): Promise<WebSocketGameTransport> {
     return WebSocketGameTransport.connectAndHandshake(
@@ -279,6 +282,7 @@ export class WebSocketGameTransport implements IGameTransport {
         reqId,
         roomCode: params.roomCode,
         playerName: params.playerName,
+        playerColor: params.playerColor,
       }),
       params.playerName,
       params.tileProvider

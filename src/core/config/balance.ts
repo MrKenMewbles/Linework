@@ -135,20 +135,31 @@ export function getDifficultyPreset(difficulty?: DifficultyId): DifficultyPreset
 }
 
 // =============================================================================
-// 2. TIME & SIMULATION PACE (1x = ~60 real min/day, 3x = ~20 real min/day)
+// 2. TIME & SIMULATION PACE (1x = 90 real min/day, 2x = 45 min, 3x = 30 min)
 // =============================================================================
+
+const GAME_DAY_REAL_MINUTES_AT_1X = 90;
+const VISUAL_BUS_SPEEDUP_AT_1X = 5.6;
+const VISUAL_DWELL_SPEEDUP_AT_1X = 6.0;
+const SIM_SECONDS_PER_REAL_SEC = 86400 / (GAME_DAY_REAL_MINUTES_AT_1X * 60); // 16 sim-s / real-s
 
 export const TIME_CONFIG = {
   /** Fixed real-time simulation step (sec) for deterministic vehicle integration */
   fixedDtRealSec: 0.05,
-  /** At 1x speed, 1 real second advances 24 sim-seconds (86400 / 24 = 60 min/day) */
-  simSecondsPerRealSec: 24,
+  /** Real minutes for 1 full 24h game day at 1x speed (90 min at 1x, 45 min at 2x, 30 min at 3x) */
+  gameDayRealMinutesAt1x: GAME_DAY_REAL_MINUTES_AT_1X,
+  /** Visual vehicle speed multiplier on screen at 1x */
+  visualBusSpeedupAt1x: VISUAL_BUS_SPEEDUP_AT_1X,
+  /** Visual stop dwell speed multiplier on screen at 1x */
+  visualDwellSpeedupAt1x: VISUAL_DWELL_SPEEDUP_AT_1X,
+  /** Derived: 86400 / (90 * 60) = 16 sim-seconds per real second at 1x */
+  simSecondsPerRealSec: SIM_SECONDS_PER_REAL_SEC,
   /** New games start at 07:30 morning rush */
   startOfDaySec: 7 * 3600 + 30 * 60,
-  /** Decouples street vehicle speed from 24h macro clock so buses move smoothly across 1x-3x */
-  busPhysicalTimeScale: 0.22,
-  /** Decouples stop dwell timer from 24h macro clock */
-  busDwellTimeScale: 0.35,
+  /** Derived: 5.6 / 16 = 0.35 (~12–15 km/h commercial clock speed; 3 km loop in ~15–20 sim min) */
+  busPhysicalTimeScale: VISUAL_BUS_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
+  /** Derived: 6.0 / 16 = 0.375 */
+  busDwellTimeScale: VISUAL_DWELL_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
   /** Allowed simulation speed multipliers */
   allowedSpeeds: [0, 1, 2, 3] as readonly SimSpeed[],
 } as const;
@@ -168,30 +179,56 @@ export const DEMAND_CONFIG = {
   minCellToDestMeters: 120,
   /** Minimum stop-to-stop ride distance (m) below which riders almost always walk instead of paying */
   minUsefulRideMeters: 180,
-  /** Average urban trips per resident equivalent per game day (drives baseFlowRateScale) */
-  tripsPerResidentPerDay: 2.35,
-  /** Base flow rate scalar (sim-sec^-1) calibrated to tripsPerResidentPerDay at 24 sim-s/real-s */
-  baseFlowRateScale: 0.0052,
-  /** Concave cell origin scaling exponent & factor (prevents stop-spam duplication) */
-  cellConcaveExponent: 0.66,
-  cellConcaveScale: 0.42,
-  cellMaxEffOrig: 28,
+
   /**
-   * Fixed external metropolis demand scale (Hill S-curve half-saturation point):
-   * Keeping this independent of unlocked tile count ensures unlocking a new tile
-   * NEVER shrinks ridership on already-working lines in Tile 1, while connecting
-   * additional lines/stops accelerates networkReachFactor super-linearly (network effect).
+   * Single source of truth for building & POI demographics (shared by demand sim & UI analytics).
+   * Converts OSM building floor area and POIs into real residents, jobs, and daily visitors.
    */
-  externalMetroDemandScale: 900,
-  networkReachExponent: 1.85,
+  demographics: {
+    netUsableFloorRatio: 0.58,
+    sqmPerResident: 44,
+    sqmPerJob: 34,
+    floorHeightMeters: 3.4,
+    maxBuildingFootprintSqm: 8000,
+    maxBuildingFloors: 20,
+    /** Base daily visitors generated per unit of OSM POI weight */
+    poiVisitorsPerWeight: 26,
+    /** Diminishing-returns slope for multiple POIs within the same 120m cell */
+    poiCellDiminishingStep: 0.45,
+  },
+
+  /** Transparent daily trip generation rates (zero opaque flow scalars) */
+  trips: {
+    tripsPerResidentPerDay: 2.2,
+    tripsPerJobPerDay: 0.8,
+    tripsPerVisitorPerDay: 0.6,
+    secondsPerDay: 86400,
+  },
+
+  /**
+   * Relative metropolis size denominator: 1 starter tile represents 1 / 3.0 of the baseline
+   * metropolis so unlocking tile 2 never shrinks tile 1 ridership and dense cities never saturate on 1 line.
+   */
+  virtualMetroTileMultiplier: 3.0,
   /** Extra spatial reach synergy per additional distinct transit line reachable from a cell (capped at +3 lines) */
   networkLineSynergyBonus: 0.28,
+
+  /** Crowding & queue-denial penalties in TransitRouter so overloaded lines lose Logit share */
+  crowding: {
+    /** Average line occupancy (%) above which crowding wait penalties begin */
+    occupancyThresholdPct: 80,
+    /** Extra wait added at 100% average occupancy (multiple of line headway) */
+    fullLoadExtraHeadwayMult: 1.3,
+    /** Missed-bus wait penalty multiplier when boarding stop queue exceeds vehicle capacity */
+    queueDenialMultiplier: 0.85,
+  },
+
   /** Maximum waiting queue per stop before overflow */
   stopMaxQueue: 120,
-  /** Base passenger patience at stops (sim-sec, matched to 0.22 physical time scale) */
-  basePatienceSec: 2700,
+  /** Base passenger patience at stops (sim-sec, matched to 0.35 physical time scale) */
+  basePatienceSec: 1800,
   /** Transfer passenger patience at transfer stops (sim-sec) */
-  transferPatienceSec: 2300,
+  transferPatienceSec: 1500,
   /** Trolleybus comfort patience bonus */
   trolleybusPatienceMult: 1.15,
   /** Satisfaction penalty per abandoned passenger */
@@ -199,7 +236,7 @@ export const DEMAND_CONFIG = {
   /** Minimum satisfaction floor */
   minSatisfaction: 20,
   /** Load factor (%) above which a segment is flagged as overloaded / crowded */
-  overloadPenaltyThresholdPct: 88,
+  overloadPenaltyThresholdPct: 85,
   /** Passenger flow cache TTL (sim-sec, 10 in-game minutes) */
   flowCacheTtlSimSec: 600,
   /** Line utilization ramp-up duration (sim-sec) */
@@ -277,8 +314,62 @@ export const TRAFFIC_CONFIG = {
 } as const;
 
 // =============================================================================
-// 5. VEHICLES, LOANS, CONTRACTS & ECONOMY (calibrated for normal = 1.0)
+// 5. VEHICLES, LOANS, CONTRACTS & ECONOMY (capacity-bound OPEX, normal = 1.0)
 // =============================================================================
+
+const DEFAULT_CITY_FARE_CENTS = 180;
+
+/**
+ * Single source of truth tying every vehicle's daily OPEX (fixed upkeep + per-km fuel/energy)
+ * directly to its physical revenue ceiling (`capacity × dailyFullLoadTurnovers × defaultFareCents`).
+ * - Normal (`opexMult = 1.0`): break-even at ~40% average load factor (~2.5× margin ceiling at 100% load)
+ * - Very Hard (`opexMult = 1.55`): break-even at ~62% average load factor (~1.6× margin ceiling at 100% load)
+ * - Trams achieve significantly lower OPEX per seat than rubber-tire buses and articulated buses.
+ */
+export const OPEX_CALIBRATION = {
+  /** Effective full-capacity passenger turnovers per vehicle per 24h day at 100% average load */
+  dailyFullLoadTurnovers: 9.5,
+  /** Reference daily distance driven per active vehicle (km/day at busPhysicalTimeScale = 0.35) */
+  referenceDailyKm: 245,
+  /** Target break-even average load factor on Normal difficulty (38–45% target band; ~60.5% on Very Hard) */
+  normalBreakEvenLoadFactor: 0.39,
+  /** Share of total daily OPEX spent on per-km fuel / electricity by propulsion class */
+  fuelShareByPropulsion: {
+    diesel: 0.26,
+    diesel_artic: 0.28,
+    electric: 0.13,
+    trolleybus: 0.13,
+    tram: 0.12,
+  },
+  /** Relative OPEX-per-seat multiplier compared to standard 12m diesel bus (lower = cheaper per seat) */
+  perSeatEfficiency: {
+    minibus: 1.24,
+    diesel: 1.0,
+    articulated: 0.9,
+    electric: 0.84,
+    trolleybus: 0.8,
+    trolleybus_artic: 0.74,
+    tram_classic: 0.52,
+    tram_modern: 0.46,
+  },
+} as const;
+
+function deriveCapacityBoundOpex(
+  capacity: number,
+  perSeatEfficiencyMult: number,
+  fuelShare: number
+): { dailyUpkeepCents: number; perKmCostCents: number } {
+  const dailyRevenueCeilingCents =
+    capacity * OPEX_CALIBRATION.dailyFullLoadTurnovers * DEFAULT_CITY_FARE_CENTS;
+  const targetDailyOpexCents =
+    dailyRevenueCeilingCents * OPEX_CALIBRATION.normalBreakEvenLoadFactor * perSeatEfficiencyMult;
+  const dailyUpkeepCents = Math.round((targetDailyOpexCents * (1 - fuelShare)) / 500) * 500;
+  const perKmCostCents = Math.max(
+    10,
+    Math.round((targetDailyOpexCents * fuelShare) / OPEX_CALIBRATION.referenceDailyKm)
+  );
+  return { dailyUpkeepCents, perKmCostCents };
+}
 
 export interface BusModelSpec {
   id: BusModelId;
@@ -295,6 +386,47 @@ export interface BusModelSpec {
   description: string;
 }
 
+const OPEX_MINIBUS = deriveCapacityBoundOpex(
+  22,
+  OPEX_CALIBRATION.perSeatEfficiency.minibus,
+  OPEX_CALIBRATION.fuelShareByPropulsion.diesel
+);
+const OPEX_DIESEL = deriveCapacityBoundOpex(
+  55,
+  OPEX_CALIBRATION.perSeatEfficiency.diesel,
+  OPEX_CALIBRATION.fuelShareByPropulsion.diesel
+);
+const OPEX_ARTIC = deriveCapacityBoundOpex(
+  95,
+  OPEX_CALIBRATION.perSeatEfficiency.articulated,
+  OPEX_CALIBRATION.fuelShareByPropulsion.diesel_artic
+);
+const OPEX_ELECTRIC = deriveCapacityBoundOpex(
+  68,
+  OPEX_CALIBRATION.perSeatEfficiency.electric,
+  OPEX_CALIBRATION.fuelShareByPropulsion.electric
+);
+const OPEX_TROLLEY = deriveCapacityBoundOpex(
+  74,
+  OPEX_CALIBRATION.perSeatEfficiency.trolleybus,
+  OPEX_CALIBRATION.fuelShareByPropulsion.trolleybus
+);
+const OPEX_TROLLEY_ARTIC = deriveCapacityBoundOpex(
+  120,
+  OPEX_CALIBRATION.perSeatEfficiency.trolleybus_artic,
+  OPEX_CALIBRATION.fuelShareByPropulsion.trolleybus
+);
+const OPEX_TRAM_CLASSIC = deriveCapacityBoundOpex(
+  150,
+  OPEX_CALIBRATION.perSeatEfficiency.tram_classic,
+  OPEX_CALIBRATION.fuelShareByPropulsion.tram
+);
+const OPEX_TRAM_MODERN = deriveCapacityBoundOpex(
+  215,
+  OPEX_CALIBRATION.perSeatEfficiency.tram_modern,
+  OPEX_CALIBRATION.fuelShareByPropulsion.tram
+);
+
 export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
   minibus: {
     id: 'minibus',
@@ -302,9 +434,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Микроавтобус',
     shortName: 'Мини',
     capacity: 22,
-    purchaseCostCents: 85_000,
-    dailyUpkeepCents: 11_000,
-    perKmCostCents: 38,
+    purchaseCostCents: 32_000,
+    dailyUpkeepCents: OPEX_MINIBUS.dailyUpkeepCents,
+    perKmCostCents: OPEX_MINIBUS.perKmCostCents,
     maxSpeedKmh: 52,
     lengthMeters: 7.4,
     unlockStars: 1,
@@ -316,27 +448,27 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Городской автобус',
     shortName: 'Автобус',
     capacity: 55,
-    purchaseCostCents: 165_000,
-    dailyUpkeepCents: 21_500,
-    perKmCostCents: 60,
+    purchaseCostCents: 52_000,
+    dailyUpkeepCents: OPEX_DIESEL.dailyUpkeepCents,
+    perKmCostCents: OPEX_DIESEL.perKmCostCents,
     maxSpeedKmh: 46,
     lengthMeters: 12.0,
     unlockStars: 1,
-    description: 'Сбалансированная рабочая лошадка для основных магистралей.',
+    description: 'Универсальная рабочая лошадка для любых городских улиц без рельсов.',
   },
   articulated: {
     id: 'articulated',
     mode: 'bus',
     name: 'Сочленённая гармошка',
     shortName: 'Гармошка',
-    capacity: 100,
-    purchaseCostCents: 310_000,
-    dailyUpkeepCents: 28_000,
-    perKmCostCents: 82,
+    capacity: 95,
+    purchaseCostCents: 95_000,
+    dailyUpkeepCents: OPEX_ARTIC.dailyUpkeepCents,
+    perKmCostCents: OPEX_ARTIC.perKmCostCents,
     maxSpeedKmh: 40,
     lengthMeters: 18.0,
     unlockStars: 2,
-    description: 'Высокая вместимость для перегруженных коридоров в час пик.',
+    description: 'Запуск на любой улице без вложений в рельсы, но стоит в пробках и дороже трамвая на место.',
   },
   electric: {
     id: 'electric',
@@ -344,13 +476,13 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Электробус',
     shortName: 'Электро',
     capacity: 68,
-    purchaseCostCents: 295_000,
-    dailyUpkeepCents: 20_000,
-    perKmCostCents: 24,
+    purchaseCostCents: 85_000,
+    dailyUpkeepCents: OPEX_ELECTRIC.dailyUpkeepCents,
+    perKmCostCents: OPEX_ELECTRIC.perKmCostCents,
     maxSpeedKmh: 48,
     lengthMeters: 12.6,
     unlockStars: 3,
-    description: 'Минимальные расходы на километр и тихий ход в центре.',
+    description: 'Минимальный расход энергии на километр и тихий ход в центре без проводов.',
   },
   trolleybus: {
     id: 'trolleybus',
@@ -358,41 +490,41 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Городской троллейбус',
     shortName: 'Троллейбус',
     capacity: 74,
-    purchaseCostCents: 195_000,
-    dailyUpkeepCents: 18_000,
-    perKmCostCents: 22,
+    purchaseCostCents: 72_000,
+    dailyUpkeepCents: OPEX_TROLLEY.dailyUpkeepCents,
+    perKmCostCents: OPEX_TROLLEY.perKmCostCents,
     maxSpeedKmh: 45,
     lengthMeters: 12.2,
     unlockStars: 1,
-    description: 'Экологичный электротранспорт с низким расходом энергии на км.',
+    description: 'Экологичный электротранспорт: дешёвый пробег и повышенный комфорт пассажиров.',
   },
   trolleybus_artic: {
     id: 'trolleybus_artic',
     mode: 'trolleybus',
     name: 'Троллейбус-гармошка',
     shortName: 'Тб-18',
-    capacity: 124,
-    purchaseCostCents: 335_000,
-    dailyUpkeepCents: 27_000,
-    perKmCostCents: 28,
+    capacity: 120,
+    purchaseCostCents: 115_000,
+    dailyUpkeepCents: OPEX_TROLLEY_ARTIC.dailyUpkeepCents,
+    perKmCostCents: OPEX_TROLLEY_ARTIC.perKmCostCents,
     maxSpeedKmh: 42,
     lengthMeters: 18.2,
     unlockStars: 2,
-    description: 'Вместительный сочленённый троллейбус для плотных проспектов.',
+    description: 'Вместительный сочленённый троллейбус с низким расходом энергии для проспектов.',
   },
   tram_classic: {
     id: 'tram_classic',
     mode: 'tram',
     name: 'Классический трамвай T3',
     shortName: 'Трамвай T3',
-    capacity: 135,
-    purchaseCostCents: 300_000,
-    dailyUpkeepCents: 26_500,
-    perKmCostCents: 24,
+    capacity: 150,
+    purchaseCostCents: 145_000,
+    dailyUpkeepCents: OPEX_TRAM_CLASSIC.dailyUpkeepCents,
+    perKmCostCents: OPEX_TRAM_CLASSIC.perKmCostCents,
     maxSpeedKmh: 44,
     lengthMeters: 15.8,
     unlockStars: 1,
-    description: 'Легендарный городской вагон. Бесплатно использует рельсы OSM!',
+    description: '100% иммунитет к пробкам и низкий OPEX на место, но требует рельсы и трамвайные станции.',
   },
   tram_modern: {
     id: 'tram_modern',
@@ -400,13 +532,13 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Низкопольный трамвай 15T',
     shortName: 'Трамвай 15T',
     capacity: 215,
-    purchaseCostCents: 560_000,
-    dailyUpkeepCents: 38_000,
-    perKmCostCents: 30,
+    purchaseCostCents: 220_000,
+    dailyUpkeepCents: OPEX_TRAM_MODERN.dailyUpkeepCents,
+    perKmCostCents: OPEX_TRAM_MODERN.perKmCostCents,
     maxSpeedKmh: 50,
     lengthMeters: 23.5,
     unlockStars: 2,
-    description: 'Трёхсекционный магистральный трамвай для максимальных потоков.',
+    description: 'Трёхсекционный магистральный флагман: минимальная цена места и полная защита от пробок.',
   },
 };
 

@@ -27,6 +27,50 @@ interface VehicleShopModalProps {
   onBuyVehicle: (modelId: BusModelId, lineId: string) => void;
 }
 
+type RoleBadgeTone = 'emerald' | 'sky' | 'amber' | 'rose';
+
+const VEHICLE_ROLE_BADGES: Record<BusModelId, Array<{ label: string; tone: RoleBadgeTone }>> = {
+  minibus: [
+    { label: 'Без рельсов', tone: 'sky' },
+    { label: 'Быстрый старт', tone: 'emerald' },
+  ],
+  diesel: [
+    { label: 'Без рельсов', tone: 'sky' },
+    { label: 'Универсал', tone: 'emerald' },
+  ],
+  articulated: [
+    { label: 'Без рельсов (€0 инфра)', tone: 'sky' },
+    { label: 'Стоит в пробках', tone: 'rose' },
+  ],
+  electric: [
+    { label: 'Без проводов', tone: 'sky' },
+    { label: 'Эко · дёшево/км', tone: 'emerald' },
+  ],
+  trolleybus: [
+    { label: 'Эко · тихий', tone: 'emerald' },
+    { label: 'Контактная сеть', tone: 'amber' },
+  ],
+  trolleybus_artic: [
+    { label: 'Высокая вмест.', tone: 'emerald' },
+    { label: 'Стоит в пробках', tone: 'rose' },
+  ],
+  tram_classic: [
+    { label: '100% без пробок', tone: 'emerald' },
+    { label: 'Нужны рельсы', tone: 'amber' },
+  ],
+  tram_modern: [
+    { label: '100% без пробок', tone: 'emerald' },
+    { label: 'Мин. €/место', tone: 'sky' },
+  ],
+};
+
+const ROLE_BADGE_TONE_CLASSES: Record<RoleBadgeTone, string> = {
+  emerald: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+  sky: 'bg-sky-500/15 text-sky-300 border-sky-500/35',
+  amber: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+  rose: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+};
+
 /**
  * Crisp live-colored architectural side-profile SVG illustration for each vehicle model.
  */
@@ -399,7 +443,7 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                   </span>
                 </div>
 
-                <div className="flex items-start justify-between gap-2 mb-1">
+                <div className="flex items-start justify-between gap-2 mb-1.5">
                   <h3 className="text-sm font-semibold text-white">{m.name}</h3>
                   {locked && (
                     <span className="flex items-center gap-0.5 text-[11px] text-amber-400 font-semibold shrink-0">
@@ -407,6 +451,17 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                       {m.unlockStars}★
                     </span>
                   )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                  {VEHICLE_ROLE_BADGES[m.id].map((badge) => (
+                    <span
+                      key={badge.label}
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${ROLE_BADGE_TONE_CLASSES[badge.tone]}`}
+                    >
+                      {badge.label}
+                    </span>
+                  ))}
                 </div>
 
                 <p className="text-xs text-slate-400 mb-3 leading-relaxed">{m.description}</p>
@@ -453,6 +508,13 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                     </span>
                     <span className="font-mono tabular-nums text-slate-200">
                       €{(perKmCostCents / 100).toFixed(2)}/км · {fmtEuro(dailyUpkeepCents)}/д
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span>Содержание на 1 место</span>
+                    <span className="font-mono tabular-nums text-sky-300">
+                      €{(dailyUpkeepCents / 100 / Math.max(1, m.capacity)).toFixed(2)}/место/д
                     </span>
                   </div>
                 </div>

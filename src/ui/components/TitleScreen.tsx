@@ -27,13 +27,18 @@ import {
 } from '../../core';
 import type { RoomSummary } from '../../net/protocol';
 import { TilePickerMap } from './TilePickerMap';
+import {
+  ColorPickerField,
+  loadStoredPlayerColor,
+  saveStoredPlayerColor,
+} from './ColorPickerField';
 
 interface TitleScreenProps {
   hasSavedGame: boolean;
   initialRoomCode?: string;
   onStartCity: (city: CityConfig) => void;
-  onCreateRoom: (city: CityConfig, playerName: string) => void;
-  onJoinRoom: (roomCode: string, playerName: string) => void;
+  onCreateRoom: (city: CityConfig, playerName: string, playerColor: string) => void;
+  onJoinRoom: (roomCode: string, playerName: string, playerColor: string) => void;
   onContinueSave: () => void;
   onImportSave: (file: File) => void;
   onOpenArchitecture: () => void;
@@ -61,9 +66,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     initialRoomCode ? 'multiplayer' : 'solo'
   );
   const [playerName, setPlayerName] = useState('Городской Транзит');
+  const [playerColor, setPlayerColor] = useState<string>(() => loadStoredPlayerColor('#38bdf8'));
   const [roomCodeInput, setRoomCodeInput] = useState(initialRoomCode);
   const [activeRooms, setActiveRooms] = useState<RoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
+
+  const handlePlayerColorChange = (hex: string) => {
+    setPlayerColor(hex);
+    saveStoredPlayerColor(hex);
+  };
 
   const [selectedId, setSelectedId] = useState(CITY_PRESETS[0].id);
   const [customCity, setCustomCity] = useState<CustomSelection | null>(null);
@@ -151,6 +162,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     const isCustomTileOffset =
       chosenTile.x !== defaultTile.x || chosenTile.y !== defaultTile.y;
 
+    const cleanName = playerName.trim() || 'Городской Транзит';
     if (customCity) {
       return {
         id: `custom_${chosenTile.x}_${chosenTile.y}`,
@@ -163,6 +175,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         seed: Math.abs(Math.round(tileCenterLat * 10000 + tileCenterLon * 10000)),
         ignoreOneWay: ignoreOneWay || undefined,
         difficulty,
+        playerName: cleanName,
+        playerColor,
       };
     }
 
@@ -177,13 +191,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       centerTile: chosenTile,
       ignoreOneWay: ignoreOneWay || undefined,
       difficulty,
+      playerName: cleanName,
+      playerColor,
     };
   };
 
   const handleLaunch = () => {
     const city = buildSelectedCityConfig();
     if (playMode === 'multiplayer') {
-      onCreateRoom(city, playerName.trim() || 'Городской Транзит');
+      onCreateRoom(city, playerName.trim() || 'Городской Транзит', playerColor);
     } else {
       onStartCity(city);
     }
@@ -192,7 +208,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const handleJoinSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (roomCodeInput.trim().length < 4) return;
-    onJoinRoom(roomCodeInput.trim(), playerName.trim() || 'Перевозчик');
+    onJoinRoom(roomCodeInput.trim(), playerName.trim() || 'Перевозчик', playerColor);
   };
 
   const handleSearch = async (e: React.FormEvent) => {
@@ -308,16 +324,25 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
               <div className="md:col-span-5">
                 <label className="block text-xs text-slate-400 mb-1">
-                  Название вашей транспортной компании
+                  Название и цвет вашей компании
                 </label>
-                <input
-                  type="text"
-                  maxLength={24}
-                  value={playerName}
-                  onChange={(e) => setPlayerName(e.target.value)}
-                  placeholder="Например: Экспресс Прага"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={24}
+                    value={playerName}
+                    onChange={(e) => setPlayerName(e.target.value)}
+                    placeholder="Например: Экспресс Прага"
+                    className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                  />
+                  <ColorPickerField
+                    value={playerColor}
+                    onChange={handlePlayerColorChange}
+                    size="md"
+                    showHexText
+                    title="Цвет компании"
+                  />
+                </div>
               </div>
 
               <form onSubmit={handleJoinSubmit} className="md:col-span-7 flex items-end gap-2">
@@ -366,7 +391,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       key={room.roomCode}
                       type="button"
                       onClick={() =>
-                        onJoinRoom(room.roomCode, playerName.trim() || 'Перевозчик')
+                        onJoinRoom(room.roomCode, playerName.trim() || 'Перевозчик', playerColor)
                       }
                       className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-950/80 hover:bg-slate-800 border border-slate-800 hover:border-emerald-400/60 text-left transition-colors cursor-pointer"
                     >
@@ -524,6 +549,25 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 {DIFFICULTY_PRESETS[difficulty].description}
               </p>
             </div>
+
+            {playMode === 'solo' && (
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-800">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-200">Цвет компании и стартовой линии</div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    Любой оттенок RGB/HEX · можно менять прямо в игре
+                  </div>
+                </div>
+                <ColorPickerField
+                  value={playerColor}
+                  onChange={handlePlayerColorChange}
+                  size="sm"
+                  showHexText
+                  placement="top"
+                  title="Цвет компании"
+                />
+              </div>
+            )}
 
             <label className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 cursor-pointer select-none">
               <input

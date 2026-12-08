@@ -8,6 +8,7 @@ import {
   DIFFICULTY_PRESETS,
   ECONOMY_CONFIG,
   LOAN_OFFERS,
+  OPEX_CALIBRATION,
   TIME_CONFIG,
   TRAFFIC_CONFIG,
   computeFareDemandFactor,
@@ -30,6 +31,7 @@ export {
   DIFFICULTY_PRESETS,
   ECONOMY_CONFIG,
   LOAN_OFFERS,
+  OPEX_CALIBRATION,
   TIME_CONFIG,
   TRAFFIC_CONFIG,
   computeFareDemandFactor,
@@ -90,6 +92,15 @@ export const COMPANY_PALETTE = [
   '#a855f7',
   '#fb923c',
 ];
+
+const STRICT_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+/** Strictly validates and normalizes a 6-digit hex color (#rrggbb) or returns null */
+export function normalizeHexColor(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  if (!STRICT_HEX_COLOR_RE.test(raw)) return null;
+  return raw.toLowerCase();
+}
 
 export type OverlayMapMode = 'none' | 'potential' | 'coverage' | 'traffic' | 'accessibility';
 
@@ -512,6 +523,10 @@ export interface DemandCell {
   x: number;
   y: number;
   tileKey: TileKey;
+  /** Calibrated urban demographics stored directly on the cell (shared single source of truth) */
+  residents: number;
+  jobs: number;
+  visitors: number;
   residentialWeight: number;
   workWeight: number;
   funWeight: number;
@@ -625,6 +640,10 @@ export interface CityConfig {
   ignoreOneWay?: boolean;
   /** Game difficulty preset (defaults to 'normal') */
   difficulty?: DifficultyId;
+  /** Optional player company display name */
+  playerName?: string;
+  /** Optional player company hex color (#rrggbb) */
+  playerColor?: string;
 }
 
 export interface WorldState {

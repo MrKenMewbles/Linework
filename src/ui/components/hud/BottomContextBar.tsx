@@ -23,6 +23,7 @@ import {
 import type { BlueprintPlanState, ToastNotice } from '../../hooks/useGameController';
 import { fmtEuro, fmtEuroExact } from '../../utils/format';
 import { InfoTip, ModeGlyph } from '../InfoTip';
+import { ColorPickerField } from '../ColorPickerField';
 
 interface BottomContextBarProps {
   hoverHint: string | null;
@@ -44,6 +45,7 @@ interface BottomContextBarProps {
   onSetLinesVisibility: (lineIds: string[], visible: boolean) => void;
   selectStop: (id: string | null) => void;
   onSetPlanMode: (mode: TransitMode) => void;
+  onSetPlanColor: (color: string) => void;
   onTogglePlanLoop: () => void;
   onUndoPlanStop: () => void;
   onRedoPlanStop: () => void;
@@ -78,6 +80,7 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   onSetLinesVisibility,
   selectStop,
   onSetPlanMode,
+  onSetPlanColor,
   onTogglePlanLoop,
   onUndoPlanStop,
   onRedoPlanStop,
@@ -171,6 +174,14 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
                 </button>
               ))}
             </div>
+
+            <ColorPickerField
+              value={plan.color}
+              onChange={onSetPlanColor}
+              size="sm"
+              placement="top"
+              title="Цвет новой линии"
+            />
 
             <div className="flex items-center gap-3">
               <div>

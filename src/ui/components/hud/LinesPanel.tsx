@@ -29,6 +29,7 @@ import type { InteractionTool } from '../../../scene';
 import { fmtEuro } from '../../utils/format';
 import { InfoTip, ModeGlyph } from '../InfoTip';
 import { LineEditorPanel } from '../LineEditorPanel';
+import { ColorPickerField } from '../ColorPickerField';
 
 interface LinesPanelProps {
   cashCents: number;
@@ -56,6 +57,7 @@ interface LinesPanelProps {
   onToggleLineLoop: (lineId: string) => void;
   onFocusPoint: (x: number, y: number, dist?: number) => void;
   onSetLineFare: (lineId: string, fareCents: number) => void;
+  onSetLineColor: (lineId: string, color: string) => void;
   onOpenLineStats: (lineId: string) => void;
   onSetLineLoadMap: (lineId: string) => void;
   onToggleHeadwayHold: (lineId: string) => void;
@@ -90,6 +92,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   onToggleLineLoop,
   onFocusPoint,
   onSetLineFare,
+  onSetLineColor,
   onOpenLineStats,
   onSetLineLoadMap,
   onToggleHeadwayHold,
@@ -380,10 +383,19 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
           <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-700/80 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className="w-3 h-3 rounded-full shrink-0"
-                  style={{ backgroundColor: selectedLine.color }}
-                />
+                {isSelectedLineMine ? (
+                  <ColorPickerField
+                    value={selectedLine.color}
+                    onChange={(hex) => onSetLineColor(selectedLine.id, hex)}
+                    size="xs"
+                    title={`Цвет линии ${selectedLine.code}`}
+                  />
+                ) : (
+                  <span
+                    className="w-3 h-3 rounded-full shrink-0"
+                    style={{ backgroundColor: selectedLine.color }}
+                  />
+                )}
                 <ModeGlyph mode={selectedLine.mode} className="w-4 h-4 text-sky-300 shrink-0" />
                 <span className="font-semibold text-white truncate">{selectedLine.name}</span>
               </div>

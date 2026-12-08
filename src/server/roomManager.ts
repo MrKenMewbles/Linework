@@ -8,6 +8,7 @@ import {
   TIME_CONFIG,
   generateFallbackTile,
   isValidDifficultyId,
+  normalizeHexColor,
   parseMvtTile,
   parseTileKey,
   type BusModelId,
@@ -49,6 +50,8 @@ const ALLOWED_COMMAND_TYPES = new Set<GameCommand['type']>([
   'INSERT_STOP_INTO_LINE',
   'TOGGLE_LINE_LOOP',
   'SET_LINE_FARE',
+  'SET_LINE_COLOR',
+  'SET_COMPANY_COLOR',
   'SET_ALL_FARES',
   'TOGGLE_HEADWAY_HOLD',
   'DELETE_LINE',
@@ -128,6 +131,10 @@ export function sanitizeRoomCode(raw: unknown): string {
     .slice(0, 10);
 }
 
+export function sanitizeHexColor(raw: unknown): string | null {
+  return normalizeHexColor(raw);
+}
+
 export function sanitizeCityConfig(raw: unknown): CityConfig | null {
   if (!raw || typeof raw !== 'object') return null;
   const c = raw as Partial<CityConfig>;
@@ -179,6 +186,9 @@ export function sanitizeCityConfig(raw: unknown): CityConfig | null {
         : 104729,
     ignoreOneWay: c.ignoreOneWay === true ? true : undefined,
     difficulty: isValidDifficultyId(c.difficulty) ? c.difficulty : 'normal',
+    playerName:
+      typeof c.playerName === 'string' ? sanitizePlayerName(c.playerName) : undefined,
+    playerColor: sanitizeHexColor(c.playerColor) ?? undefined,
   };
 }
 
@@ -299,9 +309,15 @@ export function validateGameCommand(
       if (!isNonEmptyStr(c.stopId, 64)) return { ok: false, reason: 'Не указана остановка' };
       return { ok: true, command: { type: 'REMOVE_STOP', companyId, stopId: c.stopId } };
 
-    case 'CREATE_LINE':
+    case 'CREATE_LINE': {
       if (c.mode !== undefined && (typeof c.mode !== 'string' || !VALID_TRANSIT_MODES.has(c.mode))) {
         return { ok: false, reason: 'Некорректный вид транспорта' };
+      }
+      let color: string | undefined;
+      if (c.color !== undefined) {
+        const cleanColor = sanitizeHexColor(c.color);
+        if (!cleanColor) return { ok: false, reason: 'Некорректный HEX-цвет линии' };
+        color = cleanColor;
       }
       return {
         ok: true,
@@ -310,9 +326,10 @@ export function validateGameCommand(
           companyId,
           mode: (c.mode as TransitMode | undefined) ?? 'bus',
           name: typeof c.name === 'string' ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64) : undefined,
-          color: typeof c.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : undefined,
+          color,
         },
       };
+    }
 
     case 'BUILD_PLANNED_LINE': {
       if (typeof c.mode !== 'string' || !VALID_TRANSIT_MODES.has(c.mode)) {
@@ -320,6 +337,12 @@ export function validateGameCommand(
       }
       if (!Array.isArray(c.stops) || c.stops.length < 2 || c.stops.length > 64) {
         return { ok: false, reason: 'Некорректный список остановок линии' };
+      }
+      let color: string | undefined;
+      if (c.color !== undefined) {
+        const cleanColor = sanitizeHexColor(c.color);
+        if (!cleanColor) return { ok: false, reason: 'Некорректный HEX-цвет линии' };
+        color = cleanColor;
       }
       const validatedStops: PlannedStopDraft[] = [];
       for (const s of c.stops) {
@@ -336,6 +359,7 @@ export function validateGameCommand(
           isLoop: Boolean(c.isLoop),
           stops: validatedStops,
           name: typeof c.name === 'string' ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64) : undefined,
+          color,
         },
       };
     }
@@ -399,6 +423,25 @@ export function validateGameCommand(
         return { ok: false, reason: 'Некорректная цена билета' };
       }
       return { ok: true, command: { type: 'SET_LINE_FARE', companyId, lineId: c.lineId, fareCents: c.fareCents } };
+
+    case 'SET_LINE_COLOR': {
+      if (!isNonEmptyStr(c.lineId, 64)) {
+        return { ok: false, reason: 'Не указана линия' };
+      }
+      const cleanColor = sanitizeHexColor(c.color);
+      if (!cleanColor) {
+        return { ok: false, reason: 'Некорректный HEX-цвет линии' };
+      }
+      return { ok: true, command: { type: 'SET_LINE_COLOR', companyId, lineId: c.lineId, color: cleanColor } };
+    }
+
+    case 'SET_COMPANY_COLOR': {
+      const cleanColor = sanitizeHexColor(c.color);
+      if (!cleanColor) {
+        return { ok: false, reason: 'Некорректный HEX-цвет компании' };
+      }
+      return { ok: true, command: { type: 'SET_COMPANY_COLOR', companyId, color: cleanColor } };
+    }
 
     case 'SET_ALL_FARES':
       if (!isFiniteNum(c.fareCents)) {
@@ -736,11 +779,17 @@ export class MultiplayerRoomManager {
         }
 
         const hostCompanyId = 'company-1';
+        const hostColor =
+          sanitizeHexColor(msg.playerColor) ??
+          sanitizeHexColor(city.playerColor) ??
+          COMPANY_PALETTE[0];
+        city.playerName = playerName;
+        city.playerColor = hostColor;
         const engine = new CoreEngine(city, [initialTile], hostCompanyId, true);
         const hostCompany = engine.getState().companies[hostCompanyId];
         if (hostCompany) {
           hostCompany.name = playerName;
-          hostCompany.color = COMPANY_PALETTE[0];
+          hostCompany.color = hostColor;
         }
 
         const reconnectToken = generateToken();
@@ -748,7 +797,7 @@ export class MultiplayerRoomManager {
         const playerSession: RoomPlayerSession = {
           companyId: hostCompanyId,
           name: playerName,
-          color: COMPANY_PALETTE[0],
+          color: hostColor,
           reconnectToken,
           socket: ws,
           lastSeenMs: now,
@@ -856,7 +905,8 @@ export class MultiplayerRoomManager {
 
         const idx = room.players.size;
         const companyId = `company-${idx + 1}`;
-        const color = COMPANY_PALETTE[idx % COMPANY_PALETTE.length];
+        const color =
+          sanitizeHexColor(msg.playerColor) ?? COMPANY_PALETTE[idx % COMPANY_PALETTE.length];
         room.engine.addCompany(companyId, playerName, color, false);
 
         session = {
@@ -981,6 +1031,13 @@ export class MultiplayerRoomManager {
       sendJson(ws, { type: 'cmd:result', reqId, result });
 
       if (result.ok) {
+        if (safeCmd.type === 'SET_COMPANY_COLOR') {
+          const session = room.players.get(binding.companyId);
+          if (session) {
+            session.color = safeCmd.color;
+            this.broadcastPlayers(room);
+          }
+        }
         if (safeCmd.type !== 'SET_SPEED') {
           this.broadcastWorldSync(room);
         }

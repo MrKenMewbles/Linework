@@ -1,6 +1,7 @@
 import type { CommandResult, GameCommand, PlannedStopDraft, TransitMode } from '../commands';
 import {
   COMPANY_PALETTE,
+  normalizeHexColor,
   type BlueprintLineForecast,
   type CityConfig,
   type CompanyState,
@@ -66,6 +67,7 @@ import {
   handleDeleteLine,
   handleInsertStopIntoLine,
   handleSetAllFares,
+  handleSetLineColor,
   handleSetLineFare,
   handleSetLineStops,
   handleToggleHeadwayHold,
@@ -98,7 +100,7 @@ import {
 
 /** Fixed real-time simulation step (seconds) for deterministic, silky-smooth vehicle motion */
 export const FIXED_DT_REAL_SEC = TIME_CONFIG.fixedDtRealSec;
-/** At 1x speed, 1 real second advances 24 in-game seconds (1 game day = 60 min at 1x, 20 min at 3x) */
+/** Derived from TIME_CONFIG.gameDayRealMinutesAt1x (16 sim-s/real-s: 90 min at 1x, 45 min at 2x, 30 min at 3x) */
 const SIM_SECONDS_PER_REAL_SEC = TIME_CONFIG.simSecondsPerRealSec;
 const START_OF_DAY_SEC = TIME_CONFIG.startOfDaySec;
 
@@ -139,8 +141,8 @@ export class CoreEngine {
 
     const company: CompanyState = {
       id: playerCompanyId,
-      name: 'Городской Транзит',
-      color: '#38bdf8',
+      name: city.playerName?.trim() || 'Городской Транзит',
+      color: normalizeHexColor(city.playerColor) ?? '#38bdf8',
       cashCents: startingCashCents,
       unlockedTileKeys: [...unlockedKeys],
       loans: [],
@@ -198,7 +200,8 @@ export class CoreEngine {
     }
 
     const idx = Object.keys(this.state.companies).length;
-    const assignedColor = color || COMPANY_PALETTE[idx % COMPANY_PALETTE.length];
+    const assignedColor =
+      normalizeHexColor(color) ?? COMPANY_PALETTE[idx % COMPANY_PALETTE.length];
     const company: CompanyState = {
       id: companyId,
       name: name.trim() || `Перевозчик #${idx + 1}`,
@@ -437,6 +440,16 @@ export class CoreEngine {
         return handleToggleLineLoop(ctx, company, cmd);
       case 'SET_LINE_FARE':
         return handleSetLineFare(ctx, company, cmd);
+      case 'SET_LINE_COLOR':
+        return handleSetLineColor(ctx, company, cmd);
+      case 'SET_COMPANY_COLOR': {
+        const normalized = normalizeHexColor(cmd.color);
+        if (!normalized) {
+          return { ok: false, reason: 'Некорректный HEX-цвет компании (ожидается #RRGGBB)' };
+        }
+        company.color = normalized;
+        return { ok: true };
+      }
       case 'SET_ALL_FARES':
         return handleSetAllFares(ctx, company, cmd);
       case 'TOGGLE_HEADWAY_HOLD':

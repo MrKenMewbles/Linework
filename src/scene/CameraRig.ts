@@ -16,19 +16,36 @@ export class CameraRig {
   readonly target = new THREE.Vector3(0, 0, 0);
   readonly targetGoal = new THREE.Vector3(0, 0, 0);
 
+  private static readonly DEFAULT_PITCH = 0.88;
+  private static readonly MOBILE_LOCKED_PITCH = 1.22;
+
   private yaw = -0.32;
   private yawGoal = -0.32;
-  private pitch = 0.88;
-  private pitchGoal = 0.88;
+  private pitch = CameraRig.DEFAULT_PITCH;
+  private pitchGoal = CameraRig.DEFAULT_PITCH;
   private distance = 440;
   private distanceGoal = 440;
   private currentZoomBand = 1;
+  private mobilePitchLock = false;
 
   private keysPressed = new Set<string>();
   private followBusId: string | null = null;
 
   constructor(camera: THREE.PerspectiveCamera) {
     this.camera = camera;
+  }
+
+  setMobilePitchLock(enabled: boolean): void {
+    this.mobilePitchLock = enabled;
+    if (enabled) {
+      this.pitch = CameraRig.MOBILE_LOCKED_PITCH;
+      this.pitchGoal = CameraRig.MOBILE_LOCKED_PITCH;
+    }
+  }
+
+  rotateYawBy(deltaRad: number): void {
+    if (!Number.isFinite(deltaRad)) return;
+    this.yawGoal += deltaRad;
   }
 
   getDistance(): number {
@@ -66,7 +83,9 @@ export class CameraRig {
   reset(): void {
     this.targetGoal.set(0, 0, 0);
     this.yawGoal = -0.32;
-    this.pitchGoal = 0.88;
+    this.pitchGoal = this.mobilePitchLock
+      ? CameraRig.MOBILE_LOCKED_PITCH
+      : CameraRig.DEFAULT_PITCH;
     this.distanceGoal = 440;
   }
 
@@ -89,7 +108,11 @@ export class CameraRig {
 
   applyDragRotate(dx: number, dy: number): void {
     this.yawGoal -= dx * 0.0055;
-    this.pitchGoal = THREE.MathUtils.clamp(this.pitchGoal + dy * 0.005, 0.36, 1.38);
+    if (this.mobilePitchLock) {
+      this.pitchGoal = CameraRig.MOBILE_LOCKED_PITCH;
+    } else {
+      this.pitchGoal = THREE.MathUtils.clamp(this.pitchGoal + dy * 0.005, 0.36, 1.38);
+    }
   }
 
   applyDragPan(dx: number, dy: number): void {
@@ -112,7 +135,7 @@ export class CameraRig {
   }
 
   applyTwoFingerTilt(dy: number): void {
-    if (!Number.isFinite(dy)) return;
+    if (!Number.isFinite(dy) || this.mobilePitchLock) return;
     this.pitchGoal = THREE.MathUtils.clamp(this.pitchGoal + dy * 0.0045, 0.36, 1.38);
   }
 
