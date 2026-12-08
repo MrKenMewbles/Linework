@@ -134,10 +134,7 @@ export class WebSocketGameTransport implements IGameTransport {
     this.mirrorEngine.loadSerialized(params.serialized, params.initialTiles);
     this.mirrorEngine.applyLiveRuntimeSync(params.snapshot, params.busPoses, params.liveRuntime);
 
-    for (const pose of params.busPoses) {
-      this.prevPoses.set(pose.id, pose);
-      this.nextPoses.set(pose.id, pose);
-    }
+    this.resetPoseBuffers(params.busPoses);
 
     if (params.closedDuringLoad || params.ws.readyState !== WebSocket.OPEN) {
       this.ws = null;
@@ -453,7 +450,7 @@ export class WebSocketGameTransport implements IGameTransport {
           this.connectionStatus = 'connected';
           this.latestSnapshot = msg.snapshot;
           if (msg.liveRuntime) this.latestLiveRuntime = msg.liveRuntime;
-          this.updatePoseBuffers(msg.busPoses);
+          this.resetPoseBuffers(msg.busPoses);
           this.bindSocketHandlers(ws);
           this.enqueueWorldSync(msg.unlockedTileKeys, msg.serialized);
           this.emitSession();
@@ -552,7 +549,21 @@ export class WebSocketGameTransport implements IGameTransport {
       });
   }
 
+  private resetPoseBuffers(poses: LiveBusPose[]): void {
+    this.prevPoses.clear();
+    this.nextPoses.clear();
+    for (const pose of poses) {
+      this.prevPoses.set(pose.id, pose);
+      this.nextPoses.set(pose.id, pose);
+    }
+    this.lastPoseTimeMs = performance.now();
+  }
+
   private updatePoseBuffers(incoming: LiveBusPose[]): void {
+    // Snapshot currently interpolated positions as the new interpolation origin
+    // BEFORE updating poseStepMs and lastPoseTimeMs (otherwise alpha would be 0).
+    const currentRendered = this.getLiveBusPoses();
+
     const now = performance.now();
     const dt = now - this.lastPoseTimeMs;
     if (dt >= 40 && dt <= 600) {
@@ -560,8 +571,6 @@ export class WebSocketGameTransport implements IGameTransport {
     }
     this.lastPoseTimeMs = now;
 
-    // Snapshot currently interpolated positions as the new interpolation origin
-    const currentRendered = this.getLiveBusPoses();
     this.prevPoses.clear();
     for (const p of currentRendered) {
       this.prevPoses.set(p.id, p);
@@ -611,7 +620,7 @@ export class WebSocketGameTransport implements IGameTransport {
 
   getLiveBusPoses(): LiveBusPose[] {
     const elapsed = Math.max(0, performance.now() - this.lastPoseTimeMs);
-    const alpha = Math.min(1.12, elapsed / Math.max(80, this.poseStepMs));
+    const alpha = Math.min(1, elapsed / Math.max(80, this.poseStepMs));
     const result: LiveBusPose[] = [];
 
     for (const [id, next] of this.nextPoses.entries()) {
@@ -630,7 +639,7 @@ export class WebSocketGameTransport implements IGameTransport {
         ...next,
         x: prev.x + (next.x - prev.x) * alpha,
         y: prev.y + (next.y - prev.y) * alpha,
-        angle: lerpAngle(prev.angle, next.angle, Math.min(1, alpha)),
+        angle: lerpAngle(prev.angle, next.angle, alpha),
       });
     }
 
