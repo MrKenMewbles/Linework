@@ -618,17 +618,639 @@ export function buildTileRoadsGroup(
   };
 }
 
+export interface SmoothRibbonSample {
+  x: number;
+  y: number;
+  width: number;
+  elevY: number;
+  offset: number;
+}
+
+export interface SmoothRibbonOptions {
+  closed?: boolean;
+  roundCaps?: boolean;
+  filletCorners?: boolean;
+}
+
+function dedupeRibbonSamples(
+  samples: SmoothRibbonSample[],
+  closed: boolean
+): SmoothRibbonSample[] {
+  if (samples.length < 2) return [];
+  const out: SmoothRibbonSample[] = [samples[0]];
+  for (let i = 1; i < samples.length; i++) {
+    const prev = out[out.length - 1];
+    const curr = samples[i];
+    if (Math.hypot(curr.x - prev.x, curr.y - prev.y) > 0.22) {
+      out.push(curr);
+    }
+  }
+  if (closed && out.length >= 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (Math.hypot(last.x - first.x, last.y - first.y) <= 0.22) {
+      out.pop();
+    }
+  }
+  return out;
+}
+
 /**
- * Builds a clean, flat, centered/slot-offset ribbon geometry for semi-transparent transit lines.
- * Ideal for side-by-side shared corridors without visual clutter or obscuring road arrows.
+ * Replaces sharp interior corners (e.g. 90° T-intersections and faceted roundabout bends)
+ * with smooth quadratic Bezier fillets while clamping pullback to <= 42% of each adjacent segment.
+ */
+function filletRibbonCenterline(
+  samples: SmoothRibbonSample[],
+  closed: boolean
+): SmoothRibbonSample[] {
+  const n = samples.length;
+  if (n < 3) return samples;
+
+  const out: SmoothRibbonSample[] = [];
+  const startIdx = closed ? 0 : 1;
+  const endIdx = closed ? n - 1 : n - 2;
+
+  if (!closed) {
+    out.push(samples[0]);
+  }
+
+  for (let i = startIdx; i <= endIdx; i++) {
+    const prev = samples[(i - 1 + n) % n];
+    const curr = samples[i];
+    const next = samples[(i + 1) % n];
+
+    const v1x = curr.x - prev.x;
+    const v1y = curr.y - prev.y;
+    const l1 = Math.hypot(v1x, v1y);
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const l2 = Math.hypot(v2x, v2y);
+
+    if (l1 < 0.3 || l2 < 0.3) {
+      out.push(curr);
+      continue;
+    }
+
+    const u1x = v1x / l1;
+    const u1y = v1y / l1;
+    const u2x = v2x / l2;
+    const u2y = v2y / l2;
+    const cosTurn = Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y));
+    const turnAngle = Math.acos(cosTurn);
+
+    // Leave near-straight segments and extreme >160° hairpins unfilleted (round-join handles hairpins)
+    if (turnAngle < 0.22 || turnAngle > 2.8) {
+      out.push(curr);
+      continue;
+    }
+
+    const tanHalf = Math.tan(turnAngle * 0.5);
+    const targetRadius = Math.max(curr.width * 1.25, 4.2);
+    const pullback = Math.min(targetRadius * tanHalf, l1 * 0.42, l2 * 0.42);
+    if (pullback < 0.45) {
+      out.push(curr);
+      continue;
+    }
+
+    const t1 = pullback / l1;
+    const t2 = pullback / l2;
+    const inX = curr.x - u1x * pullback;
+    const inY = curr.y - u1y * pullback;
+    const inW = curr.width + (prev.width - curr.width) * t1;
+    const inElev = curr.elevY + (prev.elevY - curr.elevY) * t1;
+    const inOff = curr.offset + (prev.offset - curr.offset) * t1;
+
+    const outX = curr.x + u2x * pullback;
+    const outY = curr.y + u2y * pullback;
+    const outW = curr.width + (next.width - curr.width) * t2;
+    const outElev = curr.elevY + (next.elevY - curr.elevY) * t2;
+    const outOff = curr.offset + (next.offset - curr.offset) * t2;
+
+    const steps = Math.max(2, Math.min(6, Math.ceil(turnAngle / (Math.PI / 10))));
+    for (let k = 0; k <= steps; k++) {
+      const t = k / steps;
+      const mt = 1 - t;
+      const bx = mt * mt * inX + 2 * mt * t * curr.x + t * t * outX;
+      const by = mt * mt * inY + 2 * mt * t * curr.y + t * t * outY;
+      out.push({
+        x: bx,
+        y: by,
+        width: inW + (outW - inW) * t,
+        elevY: inElev + (outElev - inElev) * t,
+        offset: inOff + (outOff - inOff) * t,
+      });
+    }
+  }
+
+  if (!closed) {
+    out.push(samples[n - 1]);
+  }
+
+  return dedupeRibbonSamples(out, closed);
+}
+
+/**
+ * Offsets each centerline sample laterally by `sample.offset` along the miter-scaled
+ * right-hand normal, collapsing any tiny inverted inner-turn kinks.
+ */
+export function computeSmoothRibbonSpine(
+  rawSamples: SmoothRibbonSample[],
+  options?: SmoothRibbonOptions
+): { spine: SmoothRibbonSample[]; closed: boolean } {
+  let closed = Boolean(options?.closed);
+  let samples = dedupeRibbonSamples(rawSamples, closed);
+  if (samples.length < 2) return { spine: [], closed: false };
+  if (closed && samples.length < 3) closed = false;
+
+  if (options?.filletCorners !== false && samples.length >= 3) {
+    samples = filletRibbonCenterline(samples, closed);
+    if (closed && samples.length < 3) closed = false;
+  }
+
+  const n = samples.length;
+  const shifted: SmoothRibbonSample[] = new Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const curr = samples[i];
+    if (Math.abs(curr.offset) < 1e-4) {
+      shifted[i] = { ...curr };
+      continue;
+    }
+
+    const prev = i > 0 ? samples[i - 1] : closed ? samples[n - 1] : null;
+    const next = i < n - 1 ? samples[i + 1] : closed ? samples[0] : null;
+
+    let nx = 0;
+    let ny = 0;
+    let scale = 1;
+
+    if (!prev && next) {
+      const dx = next.x - curr.x;
+      const dy = next.y - curr.y;
+      const len = Math.hypot(dx, dy) || 1;
+      nx = -dy / len;
+      ny = dx / len;
+    } else if (prev && !next) {
+      const dx = curr.x - prev.x;
+      const dy = curr.y - prev.y;
+      const len = Math.hypot(dx, dy) || 1;
+      nx = -dy / len;
+      ny = dx / len;
+    } else if (prev && next) {
+      const d1x = curr.x - prev.x;
+      const d1y = curr.y - prev.y;
+      const l1 = Math.hypot(d1x, d1y) || 1;
+      const n1x = -d1y / l1;
+      const n1y = d1x / l1;
+
+      const d2x = next.x - curr.x;
+      const d2y = next.y - curr.y;
+      const l2 = Math.hypot(d2x, d2y) || 1;
+      const n2x = -d2y / l2;
+      const n2y = d2x / l2;
+
+      const bx = n1x + n2x;
+      const by = n1y + n2y;
+      const bLen = Math.hypot(bx, by);
+      if (bLen < 0.25) {
+        nx = n1x;
+        ny = n1y;
+        scale = 1;
+      } else {
+        nx = bx / bLen;
+        ny = by / bLen;
+        const dot = nx * n1x + ny * n1y;
+        scale = Math.min(2.1, 1 / Math.max(0.45, dot));
+      }
+    }
+
+    shifted[i] = {
+      x: curr.x + nx * curr.offset * scale,
+      y: curr.y + ny * curr.offset * scale,
+      width: curr.width,
+      elevY: curr.elevY,
+      offset: 0,
+    };
+  }
+
+  // Collapse any tiny inverted segments caused by offsetting inward past a tight bend's radius
+  const cleaned: SmoothRibbonSample[] = [shifted[0]];
+  for (let i = 1; i < n; i++) {
+    const prevOrig = samples[i - 1];
+    const currOrig = samples[i];
+    const prevShift = cleaned[cleaned.length - 1];
+    const currShift = shifted[i];
+    const cdx = currOrig.x - prevOrig.x;
+    const cdy = currOrig.y - prevOrig.y;
+    const sdx = currShift.x - prevShift.x;
+    const sdy = currShift.y - prevShift.y;
+    const sLen = Math.hypot(sdx, sdy);
+    if (sLen < 0.22) continue;
+    if (sdx * cdx + sdy * cdy < 0 && i < n - 1) {
+      cleaned[cleaned.length - 1] = {
+        x: (prevShift.x + currShift.x) * 0.5,
+        y: (prevShift.y + currShift.y) * 0.5,
+        width: (prevShift.width + currShift.width) * 0.5,
+        elevY: (prevShift.elevY + currShift.elevY) * 0.5,
+        offset: 0,
+      };
+      continue;
+    }
+    cleaned.push(currShift);
+  }
+
+  if (closed && cleaned.length >= 2) {
+    const first = cleaned[0];
+    const last = cleaned[cleaned.length - 1];
+    if (Math.hypot(last.x - first.x, last.y - first.y) <= 0.22) {
+      cleaned.pop();
+    }
+  }
+  if (closed && cleaned.length < 3) closed = false;
+
+  return { spine: cleaned, closed };
+}
+
+/**
+ * Builds a smooth, non-self-overlapping flat transit ribbon with quadratic corner fillets,
+ * exact mitered-inner / rounded-outer corner joins (zero alpha double-blending), and optional round caps.
+ */
+export function buildSmoothTransitRibbonGeometry(
+  rawSamples: SmoothRibbonSample[],
+  options?: SmoothRibbonOptions
+): THREE.BufferGeometry | null {
+  const { spine, closed } = computeSmoothRibbonSpine(rawSamples, options);
+  return buildSmoothRibbonMeshFromSpine(spine, closed, options?.roundCaps ?? !closed);
+}
+
+/**
+ * Builds the flat round-join / round-cap ribbon mesh directly from an already-computed offset spine.
+ */
+export function buildSmoothRibbonMeshFromSpine(
+  spine: SmoothRibbonSample[],
+  closed: boolean,
+  roundCaps: boolean
+): THREE.BufferGeometry | null {
+  const m = spine.length;
+  if (m < 2) return null;
+
+  const segCount = closed ? m : m - 1;
+  const uxArr = new Float64Array(segCount);
+  const uyArr = new Float64Array(segCount);
+  const nxArr = new Float64Array(segCount);
+  const nyArr = new Float64Array(segCount);
+  const lenArr = new Float64Array(segCount);
+
+  for (let s = 0; s < segCount; s++) {
+    const a = spine[s];
+    const b = spine[(s + 1) % m];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    uxArr[s] = ux;
+    uyArr[s] = uy;
+    nxArr[s] = -uy;
+    nyArr[s] = ux;
+    lenArr[s] = len;
+  }
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const addVert = (x: number, y: number, z: number, u: number, v: number): number => {
+    const idx = positions.length / 3;
+    positions.push(x, y, z);
+    normals.push(0, 1, 0);
+    uvs.push(u, v);
+    return idx;
+  };
+
+  const inR = new Int32Array(m);
+  const inL = new Int32Array(m);
+  const outR = new Int32Array(m);
+  const outL = new Int32Array(m);
+
+  let accumDist = 0;
+
+  for (let i = 0; i < m; i++) {
+    const pt = spine[i];
+    if (i > 0) accumDist += lenArr[i - 1];
+    const uDist = accumDist / 12;
+    const hw = pt.width * 0.5;
+
+    if (!closed && i === 0) {
+      const n0x = nxArr[0];
+      const n0y = nyArr[0];
+      outR[0] = addVert(pt.x + n0x * hw, pt.elevY, pt.y + n0y * hw, uDist, 0);
+      outL[0] = addVert(pt.x - n0x * hw, pt.elevY, pt.y - n0y * hw, uDist, 1);
+
+      if (roundCaps) {
+        const centerIdx = addVert(pt.x, pt.elevY, pt.y, uDist, 0.5);
+        const capSteps = 6;
+        const startA = Math.atan2(n0y, n0x);
+        const capIdx: number[] = [outR[0]];
+        for (let k = 1; k < capSteps; k++) {
+          const a = startA + Math.PI * (k / capSteps);
+          capIdx.push(addVert(pt.x + Math.cos(a) * hw, pt.elevY, pt.y + Math.sin(a) * hw, uDist, 0.5));
+        }
+        capIdx.push(outL[0]);
+        for (let k = 0; k < capSteps; k++) {
+          indices.push(centerIdx, capIdx[k + 1], capIdx[k]);
+        }
+      }
+      continue;
+    }
+
+    if (!closed && i === m - 1) {
+      const lastSeg = m - 2;
+      const nEx = nxArr[lastSeg];
+      const nEy = nyArr[lastSeg];
+      inR[i] = addVert(pt.x + nEx * hw, pt.elevY, pt.y + nEy * hw, uDist, 0);
+      inL[i] = addVert(pt.x - nEx * hw, pt.elevY, pt.y - nEy * hw, uDist, 1);
+
+      if (roundCaps) {
+        const centerIdx = addVert(pt.x, pt.elevY, pt.y, uDist, 0.5);
+        const capSteps = 6;
+        const startA = Math.atan2(nEy, nEx);
+        const capIdx: number[] = [inR[i]];
+        for (let k = 1; k < capSteps; k++) {
+          const a = startA - Math.PI * (k / capSteps);
+          capIdx.push(addVert(pt.x + Math.cos(a) * hw, pt.elevY, pt.y + Math.sin(a) * hw, uDist, 0.5));
+        }
+        capIdx.push(inL[i]);
+        for (let k = 0; k < capSteps; k++) {
+          indices.push(centerIdx, capIdx[k], capIdx[k + 1]);
+        }
+      }
+      continue;
+    }
+
+    const prevSeg = (i - 1 + segCount) % segCount;
+    const nextSeg = i % segCount;
+    const u1x = uxArr[prevSeg];
+    const u1y = uyArr[prevSeg];
+    const u2x = uxArr[nextSeg];
+    const u2y = uyArr[nextSeg];
+    const n1x = nxArr[prevSeg];
+    const n1y = nyArr[prevSeg];
+    const n2x = nxArr[nextSeg];
+    const n2y = nyArr[nextSeg];
+    const l1 = lenArr[prevSeg];
+    const l2 = lenArr[nextSeg];
+
+    const cross = u1x * u2y - u1y * u2x;
+    const cosA = Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y));
+    const turnAngle = Math.acos(cosA);
+
+    if (turnAngle < 0.08) {
+      const bx = n1x + n2x;
+      const by = n1y + n2y;
+      const bLen = Math.hypot(bx, by) || 1;
+      const nx = bx / bLen;
+      const ny = by / bLen;
+      const dot = Math.max(0.5, nx * n1x + ny * n1y);
+      const ml = hw / dot;
+      const rIdx = addVert(pt.x + nx * ml, pt.elevY, pt.y + ny * ml, uDist, 0);
+      const lIdx = addVert(pt.x - nx * ml, pt.elevY, pt.y - ny * ml, uDist, 1);
+      inR[i] = rIdx;
+      outR[i] = rIdx;
+      inL[i] = lIdx;
+      outL[i] = lIdx;
+      continue;
+    }
+
+    const isRightTurn = cross > 0;
+    const bx = n1x + n2x;
+    const by = n1y + n2y;
+    const bLen = Math.hypot(bx, by);
+
+    let inDirX: number;
+    let inDirY: number;
+    let innerDist: number;
+
+    if (bLen < 0.12) {
+      inDirX = -u1x;
+      inDirY = -u1y;
+      innerDist = hw * 0.25;
+    } else {
+      const nx = bx / bLen;
+      const ny = by / bLen;
+      const dot = Math.max(0.22, nx * n1x + ny * n1y);
+      inDirX = isRightTurn ? nx : -nx;
+      inDirY = isRightTurn ? ny : -ny;
+      const maxSafeMiter = Math.hypot(hw, 0.48 * Math.min(l1, l2));
+      innerDist = Math.min(hw / dot, maxSafeMiter);
+    }
+
+    const innerIdx = addVert(
+      pt.x + inDirX * innerDist,
+      pt.elevY,
+      pt.y + inDirY * innerDist,
+      uDist,
+      isRightTurn ? 0 : 1
+    );
+
+    const o1x = isRightTurn ? -n1x : n1x;
+    const o1y = isRightTurn ? -n1y : n1y;
+    const startA = Math.atan2(o1y, o1x);
+    const sweepSign = isRightTurn ? 1 : -1;
+    const arcSteps = Math.max(2, Math.min(8, Math.ceil(turnAngle / (Math.PI / 8))));
+    const arcIdx: number[] = [];
+
+    for (let k = 0; k <= arcSteps; k++) {
+      const a = startA + sweepSign * turnAngle * (k / arcSteps);
+      arcIdx.push(
+        addVert(
+          pt.x + Math.cos(a) * hw,
+          pt.elevY,
+          pt.y + Math.sin(a) * hw,
+          uDist,
+          isRightTurn ? 1 : 0
+        )
+      );
+    }
+
+    for (let k = 0; k < arcSteps; k++) {
+      if (isRightTurn) {
+        indices.push(innerIdx, arcIdx[k + 1], arcIdx[k]);
+      } else {
+        indices.push(innerIdx, arcIdx[k], arcIdx[k + 1]);
+      }
+    }
+
+    if (isRightTurn) {
+      inR[i] = innerIdx;
+      outR[i] = innerIdx;
+      inL[i] = arcIdx[0];
+      outL[i] = arcIdx[arcSteps];
+    } else {
+      inL[i] = innerIdx;
+      outL[i] = innerIdx;
+      inR[i] = arcIdx[0];
+      outR[i] = arcIdx[arcSteps];
+    }
+  }
+
+  for (let s = 0; s < segCount; s++) {
+    const i0 = s;
+    const i1 = (s + 1) % m;
+    indices.push(outR[i0], inR[i1], outL[i0]);
+    indices.push(outL[i0], inR[i1], inL[i1]);
+  }
+
+  if (indices.length === 0) return null;
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/**
+ * Builds directional V-chevrons (`> > >`) along an already-offset smooth spine,
+ * respecting per-sample `elevY` (e.g. bridges) and `width` without bunching on short segments.
+ */
+export function buildDirectionalChevronsAlongSpine(
+  spine: SmoothRibbonSample[],
+  closed: boolean,
+  yOffset: number,
+  spacing = 24
+): THREE.BufferGeometry | null {
+  const m = spine.length;
+  if (m < 2) return null;
+
+  const segCount = closed ? m : m - 1;
+  let totalLen = 0;
+  for (let i = 0; i < segCount; i++) {
+    const a = spine[i];
+    const b = spine[(i + 1) % m];
+    totalLen += Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  const avgWidth = spine[Math.floor(m * 0.5)].width;
+  const approxChevLen = Math.max(1.9, avgWidth * 0.9);
+  if (totalLen < Math.max(2.6, approxChevLen * 1.05)) return null;
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const indices: number[] = [];
+
+  const effSpacing = Math.max(approxChevLen * 2.1, spacing);
+  let nextDist = totalLen < effSpacing ? totalLen * 0.5 : effSpacing * 0.45;
+  let accum = 0;
+
+  for (let i = 0; i < segCount; i++) {
+    const a = spine[i];
+    const b = spine[(i + 1) % m];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < 0.25) continue;
+
+    const ux = dx / segLen;
+    const uz = dy / segLen;
+    const nx = -uz;
+    const nz = ux;
+
+    while (accum + segLen >= nextDist) {
+      const distInSeg = nextDist - accum;
+      const t = distInSeg / segLen;
+      const w = a.width + (b.width - a.width) * t;
+      const chevronHalfWidth = Math.max(0.62, w * 0.35);
+      const chevronLength = Math.max(1.9, w * 0.9);
+      const margin = Math.min(chevronLength * 0.35, segLen * 0.18);
+
+      if (distInSeg >= margin && segLen - distInSeg >= margin) {
+        const cx = a.x + dx * t;
+        const cz = a.y + dy * t;
+        const y = a.elevY + (b.elevY - a.elevY) * t + yOffset;
+
+        const ax = cx + ux * (0.5 * chevronLength);
+        const az = cz + uz * (0.5 * chevronLength);
+
+        const bx = cx + ux * (0.02 * chevronLength);
+        const bz = cz + uz * (0.02 * chevronLength);
+
+        const r1x = cx + nx * chevronHalfWidth;
+        const r1z = cz + nz * chevronHalfWidth;
+
+        const r2x = cx - ux * (0.48 * chevronLength) + nx * chevronHalfWidth;
+        const r2z = cz - uz * (0.48 * chevronLength) + nz * chevronHalfWidth;
+
+        const l1x = cx - nx * chevronHalfWidth;
+        const l1z = cz - nz * chevronHalfWidth;
+
+        const l2x = cx - ux * (0.48 * chevronLength) - nx * chevronHalfWidth;
+        const l2z = cz - uz * (0.48 * chevronLength) - nz * chevronHalfWidth;
+
+        const base = positions.length / 3;
+        positions.push(
+          ax, y, az,
+          bx, y, bz,
+          r1x, y, r1z,
+          r2x, y, r2z,
+          l1x, y, l1z,
+          l2x, y, l2z
+        );
+        normals.push(
+          0, 1, 0,
+          0, 1, 0,
+          0, 1, 0,
+          0, 1, 0,
+          0, 1, 0,
+          0, 1, 0
+        );
+        indices.push(
+          base + 0, base + 1, base + 3,
+          base + 0, base + 3, base + 2,
+          base + 0, base + 4, base + 5,
+          base + 0, base + 5, base + 1
+        );
+      }
+      nextDist += effSpacing;
+    }
+
+    accum += segLen;
+  }
+
+  if (positions.length === 0) return null;
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/**
+ * Builds a clean, flat, centered/slot-offset smooth ribbon geometry for semi-transparent transit lines.
+ * Uses corner filleting and non-overlapping round joins so 90° turns and roundabouts render seamlessly.
  */
 export function buildFlatTransitRibbonGeometry(
   points: Vec2[],
   width: number,
   y: number,
-  lateralOffset = 0
+  lateralOffset = 0,
+  options?: SmoothRibbonOptions
 ): THREE.BufferGeometry | null {
-  return buildMiterRibbonGeometry(points, width, y, undefined, lateralOffset);
+  if (points.length < 2) return null;
+  const samples: SmoothRibbonSample[] = points.map((p) => ({
+    x: p.x,
+    y: p.y,
+    width,
+    elevY: y,
+    offset: lateralOffset,
+  }));
+  return buildSmoothTransitRibbonGeometry(samples, {
+    closed: options?.closed ?? false,
+    roundCaps: options?.roundCaps ?? false,
+    filletCorners: options?.filletCorners ?? true,
+  });
 }
 
 /**
