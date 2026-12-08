@@ -629,6 +629,8 @@ export interface SmoothRibbonSample {
 export interface SmoothRibbonOptions {
   closed?: boolean;
   roundCaps?: boolean;
+  startCap?: boolean;
+  endCap?: boolean;
   filletCorners?: boolean;
 }
 
@@ -705,8 +707,25 @@ function filletRibbonCenterline(
     }
 
     const tanHalf = Math.tan(turnAngle * 0.5);
-    const targetRadius = Math.max(curr.width * 1.25, 4.2);
-    const pullback = Math.min(targetRadius * tanHalf, l1 * 0.42, l2 * 0.42);
+    const cross = u1x * u2y - u1y * u2x;
+    const turningTowardOffset = cross * curr.offset > 0;
+    const maxPullback = Math.min(l1 * 0.42, l2 * 0.42);
+    let targetRadius = Math.max(curr.width * 1.25, 4.2);
+
+    if (turningTowardOffset) {
+      const absOff = Math.abs(curr.offset);
+      const minCenterRadius = absOff + curr.width * 0.65;
+      targetRadius = Math.max(targetRadius, absOff + curr.width * 0.75);
+      const maxReachableRadius = maxPullback / Math.max(1e-4, tanHalf);
+      // If offsetting inward would collapse the inner curve radius, keep a single vertex
+      // so the round-join handles the turn cleanly without a cluster of micro-segments.
+      if (maxReachableRadius < minCenterRadius) {
+        out.push(curr);
+        continue;
+      }
+    }
+
+    const pullback = Math.min(targetRadius * tanHalf, maxPullback);
     if (pullback < 0.45) {
       out.push(curr);
       continue;
@@ -833,32 +852,105 @@ export function computeSmoothRibbonSpine(
     };
   }
 
-  // Collapse any tiny inverted segments caused by offsetting inward past a tight bend's radius
-  const cleaned: SmoothRibbonSample[] = [shifted[0]];
-  for (let i = 1; i < n; i++) {
-    const prevOrig = samples[i - 1];
-    const currOrig = samples[i];
-    const prevShift = cleaned[cleaned.length - 1];
-    const currShift = shifted[i];
-    const cdx = currOrig.x - prevOrig.x;
-    const cdy = currOrig.y - prevOrig.y;
-    const sdx = currShift.x - prevShift.x;
-    const sdy = currShift.y - prevShift.y;
-    const sLen = Math.hypot(sdx, sdy);
-    if (sLen < 0.22) continue;
-    if (sdx * cdx + sdy * cdy < 0 && i < n - 1) {
-      cleaned[cleaned.length - 1] = {
-        x: (prevShift.x + currShift.x) * 0.5,
-        y: (prevShift.y + currShift.y) * 0.5,
-        width: (prevShift.width + currShift.width) * 0.5,
-        elevY: (prevShift.elevY + currShift.elevY) * 0.5,
-        offset: 0,
-      };
-      continue;
-    }
-    cleaned.push(currShift);
+  // Multi-pass cleanup of inverted or overly short (< 0.35 * width) segments,
+  // including the closing segment for closed loops.
+  interface SpinePair {
+    orig: SmoothRibbonSample;
+    shift: SmoothRibbonSample;
+  }
+  let pairs: SpinePair[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    pairs[i] = { orig: samples[i], shift: shifted[i] };
   }
 
+  const mergePair = (a: SpinePair, b: SpinePair): SpinePair => ({
+    orig: {
+      x: (a.orig.x + b.orig.x) * 0.5,
+      y: (a.orig.y + b.orig.y) * 0.5,
+      width: (a.orig.width + b.orig.width) * 0.5,
+      elevY: (a.orig.elevY + b.orig.elevY) * 0.5,
+      offset: (a.orig.offset + b.orig.offset) * 0.5,
+    },
+    shift: {
+      x: (a.shift.x + b.shift.x) * 0.5,
+      y: (a.shift.y + b.shift.y) * 0.5,
+      width: (a.shift.width + b.shift.width) * 0.5,
+      elevY: (a.shift.elevY + b.shift.elevY) * 0.5,
+      offset: 0,
+    },
+  });
+
+  const minAllowedLen = closed ? 3 : 2;
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    const curLen = pairs.length;
+    if (curLen <= minAllowedLen) break;
+
+    const nextPairs: SpinePair[] = [];
+    let i = 0;
+    while (i < pairs.length) {
+      const a = pairs[i];
+      const hasNext = i + 1 < pairs.length;
+      if (!hasNext) {
+        nextPairs.push(a);
+        break;
+      }
+
+      const b = pairs[i + 1];
+      const cdx = b.orig.x - a.orig.x;
+      const cdy = b.orig.y - a.orig.y;
+      const sdx = b.shift.x - a.shift.x;
+      const sdy = b.shift.y - a.shift.y;
+      const sLen = Math.hypot(sdx, sdy);
+      const minSegLen = Math.max(0.22, Math.min(a.shift.width, b.shift.width) * 0.35);
+      const isInverted = sdx * cdx + sdy * cdy < 0;
+      const isTooShort = sLen < minSegLen;
+
+      if ((isInverted || isTooShort) && nextPairs.length + (pairs.length - i - 1) >= minAllowedLen) {
+        changed = true;
+        if (!closed && i === 0 && pairs.length > 2) {
+          // Preserve exact start endpoint of open ribbons by dropping the adjacent interior sample
+          nextPairs.push(a);
+          i += 2;
+          continue;
+        }
+        if (!closed && i + 1 === pairs.length - 1 && nextPairs.length > 0) {
+          // Preserve exact end endpoint of open ribbons by dropping the adjacent interior sample
+          nextPairs.push(b);
+          i += 2;
+          continue;
+        }
+        nextPairs.push(mergePair(a, b));
+        i += 2;
+        continue;
+      }
+
+      nextPairs.push(a);
+      i += 1;
+    }
+
+    // Check closing segment (last -> first) for closed loops
+    if (closed && nextPairs.length > 3) {
+      const a = nextPairs[nextPairs.length - 1];
+      const b = nextPairs[0];
+      const cdx = b.orig.x - a.orig.x;
+      const cdy = b.orig.y - a.orig.y;
+      const sdx = b.shift.x - a.shift.x;
+      const sdy = b.shift.y - a.shift.y;
+      const sLen = Math.hypot(sdx, sdy);
+      const minSegLen = Math.max(0.22, Math.min(a.shift.width, b.shift.width) * 0.35);
+      if (sdx * cdx + sdy * cdy < 0 || sLen < minSegLen) {
+        nextPairs[0] = mergePair(a, b);
+        nextPairs.pop();
+        changed = true;
+      }
+    }
+
+    pairs = nextPairs;
+    if (!changed) break;
+  }
+
+  const cleaned: SmoothRibbonSample[] = pairs.map((p) => p.shift);
   if (closed && cleaned.length >= 2) {
     const first = cleaned[0];
     const last = cleaned[cleaned.length - 1];
@@ -880,7 +972,10 @@ export function buildSmoothTransitRibbonGeometry(
   options?: SmoothRibbonOptions
 ): THREE.BufferGeometry | null {
   const { spine, closed } = computeSmoothRibbonSpine(rawSamples, options);
-  return buildSmoothRibbonMeshFromSpine(spine, closed, options?.roundCaps ?? !closed);
+  const defaultCaps = options?.roundCaps ?? !closed;
+  const startCap = !closed && (options?.startCap ?? defaultCaps);
+  const endCap = !closed && (options?.endCap ?? defaultCaps);
+  return buildSmoothRibbonMeshFromSpine(spine, closed, startCap, endCap);
 }
 
 /**
@@ -889,7 +984,8 @@ export function buildSmoothTransitRibbonGeometry(
 export function buildSmoothRibbonMeshFromSpine(
   spine: SmoothRibbonSample[],
   closed: boolean,
-  roundCaps: boolean
+  startCap: boolean,
+  endCap = startCap
 ): THREE.BufferGeometry | null {
   const m = spine.length;
   if (m < 2) return null;
@@ -920,6 +1016,7 @@ export function buildSmoothRibbonMeshFromSpine(
   const normals: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
+  const pendingTris: number[] = [];
 
   const addVert = (x: number, y: number, z: number, u: number, v: number): number => {
     const idx = positions.length / 3;
@@ -927,6 +1024,19 @@ export function buildSmoothRibbonMeshFromSpine(
     normals.push(0, 1, 0);
     uvs.push(u, v);
     return idx;
+  };
+
+  const pushUpwardTri = (a: number, b: number, c: number) => {
+    const ax = positions[a * 3];
+    const az = positions[a * 3 + 2];
+    const bx = positions[b * 3];
+    const bz = positions[b * 3 + 2];
+    const cx = positions[c * 3];
+    const cz = positions[c * 3 + 2];
+    const crossY = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+    if (crossY > 1e-6) {
+      indices.push(a, b, c);
+    }
   };
 
   const inR = new Int32Array(m);
@@ -948,7 +1058,7 @@ export function buildSmoothRibbonMeshFromSpine(
       outR[0] = addVert(pt.x + n0x * hw, pt.elevY, pt.y + n0y * hw, uDist, 0);
       outL[0] = addVert(pt.x - n0x * hw, pt.elevY, pt.y - n0y * hw, uDist, 1);
 
-      if (roundCaps) {
+      if (startCap) {
         const centerIdx = addVert(pt.x, pt.elevY, pt.y, uDist, 0.5);
         const capSteps = 6;
         const startA = Math.atan2(n0y, n0x);
@@ -959,7 +1069,7 @@ export function buildSmoothRibbonMeshFromSpine(
         }
         capIdx.push(outL[0]);
         for (let k = 0; k < capSteps; k++) {
-          indices.push(centerIdx, capIdx[k + 1], capIdx[k]);
+          pendingTris.push(centerIdx, capIdx[k + 1], capIdx[k]);
         }
       }
       continue;
@@ -972,7 +1082,7 @@ export function buildSmoothRibbonMeshFromSpine(
       inR[i] = addVert(pt.x + nEx * hw, pt.elevY, pt.y + nEy * hw, uDist, 0);
       inL[i] = addVert(pt.x - nEx * hw, pt.elevY, pt.y - nEy * hw, uDist, 1);
 
-      if (roundCaps) {
+      if (endCap) {
         const centerIdx = addVert(pt.x, pt.elevY, pt.y, uDist, 0.5);
         const capSteps = 6;
         const startA = Math.atan2(nEy, nEx);
@@ -983,7 +1093,7 @@ export function buildSmoothRibbonMeshFromSpine(
         }
         capIdx.push(inL[i]);
         for (let k = 0; k < capSteps; k++) {
-          indices.push(centerIdx, capIdx[k], capIdx[k + 1]);
+          pendingTris.push(centerIdx, capIdx[k], capIdx[k + 1]);
         }
       }
       continue;
@@ -1006,7 +1116,9 @@ export function buildSmoothRibbonMeshFromSpine(
     const cosA = Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y));
     const turnAngle = Math.acos(cosA);
 
-    if (turnAngle < 0.08) {
+    // Use a clean 2-vertex miter for gentle bends (<= ~25.8°, 1/cos(a/2) <= 1.03)
+    // so filleted Bezier steps never emit overlapping round-join fans.
+    if (turnAngle < 0.45) {
       const bx = n1x + n2x;
       const by = n1y + n2y;
       const bLen = Math.hypot(bx, by) || 1;
@@ -1076,9 +1188,9 @@ export function buildSmoothRibbonMeshFromSpine(
 
     for (let k = 0; k < arcSteps; k++) {
       if (isRightTurn) {
-        indices.push(innerIdx, arcIdx[k + 1], arcIdx[k]);
+        pendingTris.push(innerIdx, arcIdx[k + 1], arcIdx[k]);
       } else {
-        indices.push(innerIdx, arcIdx[k], arcIdx[k + 1]);
+        pendingTris.push(innerIdx, arcIdx[k], arcIdx[k + 1]);
       }
     }
 
@@ -1095,11 +1207,56 @@ export function buildSmoothRibbonMeshFromSpine(
     }
   }
 
+  // Guard against inverted inner edges on short segments by collapsing inverted pairs
+  // to their shared midpoint before emitting triangles.
   for (let s = 0; s < segCount; s++) {
     const i0 = s;
     const i1 = (s + 1) % m;
-    indices.push(outR[i0], inR[i1], outL[i0]);
-    indices.push(outL[i0], inR[i1], inL[i1]);
+    const ux = uxArr[s];
+    const uz = uyArr[s];
+
+    const r0 = outR[i0];
+    const r1 = inR[i1];
+    const dRx = positions[r1 * 3] - positions[r0 * 3];
+    const dRz = positions[r1 * 3 + 2] - positions[r0 * 3 + 2];
+    if (dRx * ux + dRz * uz < 0) {
+      const mx = (positions[r0 * 3] + positions[r1 * 3]) * 0.5;
+      const my = (positions[r0 * 3 + 1] + positions[r1 * 3 + 1]) * 0.5;
+      const mz = (positions[r0 * 3 + 2] + positions[r1 * 3 + 2]) * 0.5;
+      positions[r0 * 3] = mx;
+      positions[r0 * 3 + 1] = my;
+      positions[r0 * 3 + 2] = mz;
+      positions[r1 * 3] = mx;
+      positions[r1 * 3 + 1] = my;
+      positions[r1 * 3 + 2] = mz;
+    }
+
+    const l0 = outL[i0];
+    const l1 = inL[i1];
+    const dLx = positions[l1 * 3] - positions[l0 * 3];
+    const dLz = positions[l1 * 3 + 2] - positions[l0 * 3 + 2];
+    if (dLx * ux + dLz * uz < 0) {
+      const mx = (positions[l0 * 3] + positions[l1 * 3]) * 0.5;
+      const my = (positions[l0 * 3 + 1] + positions[l1 * 3 + 1]) * 0.5;
+      const mz = (positions[l0 * 3 + 2] + positions[l1 * 3 + 2]) * 0.5;
+      positions[l0 * 3] = mx;
+      positions[l0 * 3 + 1] = my;
+      positions[l0 * 3 + 2] = mz;
+      positions[l1 * 3] = mx;
+      positions[l1 * 3 + 1] = my;
+      positions[l1 * 3 + 2] = mz;
+    }
+  }
+
+  for (let t = 0; t < pendingTris.length; t += 3) {
+    pushUpwardTri(pendingTris[t], pendingTris[t + 1], pendingTris[t + 2]);
+  }
+
+  for (let s = 0; s < segCount; s++) {
+    const i0 = s;
+    const i1 = (s + 1) % m;
+    pushUpwardTri(outR[i0], inR[i1], outL[i0]);
+    pushUpwardTri(outL[i0], inR[i1], inL[i1]);
   }
 
   if (indices.length === 0) return null;
@@ -1249,6 +1406,8 @@ export function buildFlatTransitRibbonGeometry(
   return buildSmoothTransitRibbonGeometry(samples, {
     closed: options?.closed ?? false,
     roundCaps: options?.roundCaps ?? false,
+    startCap: options?.startCap,
+    endCap: options?.endCap,
     filletCorners: options?.filletCorners ?? true,
   });
 }

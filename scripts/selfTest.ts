@@ -40,8 +40,10 @@ import {
   buildDoubleTramRailsGeometry,
   buildFlatTransitRibbonGeometry,
   buildOverheadCatenaryGeometry,
+  buildSmoothTransitRibbonGeometry,
   distancePointToPolylineSq,
   resolveLegEdgeDirections,
+  type SmoothRibbonSample,
 } from '../src/scene/builders/buildRoads';
 import { buildTileBuildingsGroup } from '../src/scene/builders/buildBuildings';
 import {
@@ -4266,6 +4268,111 @@ test('searchMapWorld finds and ranks streets, POIs, and transit stops with prefi
     resStation.length > 0 && resStation[0].kind === 'poi' && resStation[0].name === 'Центральный вокзал',
     `Expected top result "Центральный вокзал", got ${resStation[0]?.name}`
   );
+});
+
+// ---------------------------------------------------------------------------
+// 46. Smooth Transit Ribbon Geometry (90° Turns, Large Offsets & Roundabouts)
+// ---------------------------------------------------------------------------
+test('buildSmoothTransitRibbonGeometry produces finite, strictly +Y upward triangles on 90° offset turns and 10-segment roundabouts', () => {
+  const verifyRibbonGeometry = (geo: THREE.BufferGeometry | null, label: string) => {
+    assert(geo !== null, `${label}: expected non-null BufferGeometry`);
+    const pos = geo!.getAttribute('position');
+    const norm = geo!.getAttribute('normal');
+    const uv = geo!.getAttribute('uv');
+    const idx = geo!.getIndex();
+    assert(pos && pos.count >= 3, `${label}: expected >= 3 vertices`);
+    assert(idx && idx.count >= 3 && idx.count % 3 === 0, `${label}: expected valid triangle index buffer`);
+
+    for (let i = 0; i < pos.array.length; i++) {
+      assertFinite(pos.array[i] as number, `${label} position[${i}]`);
+    }
+    if (norm) {
+      for (let i = 0; i < norm.array.length; i++) {
+        assertFinite(norm.array[i] as number, `${label} normal[${i}]`);
+      }
+    }
+    if (uv) {
+      for (let i = 0; i < uv.array.length; i++) {
+        assertFinite(uv.array[i] as number, `${label} uv[${i}]`);
+      }
+    }
+
+    const triCount = idx!.count / 3;
+    for (let t = 0; t < triCount; t++) {
+      const a = idx!.getX(t * 3);
+      const b = idx!.getX(t * 3 + 1);
+      const c = idx!.getX(t * 3 + 2);
+      const ax = pos.getX(a);
+      const az = pos.getZ(a);
+      const bx = pos.getX(b);
+      const bz = pos.getZ(b);
+      const cx = pos.getX(c);
+      const cz = pos.getZ(c);
+      // (e1 x e2).y where e1 = B - A, e2 = C - A
+      const crossY = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+      assert(
+        Number.isFinite(crossY) && crossY > 0,
+        `${label}: triangle ${t} must have strictly +Y normal (crossY=${crossY})`
+      );
+    }
+    geo!.dispose();
+  };
+
+  // 1) 90° right and left turns with large inward & outward lateral offsets and varying widths
+  const rightTurnPts: Vec2[] = [
+    { x: 0, y: 0 },
+    { x: 25, y: 0 },
+    { x: 25, y: 25 },
+  ];
+  const leftTurnPts: Vec2[] = [
+    { x: 0, y: 0 },
+    { x: 25, y: 0 },
+    { x: 25, y: -25 },
+  ];
+
+  const turnConfigs: Array<{ name: string; pts: Vec2[]; offset: number; widths: [number, number, number] }> = [
+    { name: '90° right turn (inward offset +4.5, narrow)', pts: rightTurnPts, offset: 4.5, widths: [2.4, 2.4, 2.4] },
+    { name: '90° right turn (inward offset +6.0, wide)', pts: rightTurnPts, offset: 6.0, widths: [4.8, 5.2, 4.4] },
+    { name: '90° right turn (outward offset -4.5)', pts: rightTurnPts, offset: -4.5, widths: [3.2, 3.8, 2.9] },
+    { name: '90° left turn (inward offset -4.5, narrow)', pts: leftTurnPts, offset: -4.5, widths: [2.4, 2.4, 2.4] },
+    { name: '90° left turn (inward offset -6.0, wide)', pts: leftTurnPts, offset: -6.0, widths: [4.8, 5.2, 4.4] },
+    { name: '90° left turn (outward offset +4.5)', pts: leftTurnPts, offset: 4.5, widths: [3.2, 3.8, 2.9] },
+  ];
+
+  for (const cfg of turnConfigs) {
+    const samples: SmoothRibbonSample[] = cfg.pts.map((p, idx) => ({
+      x: p.x,
+      y: p.y,
+      width: cfg.widths[idx],
+      elevY: 0.28,
+      offset: cfg.offset,
+    }));
+    verifyRibbonGeometry(
+      buildSmoothTransitRibbonGeometry(samples, { closed: false, startCap: true, endCap: false, filletCorners: true }),
+      cfg.name
+    );
+  }
+
+  // 2) Closed 10-segment roundabout loop with short segments (center, inward offset, outward offset)
+  const ringSegs = 10;
+  const ringRadius = 11.5;
+  for (const ringOffset of [0, 3.5, -3.5]) {
+    const ringSamples: SmoothRibbonSample[] = [];
+    for (let i = 0; i < ringSegs; i++) {
+      const a = (i / ringSegs) * Math.PI * 2;
+      ringSamples.push({
+        x: Math.cos(a) * ringRadius,
+        y: Math.sin(a) * ringRadius,
+        width: 3.1,
+        elevY: 0.28,
+        offset: ringOffset,
+      });
+    }
+    verifyRibbonGeometry(
+      buildSmoothTransitRibbonGeometry(ringSamples, { closed: true, roundCaps: false, filletCorners: true }),
+      `10-segment roundabout (offset=${ringOffset})`
+    );
+  }
 });
 
 runAsyncTests().then(() => {

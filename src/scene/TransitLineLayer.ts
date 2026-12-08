@@ -62,15 +62,80 @@ function stepsConnectSmoothly(
   return Math.hypot(endPt.x - startPt.x, endPt.y - startPt.y) < 1.5;
 }
 
+function computeJunctionTurnAngle(prevPts: Vec2[], nextPts: Vec2[]): number {
+  if (prevPts.length < 2 || nextPts.length < 2) return 0;
+  const p0 = prevPts[prevPts.length - 2];
+  const p1 = prevPts[prevPts.length - 1];
+  const n0 = nextPts[0];
+  const n1 = nextPts[1];
+  const l1 = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+  const l2 = Math.hypot(n1.x - n0.x, n1.y - n0.y);
+  if (l1 < 1e-4 || l2 < 1e-4) return 0;
+  const dot = ((p1.x - p0.x) / l1) * ((n1.x - n0.x) / l2) + ((p1.y - p0.y) / l1) * ((n1.y - n0.y) / l2);
+  return Math.acos(Math.max(-1, Math.min(1, dot)));
+}
+
+/**
+ * Trims `trimStart` meters from the start and `trimEnd` meters from the end of a sampled polyline,
+ * interpolating width/offset/elevY at the new endpoints. Returns [] if the polyline is fully consumed.
+ */
+function trimRibbonSamples(
+  samples: SmoothRibbonSample[],
+  trimStart: number,
+  trimEnd: number
+): SmoothRibbonSample[] {
+  if (samples.length < 2 || (trimStart <= 0 && trimEnd <= 0)) return samples;
+
+  const cumDist: number[] = [0];
+  for (let i = 1; i < samples.length; i++) {
+    cumDist.push(
+      cumDist[i - 1] + Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y)
+    );
+  }
+  const totalLen = cumDist[cumDist.length - 1];
+  const startD = Math.max(0, trimStart);
+  const endD = totalLen - Math.max(0, trimEnd);
+  if (endD - startD < 0.45) return [];
+
+  const sampleAt = (d: number): SmoothRibbonSample => {
+    let seg = 0;
+    while (seg < samples.length - 2 && cumDist[seg + 1] < d) seg++;
+    const a = samples[seg];
+    const b = samples[seg + 1];
+    const segLen = Math.max(1e-6, cumDist[seg + 1] - cumDist[seg]);
+    const t = Math.max(0, Math.min(1, (d - cumDist[seg]) / segLen));
+    return {
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+      width: a.width + (b.width - a.width) * t,
+      elevY: a.elevY + (b.elevY - a.elevY) * t,
+      offset: a.offset + (b.offset - a.offset) * t,
+    };
+  };
+
+  const out: SmoothRibbonSample[] = [sampleAt(startD)];
+  for (let i = 1; i < samples.length - 1; i++) {
+    if (cumDist[i] > startD + 0.15 && cumDist[i] < endD - 0.15) {
+      out.push(samples[i]);
+    }
+  }
+  out.push(sampleAt(endD));
+  return out;
+}
+
 /**
  * Samples a single directed edge polyline with localized smoothstep tapers near its
  * start/end when its lateral offset, width, or elevation differs from the neighboring edge.
+ * Delays taper transitions past sharp corner fillet clearance (~5.5–6 m) when edge length allows,
+ * preventing S-kinks and pinched corner radii at T-junctions and roundabout entries.
  */
 function sampleDirectedEdgeWithTapers(
   pts: Vec2[],
   slot: RibbonSlot,
   startBoundarySlot: RibbonSlot | null,
-  endBoundarySlot: RibbonSlot | null
+  endBoundarySlot: RibbonSlot | null,
+  startTurnAngle = 0,
+  endTurnAngle = 0
 ): SmoothRibbonSample[] {
   const hasStartTaper = Boolean(startBoundarySlot && slotsDiffer(startBoundarySlot, slot));
   const hasEndTaper = Boolean(endBoundarySlot && slotsDiffer(endBoundarySlot, slot));
@@ -102,15 +167,54 @@ function sampleDirectedEdgeWithTapers(
     }));
   }
 
-  const startTaperLen = hasStartTaper ? Math.min(4.8, totalLen * 0.38) : 0;
-  const endTaperLen = hasEndTaper ? Math.min(4.8, totalLen * 0.38) : 0;
+  const startIsCorner = startTurnAngle >= 0.22;
+  const endIsCorner = endTurnAngle >= 0.22;
+  const desiredClearance = 5.8;
+
+  let startDelay = hasStartTaper && startIsCorner ? Math.min(desiredClearance, totalLen * 0.3) : 0;
+  let endDelay = hasEndTaper && endIsCorner ? Math.min(desiredClearance, totalLen * 0.3) : 0;
+
+  let startTaperLen = hasStartTaper ? Math.min(4.8, totalLen * 0.35) : 0;
+  let endTaperLen = hasEndTaper ? Math.min(4.8, totalLen * 0.35) : 0;
+
+  // Ensure start and end transition zones never overlap on short edges
+  const totalZone = startDelay + startTaperLen + endDelay + endTaperLen;
+  if (totalZone > totalLen * 0.92 && totalZone > 1e-4) {
+    const scale = (totalLen * 0.92) / totalZone;
+    startDelay *= scale;
+    startTaperLen *= scale;
+    endDelay *= scale;
+    endTaperLen *= scale;
+  }
+
+  const startTaperEnd = startDelay + startTaperLen;
+  const endTaperStart = totalLen - endDelay - endTaperLen;
+  const minCornerCut = 5.5;
 
   const extraDists: number[] = [];
   if (startTaperLen > 0.6) {
-    extraDists.push(startTaperLen * 0.5, startTaperLen);
+    if (startDelay > 0.6 && (!startIsCorner || startDelay >= minCornerCut)) {
+      extraDists.push(startDelay);
+    }
+    const midStart = startDelay + startTaperLen * 0.5;
+    if (!startIsCorner || midStart >= minCornerCut) {
+      extraDists.push(midStart);
+    }
+    if (!startIsCorner || startTaperEnd >= minCornerCut) {
+      extraDists.push(startTaperEnd);
+    }
   }
   if (endTaperLen > 0.6) {
-    extraDists.push(totalLen - endTaperLen, totalLen - endTaperLen * 0.5);
+    if (!endIsCorner || totalLen - endTaperStart >= minCornerCut) {
+      extraDists.push(endTaperStart);
+    }
+    const midEnd = totalLen - endDelay - endTaperLen * 0.5;
+    if (!endIsCorner || totalLen - midEnd >= minCornerCut) {
+      extraDists.push(midEnd);
+    }
+    if (endDelay > 0.6 && (!endIsCorner || endDelay >= minCornerCut)) {
+      extraDists.push(totalLen - endDelay);
+    }
   }
 
   // Merge original vertex distances with taper cut distances
@@ -140,11 +244,23 @@ function sampleDirectedEdgeWithTapers(
     const y = pts[segIdx].y + (pts[segIdx + 1].y - pts[segIdx].y) * localT;
 
     let s = slot;
-    if (hasStartTaper && startBoundarySlot && d < startTaperLen) {
-      s = lerpSlot(startBoundarySlot, slot, smoothstep01(d / startTaperLen));
-    } else if (hasEndTaper && endBoundarySlot && d > totalLen - endTaperLen) {
-      const u = (d - (totalLen - endTaperLen)) / endTaperLen;
-      s = lerpSlot(slot, endBoundarySlot, smoothstep01(u));
+    if (hasStartTaper && startBoundarySlot && d < startTaperEnd) {
+      if (d <= startDelay) {
+        s = startBoundarySlot;
+      } else {
+        s = lerpSlot(
+          startBoundarySlot,
+          slot,
+          smoothstep01((d - startDelay) / Math.max(1e-4, startTaperLen))
+        );
+      }
+    } else if (hasEndTaper && endBoundarySlot && d > endTaperStart) {
+      if (d >= totalLen - endDelay) {
+        s = endBoundarySlot;
+      } else {
+        const u = (d - endTaperStart) / Math.max(1e-4, endTaperLen);
+        s = lerpSlot(slot, endBoundarySlot, smoothstep01(u));
+      }
     }
 
     out.push({ x, y, width: s.width, elevY: s.elevY, offset: s.offset });
@@ -174,19 +290,28 @@ function assembleChainSamples(
   const samples: SmoothRibbonSample[] = [];
   for (let i = 0; i < n; i++) {
     const currSlot = slots[i];
-    const prevSlot = i > 0 ? slots[i - 1] : closed ? slots[n - 1] : null;
-    const nextSlot = i < n - 1 ? slots[i + 1] : closed ? slots[0] : null;
+    const prevIdx = i > 0 ? i - 1 : closed ? n - 1 : -1;
+    const nextIdx = i < n - 1 ? i + 1 : closed ? 0 : -1;
+    const prevSlot = prevIdx >= 0 ? slots[prevIdx] : null;
+    const nextSlot = nextIdx >= 0 ? slots[nextIdx] : null;
 
     const startMid =
       prevSlot && slotsDiffer(prevSlot, currSlot) ? lerpSlot(prevSlot, currSlot, 0.5) : null;
     const endMid =
       nextSlot && slotsDiffer(currSlot, nextSlot) ? lerpSlot(currSlot, nextSlot, 0.5) : null;
 
+    const startTurnAngle =
+      prevIdx >= 0 ? computeJunctionTurnAngle(orientedPtsList[prevIdx], orientedPtsList[i]) : 0;
+    const endTurnAngle =
+      nextIdx >= 0 ? computeJunctionTurnAngle(orientedPtsList[i], orientedPtsList[nextIdx]) : 0;
+
     const edgeSamples = sampleDirectedEdgeWithTapers(
       orientedPtsList[i],
       currSlot,
       startMid,
-      endMid
+      endMid,
+      startTurnAngle,
+      endTurnAngle
     );
     const startIdx = i === 0 ? 0 : 1;
     for (let k = startIdx; k < edgeSamples.length; k++) {
@@ -501,7 +626,7 @@ export class TransitLineLayer {
         const medianGap = Math.max(1.05, gapByBand * 1.2);
         const fwdMax = medianGap * 0.5 + fwdCount * ribbonW + Math.max(0, fwdCount - 1) * gapByBand;
         const revMax = medianGap * 0.5 + revCount * ribbonW + Math.max(0, revCount - 1) * gapByBand;
-        const backingW = fwdMax + revMax + 1.0;
+        const backingW = fwdMax + revMax + 0.6;
         const backingCenter = (fwdMax - revMax) * 0.5;
         backingEdgeMap.set(edgeId, {
           width: backingW,
@@ -532,7 +657,7 @@ export class TransitLineLayer {
         const count = activeIds.length;
 
         if (count > 1) {
-          const totalBundleW = (count - 1) * pitch + ribbonW + 1.0;
+          const totalBundleW = (count - 1) * pitch + ribbonW + 0.6;
           backingEdgeMap.set(edgeId, {
             width: totalBundleW,
             offset: 0,
@@ -598,6 +723,38 @@ export class TransitLineLayer {
       }
 
       const emittedDirected = new Set<string>();
+      const allEmittedSteps: DirectedEdgeStep[] = [];
+      const lineRuns: DirectedEdgeStep[][] = [];
+
+      for (const steps of rawSequences) {
+        let currentRun: DirectedEdgeStep[] = [];
+        for (const step of steps) {
+          const key = `${step.edgeId}:${step.forward ? 1 : 0}`;
+          if (emittedDirected.has(key)) {
+            if (currentRun.length > 0) {
+              lineRuns.push(currentRun);
+              currentRun = [];
+            }
+            continue;
+          }
+
+          if (
+            currentRun.length > 0 &&
+            !stepsConnectSmoothly(currentRun[currentRun.length - 1], step, roadGraph)
+          ) {
+            lineRuns.push(currentRun);
+            currentRun = [];
+          }
+
+          emittedDirected.add(key);
+          allEmittedSteps.push(step);
+          currentRun.push(step);
+        }
+        if (currentRun.length > 0) {
+          lineRuns.push(currentRun);
+        }
+      }
+
       const emitRun = (run: DirectedEdgeStep[]) => {
         if (run.length === 0) return;
         const closed =
@@ -616,7 +773,28 @@ export class TransitLineLayer {
           closed,
           filletCorners: true,
         });
-        const ribGeo = buildSmoothRibbonMeshFromSpine(spine, effClosed, !effClosed);
+
+        let startCap = !effClosed;
+        let endCap = !effClosed;
+        if (!effClosed) {
+          const firstStep = run[0];
+          const lastStep = run[run.length - 1];
+          // Suppress round caps where a broken run abuts an already-emitted edge of the same line
+          const startAttached = allEmittedSteps.some(
+            (other) =>
+              !(other.edgeId === firstStep.edgeId && other.forward === firstStep.forward) &&
+              stepsConnectSmoothly(other, firstStep, roadGraph)
+          );
+          const endAttached = allEmittedSteps.some(
+            (other) =>
+              !(other.edgeId === lastStep.edgeId && other.forward === lastStep.forward) &&
+              stepsConnectSmoothly(lastStep, other, roadGraph)
+          );
+          if (startAttached) startCap = false;
+          if (endAttached) endCap = false;
+        }
+
+        const ribGeo = buildSmoothRibbonMeshFromSpine(spine, effClosed, startCap, endCap);
         if (ribGeo) {
           const arr = lineGeos.get(line.id) ?? [];
           arr.push(ribGeo);
@@ -636,32 +814,8 @@ export class TransitLineLayer {
         }
       };
 
-      for (const steps of rawSequences) {
-        let currentRun: DirectedEdgeStep[] = [];
-        for (const step of steps) {
-          const key = `${step.edgeId}:${step.forward ? 1 : 0}`;
-          if (emittedDirected.has(key)) {
-            if (currentRun.length > 0) {
-              emitRun(currentRun);
-              currentRun = [];
-            }
-            continue;
-          }
-
-          if (
-            currentRun.length > 0 &&
-            !stepsConnectSmoothly(currentRun[currentRun.length - 1], step, roadGraph)
-          ) {
-            emitRun(currentRun);
-            currentRun = [];
-          }
-
-          emittedDirected.add(key);
-          currentRun.push(step);
-        }
-        if (currentRun.length > 0) {
-          emitRun(currentRun);
-        }
+      for (const run of lineRuns) {
+        emitRun(run);
       }
     }
 
@@ -752,13 +906,66 @@ export class TransitLineLayer {
         const closed =
           chain.length >= 2 &&
           stepsConnectSmoothly(chain[chain.length - 1], chain[0], roadGraph);
-        const samples = assembleChainSamples(chain, getBackingSlot, roadGraph, closed);
-        const backingGeo = buildSmoothTransitRibbonGeometry(samples, {
-          closed,
-          roundCaps: !closed,
-          filletCorners: true,
-        });
-        if (backingGeo) separatorGeos.push(backingGeo);
+        let samples = assembleChainSamples(chain, getBackingSlot, roadGraph, closed);
+        let startCap = !closed;
+        let endCap = !closed;
+
+        if (!closed && samples.length >= 2) {
+          let trimStart = 0;
+          let trimEnd = 0;
+
+          const head = chain[0];
+          const headEdge = roadGraph.edges[head.edgeId];
+          if (headEdge) {
+            const headNode = head.forward ? headEdge.from : headEdge.to;
+            const incident = nodeToBackingEdges.get(headNode);
+            if (incident) {
+              let maxOtherW = 0;
+              for (const cid of incident) {
+                if (cid === head.edgeId) continue;
+                const otherSlot = backingEdgeMap.get(cid);
+                if (otherSlot && otherSlot.width > maxOtherW) maxOtherW = otherSlot.width;
+              }
+              if (maxOtherW > 0) {
+                startCap = false;
+                trimStart = maxOtherW * 0.5;
+              }
+            }
+          }
+
+          const tail = chain[chain.length - 1];
+          const tailEdge = roadGraph.edges[tail.edgeId];
+          if (tailEdge) {
+            const tailNode = tail.forward ? tailEdge.to : tailEdge.from;
+            const incident = nodeToBackingEdges.get(tailNode);
+            if (incident) {
+              let maxOtherW = 0;
+              for (const cid of incident) {
+                if (cid === tail.edgeId) continue;
+                const otherSlot = backingEdgeMap.get(cid);
+                if (otherSlot && otherSlot.width > maxOtherW) maxOtherW = otherSlot.width;
+              }
+              if (maxOtherW > 0) {
+                endCap = false;
+                trimEnd = maxOtherW * 0.5;
+              }
+            }
+          }
+
+          if (trimStart > 0 || trimEnd > 0) {
+            samples = trimRibbonSamples(samples, trimStart, trimEnd);
+          }
+        }
+
+        if (samples.length >= 2) {
+          const backingGeo = buildSmoothTransitRibbonGeometry(samples, {
+            closed,
+            startCap,
+            endCap,
+            filletCorners: true,
+          });
+          if (backingGeo) separatorGeos.push(backingGeo);
+        }
       }
     }
 
@@ -769,7 +976,7 @@ export class TransitLineLayer {
         const mat = new THREE.MeshBasicMaterial({
           color: 0x090f1d,
           transparent: true,
-          opacity: 0.48,
+          opacity: 0.34,
           depthWrite: false,
         });
         const mesh = new THREE.Mesh(merged, mat);
