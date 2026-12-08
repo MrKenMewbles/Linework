@@ -24,7 +24,11 @@ import {
   type VisualEvent,
 } from '../core';
 import { createSceneMaterialLibrary, type SceneMaterialLibrary } from './materials';
-import { buildTileGroup, type TileSceneHandle } from './builders/buildTileGroup';
+import {
+  buildTileGroup,
+  type PoiLodFrameBudget,
+  type TileSceneHandle,
+} from './builders/buildTileGroup';
 import {
   buildBusModel,
   createBusGeometryPool,
@@ -144,6 +148,7 @@ export class SceneManager {
   private overlaysLayer: WorldOverlaysLayer;
 
   private tileHandles = new Map<TileKey, TileSceneHandle>();
+  private sortedTilesBuf: TileSceneHandle[] = [];
   private tilesRoot = new THREE.Group();
   private stopsRoot = new THREE.Group();
   private busesRoot = new THREE.Group();
@@ -422,7 +427,11 @@ export class SceneManager {
       this.cameraRig.getDistance(),
       this.cameraRig.target.x,
       this.cameraRig.target.z,
-      this.cameraRig.getYaw()
+      this.cameraRig.getYaw(),
+      {
+        remainingCreates: this.isMobile ? 1 : 2,
+        deadlineMs: performance.now() + 2.0,
+      }
     );
   }
 
@@ -1435,8 +1444,28 @@ export class SceneManager {
 
     const camDist = this.cameraRig.getDistance();
     const camYaw = this.cameraRig.getYaw();
+    const focusX = this.cameraRig.target.x;
+    const focusZ = this.cameraRig.target.z;
+
+    // Share one tight per-frame POI detail texture budget across ALL tiles,
+    // prioritizing the tile closest to the camera focus so labels appear smoothly with zero freeze.
+    const poiBudget: PoiLodFrameBudget = {
+      remainingCreates: this.isMobile ? 2 : 3,
+      deadlineMs: performance.now() + (this.isMobile ? 1.5 : 2.5),
+    };
+    this.sortedTilesBuf.length = 0;
     for (const tile of this.tileHandles.values()) {
-      tile.updateLOD(camDist, this.cameraRig.target.x, this.cameraRig.target.z, camYaw);
+      this.sortedTilesBuf.push(tile);
+    }
+    if (this.sortedTilesBuf.length > 1) {
+      this.sortedTilesBuf.sort((a, b) => {
+        const da = (a.centerX - focusX) * (a.centerX - focusX) + (a.centerZ - focusZ) * (a.centerZ - focusZ);
+        const db = (b.centerX - focusX) * (b.centerX - focusX) + (b.centerZ - focusZ) * (b.centerZ - focusZ);
+        return da - db;
+      });
+    }
+    for (let i = 0; i < this.sortedTilesBuf.length; i++) {
+      this.sortedTilesBuf[i].updateLOD(camDist, focusX, focusZ, camYaw, poiBudget);
     }
     if (zoomBandChanged) {
       this.lineLayer.sync(this.currentRoadGraph, this.currentLines, zoomBand, true);

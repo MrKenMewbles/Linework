@@ -5,16 +5,21 @@ import { buildTileLandcoverMesh } from './buildLandcover';
 import { buildTileRoadsGroup } from './buildRoads';
 import { buildTileBuildingsGroup } from './buildBuildings';
 import { buildTileStreetLabelsGroup } from './buildStreetLabels';
-import { buildTilePoiIconsGroup } from './buildPoiIcons';
+import { buildTilePoiIconsGroup, type PoiLodFrameBudget } from './buildPoiIcons';
+
+export type { PoiLodFrameBudget };
 
 export interface TileSceneHandle {
   tileKey: string;
+  centerX: number;
+  centerZ: number;
   group: THREE.Group;
   updateLOD: (
     cameraDistance: number,
     focusX?: number,
     focusZ?: number,
-    cameraYaw?: number
+    cameraYaw?: number,
+    poiBudget?: PoiLodFrameBudget
   ) => void;
   dispose: () => void;
 }
@@ -47,12 +52,23 @@ export function buildTileGroup(
   group.add(streetLabels.group);
   group.add(poiIcons.group);
 
+  const centerX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
+  const centerZ = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
+
   return {
     tileKey: tile.tileKey,
+    centerX,
+    centerZ,
     group,
-    updateLOD: (cameraDistance: number, focusX = 0, focusZ = 0, cameraYaw = -0.32) => {
+    updateLOD: (
+      cameraDistance: number,
+      focusX = 0,
+      focusZ = 0,
+      cameraYaw = -0.32,
+      poiBudget?: PoiLodFrameBudget
+    ) => {
       streetLabels.updateForCameraDistance(cameraDistance, cameraYaw);
-      poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ);
+      poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ, poiBudget);
     },
     dispose: () => {
       landcover.dispose();
