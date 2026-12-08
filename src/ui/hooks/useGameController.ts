@@ -79,6 +79,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
   const [followBus, setFollowBusState] = useState(false);
   const [overlayMode, setOverlayModeState] = useState<OverlayMapMode>('none');
+  const [desireArcsVisible, setDesireArcsVisible] = useState(true);
   const [debugGraphVisible, setDebugGraphVisible] = useState(false);
   const [debugProbe, setDebugProbe] = useState<DebugProbeSummary | null>(null);
   const [hoverHint, setHoverHint] = useState<string | null>(null);
@@ -114,6 +115,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const lineLoadLineRef = useRef<string | null>(null);
   const lastAnalyticsRefreshMsRef = useRef<number>(0);
   const overlayModeRef = useRef<OverlayMapMode>('none');
+  const desireArcsVisibleRef = useRef<boolean>(true);
   const lastOverlayRefreshMsRef = useRef<number>(0);
 
   const pendingCityRef = useRef<{ transport: IGameTransport } | null>(null);
@@ -454,6 +456,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     });
 
     sceneRef.current = scene;
+    scene.setDesireArcsVisible(desireArcsVisibleRef.current);
 
     const initialWorld = transport.getWorldState();
     for (const tile of Object.values(initialWorld.tiles)) {
@@ -845,6 +848,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     [refreshStopDesireLines, selectBus]
   );
 
+  const toggleDesireArcs = useCallback(() => {
+    setDesireArcsVisible((prev) => {
+      const next = !prev;
+      desireArcsVisibleRef.current = next;
+      sceneRef.current?.setDesireArcsVisible(next);
+      return next;
+    });
+  }, []);
+
   const toggleDebugGraph = useCallback(() => {
     setDebugGraphVisible((prev) => {
       const next = !prev;
@@ -1015,6 +1027,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     editDemandOverlay: lineEditor.editDemandOverlay,
     overlayMode,
     setOverlayMode: applyOverlayMode,
+    desireArcsVisible,
+    toggleDesireArcs,
     lineStatsModalLineId,
     stopStatsModalStopId,
     lineLoadMapLineId,

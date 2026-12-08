@@ -24,6 +24,7 @@ import {
   RefreshCw,
   Route,
   Save,
+  Search,
   ShoppingBag,
   Smile,
   Star,
@@ -82,6 +83,8 @@ interface GameHUDProps {
   editDemandOverlay: LineEditDemandOverlay | null;
   overlayMode: OverlayMapMode;
   setOverlayMode: (mode: OverlayMapMode) => void;
+  desireArcsVisible: boolean;
+  toggleDesireArcs: () => void;
   lineLoadMapLineId: string | null;
   openLinesPanelSeq: number;
   debugGraphVisible: boolean;
@@ -198,6 +201,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   editDemandOverlay,
   overlayMode,
   setOverlayMode,
+  desireArcsVisible,
+  toggleDesireArcs,
   lineLoadMapLineId,
   openLinesPanelSeq,
   debugGraphVisible,
@@ -215,6 +220,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   const [openPanel, setOpenPanel] = useState<SidePanelId | null>(null);
   const [mobileCityTab, setMobileCityTab] = useState<MobileCityTab>('contracts');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [shopOpen, setShopOpen] = useState(false);
   const [globalFareDraft, setGlobalFareDraft] = useState<number>(DEFAULT_FARE_CENTS);
   const [dismissedEventIds, setDismissedEventIds] = useState<string[]>([]);
@@ -229,6 +235,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setMenuOpen(false);
+        setSearchOpen(true);
+        return;
+      }
       if (e.code === 'KeyG') {
         toggleDebugGraph();
       } else if (e.code === 'Space') {
@@ -237,6 +249,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           actions.setSpeed(snapshot.speed === 0 ? 1 : 0);
         }
       } else if (e.code === 'Escape') {
+        if (searchOpen) {
+          setSearchOpen(false);
+          return;
+        }
         if (plan.active) {
           actions.cancelBlueprintPlan();
         } else if (editInsertIndex !== null) {
@@ -270,6 +286,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     multiplayer,
     openPanel,
     plan.active,
+    searchOpen,
     selectStop,
     selectedBusId,
     selectedStopId,
@@ -347,10 +364,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       <div className="pointer-events-none fixed inset-0 z-20 select-none text-slate-100">
         {/* TOP BAR */}
         <div className="absolute top-0 md:top-3 left-0 right-0 md:left-3 md:right-3 pt-safe md:pt-0 px-2.5 md:px-0 flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-1.5 md:gap-2">
+          <div className="flex items-center justify-between gap-2">
             {/* Left: Compact Telemetry Strip (single row on mobile 414px, full on desktop) */}
-            <div className="pointer-events-auto flex items-center gap-2 md:gap-3 px-2.5 md:px-3.5 py-1.5 md:py-2 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg whitespace-nowrap min-w-0">
-              <span className="hidden md:inline font-semibold text-white text-sm">
+            <div className="pointer-events-auto flex items-center gap-2 md:gap-3 px-2.5 md:px-3.5 h-9 md:h-10 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg whitespace-nowrap min-w-0">
+              <span className="hidden md:inline font-semibold text-white text-sm max-w-[140px] lg:max-w-[200px] truncate">
                 {snapshot.cityName}
               </span>
               <span className="hidden md:inline text-slate-700">|</span>
@@ -412,25 +429,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </span>
             </div>
 
-            {/* Desktop Google Maps-style Street / POI / Stop Search */}
-            <div className="hidden md:flex items-center">
-              <MapSearchBar
-                searchMap={actions.searchMap}
-                onSelectResult={actions.focusSearchResult}
-              />
-            </div>
-
-            {/* Right: Mobile Search & Speed Cycle + Desktop Clock/Speed/Overlays + Menu */}
+            {/* Right: Mobile Speed Cycle + Desktop Clock/Speed/Overlays + Menu */}
             <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
-              <div className="md:hidden">
-                <MapSearchBar
-                  compact
-                  searchMap={actions.searchMap}
-                  onSelectResult={actions.focusSearchResult}
-                />
-              </div>
               {multiplayer && (
-                <div className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/95 border border-emerald-500/45 text-xs shadow-lg whitespace-nowrap">
+                <div className="hidden md:flex items-center gap-2 px-2.5 h-10 rounded-xl bg-[#0D1628]/95 border border-emerald-500/45 text-xs shadow-lg whitespace-nowrap">
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
                       multiplayer.connectionStatus === 'connected'
@@ -477,7 +479,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </button>
 
               {/* Desktop Clock + Speed selector */}
-              <div className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg">
+              <div className="hidden md:flex items-center gap-2 px-2.5 h-10 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg">
                 <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap">
                   Д{snapshot.day} ·{' '}
                   <strong className="text-white">{snapshot.timeOfDayLabel}</strong>
@@ -515,7 +517,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
 
               {/* Desktop Overlay Layer Switcher (Potential / Coverage / Traffic / Accessibility) */}
-              <div className="hidden md:flex items-center gap-0.5 p-1 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 shadow-lg">
+              <div className="hidden md:flex items-center gap-0.5 p-1 h-10 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 shadow-lg">
                 <button
                   onClick={() => toggleOverlay('potential')}
                   title="Карта потенциала (непокрытый спрос по улицам)"
@@ -570,7 +572,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 onClick={onOpenTutorial}
                 title="Обучение и справка"
                 aria-label="Обучение"
-                className="hidden md:flex p-2 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-slate-300 hover:text-sky-300 hover:border-slate-500 shadow-lg cursor-pointer"
+                className="hidden md:flex w-10 h-10 items-center justify-center rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-slate-300 hover:text-sky-300 hover:border-slate-500 shadow-lg cursor-pointer"
               >
                 <HelpCircle className="w-4 h-4" />
               </button>
@@ -580,7 +582,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   onClick={() => setMenuOpen((v) => !v)}
                   aria-label="Меню"
                   title="Меню и настройки"
-                  className={`min-w-[36px] min-h-[36px] p-2 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shadow-lg ${
+                  className={`w-9 h-9 md:w-10 md:h-10 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shadow-lg ${
                     menuOpen
                       ? 'bg-slate-800 border-sky-400 text-white'
                       : 'bg-[#0D1628]/95 border-slate-700/75 text-slate-200 hover:border-slate-500'
@@ -590,7 +592,44 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 </button>
 
                 {menuOpen && (
-                  <div className="absolute right-0 mt-1.5 w-56 rounded-xl bg-[#0D1628] border border-slate-700/90 shadow-2xl py-1.5 text-xs z-40">
+                  <div className="absolute right-0 mt-1.5 w-60 rounded-xl bg-[#0D1628] border border-slate-700/90 shadow-2xl py-1.5 text-xs z-40">
+                    <button
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setSearchOpen(true);
+                      }}
+                      className="w-full flex items-center justify-between px-3.5 py-2 text-left text-slate-200 hover:bg-slate-800/80 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Search className="w-3.5 h-3.5 text-sky-400" />
+                        Поиск улиц и POI
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500 border border-slate-700/80 rounded px-1">
+                        /
+                      </span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        toggleDesireArcs();
+                      }}
+                      className="w-full flex items-center justify-between px-3.5 py-2 text-left text-slate-200 hover:bg-slate-800/80 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Users className="w-3.5 h-3.5 text-amber-400" />
+                        3D-дуги спроса
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          desireArcsVisible ? 'text-amber-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {desireArcsVisible ? 'Вкл' : 'Выкл'}
+                      </span>
+                    </button>
+
+                    <div className="my-1 border-t border-slate-800" />
+
                     <button
                       onClick={() => {
                         toggleDebugGraph();
@@ -1439,6 +1478,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           editInsertIndex={editInsertIndex}
           selectedStop={selectedStop}
           isSelectedStopMine={isSelectedStopMine}
+          desireArcsVisible={desireArcsVisible}
+          onToggleDesireArcs={toggleDesireArcs}
           selectStop={selectStop}
           onSetPlanMode={actions.setPlanMode}
           onTogglePlanLoop={actions.togglePlanLoop}
@@ -1454,6 +1495,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           onRemoveStop={actions.removeStop}
         />
       </div>
+
+      <MapSearchBar
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        searchMap={actions.searchMap}
+        onSelectResult={actions.focusSearchResult}
+      />
 
       <VehicleShopModal
         open={shopOpen}

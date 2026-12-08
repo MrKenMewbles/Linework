@@ -574,6 +574,10 @@ export class SceneManager {
     this.overlaysLayer.setDesirePreview(origin, targets);
   }
 
+  setDesireArcsVisible(visible: boolean): void {
+    this.overlaysLayer.setDesireArcsVisible(visible);
+  }
+
   setDebugGraphVisible(visible: boolean): void {
     this.debugGraphVisible = visible;
     this.debugGraphRoot.visible = visible;
@@ -1103,6 +1107,14 @@ export class SceneManager {
 
       if ((this.tool === 'plan_line' || this.tool === 'edit_line') && this.hoveredStopId) {
         this.hoverGhostGroup.visible = false;
+        const hoveredStop = this.latestStops.get(this.hoveredStopId);
+        if (hoveredStop) {
+          const qKey = `stop_${hoveredStop.id}`;
+          if (this.lastHoverDesireKey !== qKey) {
+            this.lastHoverDesireKey = qKey;
+            this.callbacks.onHoverStopPlacement?.({ x: hoveredStop.x, y: hoveredStop.y });
+          }
+        }
         this.callbacks.onHoverInfo?.(
           this.tool === 'edit_line'
             ? 'Кликните, чтобы вставить существующую станцию в маршрут (€0)'
@@ -1131,12 +1143,10 @@ export class SceneManager {
           );
         } else {
           this.updateGhostStyle();
-          if (this.tool !== 'plan_line' && this.tool !== 'edit_line') {
-            const qKey = `${Math.round(proj.snapX / 18)}_${Math.round(proj.snapY / 18)}`;
-            if (this.lastHoverDesireKey !== qKey) {
-              this.lastHoverDesireKey = qKey;
-              this.callbacks.onHoverStopPlacement?.({ x: proj.snapX, y: proj.snapY });
-            }
+          const qKey = `${Math.round(proj.snapX / 18)}_${Math.round(proj.snapY / 18)}`;
+          if (this.lastHoverDesireKey !== qKey) {
+            this.lastHoverDesireKey = qKey;
+            this.callbacks.onHoverStopPlacement?.({ x: proj.snapX, y: proj.snapY });
           }
 
           const kindText =
@@ -1447,6 +1457,7 @@ export class SceneManager {
       }
     }
 
+    this.overlaysLayer.update(dt, this.elapsedSec, camDist);
     this.updateStops60Fps();
     this.updateBuses60Fps(dt);
     this.popupLayer.update(dt, camDist);

@@ -4,9 +4,12 @@ import {
   BarChart3,
   Check,
   Crosshair,
+  Eye,
+  EyeOff,
   Repeat,
   Trash2,
   Undo2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -33,6 +36,8 @@ interface BottomContextBarProps {
   editInsertIndex: number | null;
   selectedStop: GameHudSnapshot['stops'][number] | null;
   isSelectedStopMine: boolean;
+  desireArcsVisible: boolean;
+  onToggleDesireArcs: () => void;
   selectStop: (id: string | null) => void;
   onSetPlanMode: (mode: TransitMode) => void;
   onTogglePlanLoop: () => void;
@@ -61,6 +66,8 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   editInsertIndex,
   selectedStop,
   isSelectedStopMine,
+  desireArcsVisible,
+  onToggleDesireArcs,
   selectStop,
   onSetPlanMode,
   onTogglePlanLoop,
@@ -201,6 +208,29 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 pl-1 border-l border-slate-700/80">
+              <button
+                onClick={onToggleDesireArcs}
+                title={
+                  desireArcsVisible
+                    ? 'Скрыть 3D-дуги направлений пассажиров'
+                    : 'Показать 3D-дуги направлений пассажиров'
+                }
+                aria-label="Переключить 3D-дуги спроса"
+                className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                  desireArcsVisible
+                    ? 'bg-amber-500/20 border-amber-400/70 text-amber-200 hover:bg-amber-500/30'
+                    : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200 hover:border-slate-500'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Дуги</span>
+                {desireArcsVisible ? (
+                  <Eye className="w-3.5 h-3.5 text-amber-300" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                )}
+              </button>
+
               <button
                 onClick={onTogglePlanLoop}
                 title={plan.isLoop ? 'Кольцевой маршрут (включено)' : 'Замкнуть маршрут в кольцо'}
@@ -414,6 +444,23 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
             пересадки, оранжевый = спрос
           </span>
           <button
+            onClick={onToggleDesireArcs}
+            title={
+              desireArcsVisible
+                ? 'Скрыть 3D-дуги направлений пассажиров'
+                : 'Показать 3D-дуги направлений пассажиров'
+            }
+            aria-label="Переключить 3D-дуги спроса"
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              desireArcsVisible
+                ? 'bg-amber-500/20 border-amber-400/70 text-amber-200 hover:bg-amber-500/30'
+                : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>Дуги {desireArcsVisible ? 'вкл' : 'выкл'}</span>
+          </button>
+          <button
             onClick={() => onArmLineInsertAt(null)}
             className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
           >
@@ -481,6 +528,28 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
                 : 'нет'}
             </strong>
           </span>
+          <button
+            onClick={onToggleDesireArcs}
+            title={
+              desireArcsVisible
+                ? 'Скрыть 3D-дуги направлений пассажиров от остановки'
+                : 'Показать 3D-дуги направлений пассажиров от остановки'
+            }
+            aria-label="Переключить 3D-дуги спроса"
+            className={`flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg border font-medium transition-colors cursor-pointer ${
+              desireArcsVisible
+                ? 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/70 text-amber-200'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Дуги</span>
+            {desireArcsVisible ? (
+              <Eye className="w-3.5 h-3.5 text-amber-300" />
+            ) : (
+              <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+            )}
+          </button>
           <button
             onClick={() => onOpenStopStats(selectedStop.id)}
             title="Подробная статистика остановки и выбор транспорта"

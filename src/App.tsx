@@ -35,6 +35,8 @@ export default function App() {
     editDemandOverlay,
     overlayMode,
     setOverlayMode,
+    desireArcsVisible,
+    toggleDesireArcs,
     lineStatsModalLineId,
     stopStatsModalStopId,
     lineLoadMapLineId,
@@ -116,6 +118,8 @@ export default function App() {
           editDemandOverlay={editDemandOverlay}
           overlayMode={overlayMode}
           setOverlayMode={setOverlayMode}
+          desireArcsVisible={desireArcsVisible}
+          toggleDesireArcs={toggleDesireArcs}
           lineLoadMapLineId={lineLoadMapLineId}
           openLinesPanelSeq={openLinesPanelSeq}
           debugGraphVisible={debugGraphVisible}

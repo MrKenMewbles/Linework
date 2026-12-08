@@ -1177,8 +1177,17 @@ export function buildTilePoiIconsGroup(
   const tileCenterX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const tileCenterY = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
 
-  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 8 : 20;
+  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 24 : 56;
   let activeDetailCount = 0;
+
+  const baseRenderOrder = (e: IndividualPoiEntry): number => {
+    const isMajor =
+      e.poi.kind === 'station' ||
+      e.poi.kind === 'school' ||
+      e.poi.kind === 'hospital' ||
+      e.poi.weight >= 2.3;
+    return isMajor ? 21 : 19;
+  };
 
   const evictDetailTexture = (e: IndividualPoiEntry) => {
     if (!e.detailTex) return;
@@ -1187,6 +1196,7 @@ export function buildTilePoiIconsGroup(
       const mat = e.sprite.material as THREE.SpriteMaterial;
       mat.map = e.iconTex;
       mat.needsUpdate = true;
+      e.sprite.renderOrder = baseRenderOrder(e);
     }
     e.detailTex.dispose();
     e.detailTex = null;
@@ -1237,7 +1247,7 @@ export function buildTilePoiIconsGroup(
 
     // Tier 0: Close-zoom individual building POIs
     const tileDist = Math.hypot(tileCenterX - focusX, tileCenterY - focusZ);
-    if (tileDist > dist * 3.4 + 620) {
+    if (tileDist > dist * 3.6 + 680) {
       individualGroup.visible = false;
       evictAllDetailTextures();
       return;
@@ -1246,11 +1256,12 @@ export function buildTilePoiIconsGroup(
     const iconScale = THREE.MathUtils.clamp(dist / 245, 0.72, 1.28);
     const detailScale = THREE.MathUtils.clamp(dist / 235, 0.62, 1.12);
 
-    const maxIconRadius = Math.max(520, dist * 2.5);
-    const detailRadius = Math.max(240, dist * 1.25);
-    const evictRadius = detailRadius * 1.25;
+    const maxIconRadius = Math.max(540, dist * 2.6);
+    const detailRadius = Math.max(260, dist * 1.5);
+    const evictRadius = detailRadius * 1.2;
 
-    const pendingDetail: Array<{ e: IndividualPoiEntry; df: number }> = [];
+    const inDetailRange: Array<{ e: IndividualPoiEntry; df: number }> = [];
+    const activeEntries: Array<{ e: IndividualPoiEntry; df: number }> = [];
 
     for (const e of individualEntries) {
       const df = Math.hypot(e.x - focusX, e.y - focusZ);
@@ -1263,40 +1274,78 @@ export function buildTilePoiIconsGroup(
         if (!visible) continue;
       }
 
-      const wantDetail = df <= detailRadius;
-      if (wantDetail && !e.detailTex) {
-        pendingDetail.push({ e, df });
+      if (df <= detailRadius) {
+        inDetailRange.push({ e, df });
       }
+      if (e.detailTex) {
+        activeEntries.push({ e, df });
+      }
+    }
 
-      const useDetail = wantDetail && e.detailTex !== null;
+    // Prioritize the closest POIs to the current camera focus so panning smoothly swaps labels in
+    inDetailRange.sort((a, b) => a.df - b.df);
+    const desiredCount = Math.min(MAX_ACTIVE_DETAIL_PER_TILE, inDetailRange.length);
+    const desiredSet = new Set<IndividualPoiEntry>();
+    const missingDesired: Array<{ e: IndividualPoiEntry; df: number }> = [];
+
+    for (let i = 0; i < desiredCount; i++) {
+      const item = inDetailRange[i];
+      desiredSet.add(item.e);
+      if (!item.e.detailTex) {
+        missingDesired.push(item);
+      }
+    }
+
+    // Evict farthest non-desired active detail textures to free slots for closer POIs in view
+    if (missingDesired.length > 0 && activeDetailCount + missingDesired.length > MAX_ACTIVE_DETAIL_PER_TILE) {
+      const evictCandidates = activeEntries
+        .filter((item) => !desiredSet.has(item.e))
+        .sort((a, b) => b.df - a.df);
+
+      let evictIdx = 0;
+      for (const wanted of missingDesired) {
+        if (activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) break;
+        if (evictIdx >= evictCandidates.length) break;
+        const farthest = evictCandidates[evictIdx];
+        // Small hysteresis margin (10m) avoids boundary flickering while panning
+        if (farthest.df > wanted.df + 10 || farthest.df > detailRadius) {
+          evictDetailTexture(farthest.e);
+          farthest.e.sprite.scale.set(farthest.e.iconSize * iconScale, farthest.e.iconSize * iconScale, 1);
+          evictIdx += 1;
+        } else {
+          break;
+        }
+      }
+    }
+
+    // Create missing detail label textures for closest POIs (throttled per frame for smooth 60 FPS)
+    if (missingDesired.length > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) {
+      let createdDetailThisFrame = 0;
+      for (const item of missingDesired) {
+        if (createdDetailThisFrame >= 16 || activeDetailCount >= MAX_ACTIVE_DETAIL_PER_TILE) break;
+        const e = item.e;
+        e.detailTex = createIndividualDetailTexture(e.poi, maxAnisotropy);
+        activeDetailCount += 1;
+        createdDetailThisFrame += 1;
+      }
+    }
+
+    // Apply active textures, render orders, and distance-compensated scales for all visible POIs
+    for (const e of individualEntries) {
+      if (!e.sprite.visible) continue;
+      const useDetail = e.detailTex !== null && desiredSet.has(e);
       if (e.showingDetail !== useDetail) {
         e.showingDetail = useDetail;
         const mat = e.sprite.material as THREE.SpriteMaterial;
         mat.map = useDetail ? e.detailTex! : e.iconTex;
         mat.needsUpdate = true;
+        e.sprite.renderOrder = useDetail ? baseRenderOrder(e) + 2 : baseRenderOrder(e);
       }
 
       if (useDetail) {
         e.sprite.scale.set(e.detailW * detailScale, e.detailH * detailScale, 1);
       } else {
         e.sprite.scale.set(e.iconSize * iconScale, e.iconSize * iconScale, 1);
-      }
-    }
-
-    if (pendingDetail.length > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) {
-      pendingDetail.sort((a, b) => a.df - b.df);
-      let createdDetailThisFrame = 0;
-      for (const item of pendingDetail) {
-        if (createdDetailThisFrame >= 12 || activeDetailCount >= MAX_ACTIVE_DETAIL_PER_TILE) break;
-        const e = item.e;
-        e.detailTex = createIndividualDetailTexture(e.poi, maxAnisotropy);
-        activeDetailCount += 1;
-        createdDetailThisFrame += 1;
-        e.showingDetail = true;
-        const mat = e.sprite.material as THREE.SpriteMaterial;
-        mat.map = e.detailTex;
-        mat.needsUpdate = true;
-        e.sprite.scale.set(e.detailW * detailScale, e.detailH * detailScale, 1);
       }
     }
   };
