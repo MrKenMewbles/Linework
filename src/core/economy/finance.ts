@@ -6,9 +6,10 @@ import type {
   WorldState,
 } from '../state';
 import { BUS_MODELS } from '../state';
+import { ECONOMY_CONFIG, TIME_CONFIG, scaleOpexCents } from '../config/balance';
 
-export const MAX_LEDGER_DAYS = 14;
-export const STOP_DAILY_UPKEEP_CENTS = 1_200; // €12/day per stop
+export const MAX_LEDGER_DAYS = ECONOMY_CONFIG.maxLedgerDays;
+export const STOP_DAILY_UPKEEP_CENTS = ECONOMY_CONFIG.stopDailyUpkeepCents;
 
 export function createEmptyLedger(day: number): DailyLedger {
   return {
@@ -152,6 +153,7 @@ export class FinanceManager {
    */
   applyContinuousUpkeep(state: WorldState, dtSimSec: number): void {
     const dayFraction = dtSimSec / 86400;
+    const difficulty = state.city.difficulty;
 
     for (const company of Object.values(state.companies)) {
       let stopCount = 0;
@@ -159,14 +161,15 @@ export class FinanceManager {
         if (stop.companyId === company.id) stopCount++;
       }
       if (stopCount > 0) {
-        const stopCost = stopCount * STOP_DAILY_UPKEEP_CENTS * dayFraction;
+        const stopCost =
+          stopCount * scaleOpexCents(STOP_DAILY_UPKEEP_CENTS, difficulty) * dayFraction;
         this.recordFractionalTransaction(company, 'stopUpkeep', stopCost);
       }
 
       for (const bus of Object.values(state.buses)) {
         if (bus.companyId !== company.id) continue;
         const spec = BUS_MODELS[bus.modelId];
-        const upkeep = spec.dailyUpkeepCents * dayFraction;
+        const upkeep = scaleOpexCents(spec.dailyUpkeepCents, difficulty) * dayFraction;
         bus.todayUpkeepCents += upkeep;
         this.recordFractionalTransaction(company, 'busUpkeep', upkeep, bus.lineId);
       }
@@ -178,7 +181,8 @@ export class FinanceManager {
    * Accurately reflects real per-passenger ticket revenue minus vehicle upkeep, fuel, stops, and loan interest.
    */
   updateRollingSurplus(state: WorldState, company: CompanyState): void {
-    const START_OF_DAY1_SEC = 7 * 3600 + 30 * 60;
+    const START_OF_DAY1_SEC = TIME_CONFIG.startOfDaySec;
+    const difficulty = state.city.difficulty;
     const daySecElapsed =
       state.day === 1
         ? Math.max(60, state.simTimeSec - START_OF_DAY1_SEC)
@@ -188,11 +192,13 @@ export class FinanceManager {
     // Steady fixed daily OPEX baseline
     let fixedDailyOpex = 0;
     for (const stop of Object.values(state.stops)) {
-      if (stop.companyId === company.id) fixedDailyOpex += STOP_DAILY_UPKEEP_CENTS;
+      if (stop.companyId === company.id) {
+        fixedDailyOpex += scaleOpexCents(STOP_DAILY_UPKEEP_CENTS, difficulty);
+      }
     }
     for (const bus of Object.values(state.buses)) {
       if (bus.companyId === company.id) {
-        fixedDailyOpex += BUS_MODELS[bus.modelId].dailyUpkeepCents;
+        fixedDailyOpex += scaleOpexCents(BUS_MODELS[bus.modelId].dailyUpkeepCents, difficulty);
       }
     }
     for (const loan of company.loans) {

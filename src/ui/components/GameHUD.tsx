@@ -37,6 +37,8 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_FARE_CENTS,
+  TIME_CONFIG,
+  getDifficultyPreset,
   type BusModelId,
   type GameHudSnapshot,
   type LineEditDemandOverlay,
@@ -367,11 +369,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   const isSelectedBusMine = selectedBus ? selectedBus.companyId === snapshot.companyId : false;
   const onlineCount = multiplayer ? multiplayer.players.filter((p) => p.online).length : 0;
 
-  const speeds: SimSpeed[] = [0, 1, 2, 5];
+  const difficultyPreset = getDifficultyPreset(snapshot.difficulty);
+  const speeds: readonly SimSpeed[] = TIME_CONFIG.allowedSpeeds;
   const surplusPositive = snapshot.operatingSurplusCents >= 0;
-  const canAffordPlan = plan.forecast
-    ? snapshot.cashCents >= plan.forecast.totalBuildCostCents
-    : true;
+  const canAffordPlan =
+    difficultyPreset.infiniteCash ||
+    (plan.forecast ? snapshot.cashCents >= plan.forecast.totalBuildCostCents : true);
   const activeContractsCount = snapshot.contracts?.length ?? 0;
 
   const cycleMobileSpeed = () => {
@@ -392,9 +395,19 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               <span className="hidden md:inline font-semibold text-white text-sm max-w-[140px] lg:max-w-[200px] truncate">
                 {snapshot.cityName}
               </span>
+              <span
+                className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold border border-slate-700/80 bg-slate-900/90"
+                style={{ color: difficultyPreset.badgeColor, borderColor: `${difficultyPreset.badgeColor}55` }}
+                title={`${difficultyPreset.name}: ${difficultyPreset.description}`}
+              >
+                {difficultyPreset.shortName}
+              </span>
               <span className="hidden md:inline text-slate-700">|</span>
-              <span className="font-mono tabular-nums font-semibold text-white text-xs md:text-sm">
-                {fmtEuro(snapshot.cashCents)}
+              <span
+                className="font-mono tabular-nums font-semibold text-white text-xs md:text-sm"
+                title={difficultyPreset.infiniteCash ? 'Песочница: бесконечный бюджет' : 'Текущий баланс'}
+              >
+                {difficultyPreset.infiniteCash ? '∞' : fmtEuro(snapshot.cashCents)}
               </span>
               <span className="inline-flex items-center gap-1">
                 <span
@@ -1120,6 +1133,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 {openPanel === 'lines' && (
                   <LinesPanel
                     cashCents={snapshot.cashCents}
+                    isSandbox={difficultyPreset.infiniteCash}
                     myLines={myLines}
                     competitorLines={competitorLines}
                     selectedLine={selectedLine}
@@ -1277,6 +1291,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           {openPanel === 'lines' && (
             <LinesPanel
               cashCents={snapshot.cashCents}
+              isSandbox={difficultyPreset.infiniteCash}
               myLines={myLines}
               competitorLines={competitorLines}
               selectedLine={selectedLine}
@@ -1540,6 +1555,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         onClose={() => setShopOpen(false)}
         cashCents={snapshot.cashCents}
         starRating={snapshot.starRating}
+        difficulty={snapshot.difficulty}
         lines={myLines}
         selectedLineId={
           isSelectedLineMine && selectedLine ? selectedLine.id : myLines[0]?.id ?? null

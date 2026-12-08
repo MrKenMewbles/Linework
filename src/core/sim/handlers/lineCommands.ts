@@ -2,12 +2,15 @@ import type { CommandResult, GameCommand, StopKind, TransitMode } from '../../co
 import {
   BUS_MODELS,
   DEFAULT_FARE_CENTS,
+  ECONOMY_CONFIG,
   LINE_PALETTE,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
   STOP_BUILD_COST_CENTS,
   TRAM_STOP_BUILD_COST_CENTS,
   TRANSIT_MODE_LABELS,
+  getDifficultyPreset,
+  scaleCapexCents,
   type CompanyState,
   type TransitLineState,
 } from '../../state';
@@ -122,8 +125,9 @@ export function handleBuildPlannedLine(
   if (!(cmd.mode in TRANSIT_MODE_LABELS)) {
     return { ok: false, reason: 'Некорректный вид транспорта' };
   }
+  const preset = getDifficultyPreset(state.city.difficulty);
   const forecast = computeBlueprintForecast(state, cmd.stops, cmd.mode, cmd.isLoop);
-  if (company.cashCents < forecast.totalBuildCostCents) {
+  if (!preset.infiniteCash && company.cashCents < forecast.totalBuildCostCents) {
     return {
       ok: false,
       reason: `Недостаточно средств (нужно €${Math.round(forecast.totalBuildCostCents / 100)})`,
@@ -131,8 +135,10 @@ export function handleBuildPlannedLine(
   }
 
   const expectedStopKind: StopKind = cmd.mode === 'tram' ? 'tram' : 'bus';
-  const stopCost =
-    expectedStopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
+  const stopCost = scaleCapexCents(
+    expectedStopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS,
+    state.city.difficulty
+  );
 
   // Phase 1: pre-validate every draft and verify >= 2 distinct stops + stop capex BEFORE mutating world state
   interface SimDraftEntry {
@@ -253,7 +259,7 @@ export function handleBuildPlannedLine(
   if (simResolved.length < 2) {
     return { ok: false, reason: 'Нужно минимум 2 разные станции для создания линии' };
   }
-  if (company.cashCents < plannedStopCapexCents) {
+  if (!preset.infiniteCash && company.cashCents < plannedStopCapexCents) {
     return {
       ok: false,
       reason: `Недостаточно средств (нужно €${Math.round(plannedStopCapexCents / 100)})`,
@@ -620,9 +626,12 @@ export function handleInsertStopIntoLine(
     return { ok: false, reason: 'Линия не найдена' };
   }
   const insertAt = Math.max(0, Math.min(line.stopIds.length, Math.round(cmd.insertIndex)));
+  const preset = getDifficultyPreset(state.city.difficulty);
   const expectedStopKind: StopKind = line.mode === 'tram' ? 'tram' : 'bus';
-  const stopCost =
-    expectedStopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
+  const stopCost = scaleCapexCents(
+    expectedStopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS,
+    state.city.difficulty
+  );
 
   let insertedStopId: string | null = null;
   let pendingStopCostCents = 0;
@@ -665,7 +674,7 @@ export function handleInsertStopIntoLine(
       } else {
         const pairNeeded = Boolean(draft.bidirectional && !proj.isOneWay);
         const totalStopCost = stopCost * (pairNeeded ? 2 : 1);
-        if (company.cashCents < totalStopCost) {
+        if (!preset.infiniteCash && company.cashCents < totalStopCost) {
           return {
             ok: false,
             reason: `Недостаточно средств (нужно €${Math.round(totalStopCost / 100)})`,
@@ -856,10 +865,17 @@ export function handleDeleteLine(
   if (!line || line.companyId !== company.id) {
     return { ok: false, reason: 'Линия не найдена' };
   }
+  const preset = getDifficultyPreset(state.city.difficulty);
   for (const bus of Object.values(state.buses)) {
     if (bus.lineId === line.id) {
-      const refund = Math.round(BUS_MODELS[bus.modelId].purchaseCostCents * 0.65);
-      finance.recordTransaction(company, 'busSale', refund);
+      if (!preset.infiniteCash) {
+        const purchaseCost = scaleCapexCents(
+          BUS_MODELS[bus.modelId].purchaseCostCents,
+          state.city.difficulty
+        );
+        const refund = Math.round(purchaseCost * ECONOMY_CONFIG.busSaleRefundRatio);
+        finance.recordTransaction(company, 'busSale', refund);
+      }
       delete state.buses[bus.id];
     }
   }
@@ -887,18 +903,26 @@ export function handleBuildBusLane(
     return { ok: false, reason: 'У линии нет готовых перегонов' };
   }
 
-  const upgrade = computeLineBusLaneUpgrade(state.roadGraph, line, cmd.edgeIds);
+  const preset = getDifficultyPreset(state.city.difficulty);
+  const upgrade = computeLineBusLaneUpgrade(
+    state.roadGraph,
+    line,
+    cmd.edgeIds,
+    state.city.difficulty
+  );
   if (upgrade.edgeIds.length === 0 || upgrade.costCents <= 0) {
     return { ok: false, reason: 'Вся трасса этой линии уже оборудована выделенной полосой' };
   }
-  if (company.cashCents < upgrade.costCents) {
+  if (!preset.infiniteCash && company.cashCents < upgrade.costCents) {
     return {
       ok: false,
       reason: `Недостаточно средств (нужно €${Math.round(upgrade.costCents / 100)})`,
     };
   }
 
-  finance.recordTransaction(company, 'capexStop', upgrade.costCents, line.id);
+  if (!preset.infiniteCash) {
+    finance.recordTransaction(company, 'capexStop', upgrade.costCents, line.id);
+  }
   for (const eid of upgrade.edgeIds) {
     const edge = state.roadGraph.edges[eid];
     if (edge) edge.busLane = true;

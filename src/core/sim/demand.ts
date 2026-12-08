@@ -4,9 +4,11 @@ import {
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
+  DEMAND_CONFIG,
   STOP_BUILD_COST_CENTS,
   TRAM_STOP_BUILD_COST_CENTS,
   TRAM_TRACK_COST_PER_100M_CENTS,
+  scaleCapexCents,
   type BlueprintDemandCell,
   type BlueprintLegForecast,
   type BlueprintLineForecast,
@@ -22,8 +24,8 @@ import {
 import { findShortestRoadPath } from '../map/roadGraph';
 import type { TransitRouter } from './transitGraph';
 
-export const DEMAND_CELL_SIZE_M = 120;
-export const STOP_CATCHMENT_RADIUS_M = 280;
+export const DEMAND_CELL_SIZE_M: number = DEMAND_CONFIG.cellSizeMeters;
+export const STOP_CATCHMENT_RADIUS_M: number = DEMAND_CONFIG.stopCatchmentRadiusMeters;
 
 /**
  * Realistic urban walking-vs-transit mode split by trip distance:
@@ -36,8 +38,11 @@ export const STOP_CATCHMENT_RADIUS_M = 280;
 export function computeTransitDistanceFactor(distMeters: number): number {
   if (distMeters < 100) return 0.04;
   const walkDeterrence = 1 / (1 + Math.exp(-(distMeters - 420) / 120));
+  const { longDecayStartMeters, longDecaySpanMeters, longDecayExponent } = DEMAND_CONFIG.logit;
   const longDecay =
-    distMeters <= 2400 ? 1.0 : 1 / (1 + Math.pow((distMeters - 2400) / 3400, 1.15));
+    distMeters <= longDecayStartMeters
+      ? 1.0
+      : 1 / (1 + Math.pow((distMeters - longDecayStartMeters) / longDecaySpanMeters, longDecayExponent));
   return Math.max(0.04, walkDeterrence * longDecay);
 }
 
@@ -79,7 +84,7 @@ export const AVG_DAILY_TIME_CURVE = {
 
 /**
  * Multinomial Logit mode-split model comparing Public Transit vs Walking vs Private Car.
- * All mode speeds and travel times are calibrated to the shared BUS_PHYSICAL_TIME_SCALE (0.34),
+ * All mode speeds and travel times are calibrated to the shared BUS_PHYSICAL_TIME_SCALE,
  * evaluating pure transitTimeSec (wait + ride + walk transfer) once alongside access/egress,
  * transfer friction, and single-source fare elasticity.
  */
@@ -87,43 +92,53 @@ export function computeTransitModeShare(
   distMeters: number,
   transitTimeSec: number,
   transfers: number,
-  fareCents: number
+  fareCents: number,
+  fareSensitivityMult = 1.0
 ): number {
-  if (distMeters < 90) return 0.03;
+  const L = DEMAND_CONFIG.logit;
+  if (distMeters < L.shortHopMinMeters) return 0.03;
 
-  // 1. Walking generalized cost on sim-clock time scale (1.35 m/s * 0.34 + steep fatigue past 600m)
-  const walkSpeedSimMps = 1.35 * BUS_PHYSICAL_TIME_SCALE;
+  // 1. Walking generalized cost on sim-clock time scale + steep fatigue past 600m
+  const walkSpeedSimMps = L.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
   const walkFatigueSec =
-    distMeters > 600 ? Math.pow((distMeters - 600) / 140, 1.85) * 180 : 0;
+    distMeters > L.walkFatigueStartMeters
+      ? Math.pow((distMeters - L.walkFatigueStartMeters) / L.walkFatigueDivisorMeters, L.walkFatigueExponent) *
+        L.walkFatigueWeightSec
+      : 0;
   const costWalk = distMeters / walkSpeedSimMps + walkFatigueSec;
 
   // 2. Private car generalized cost on sim-clock scale (~26 km/h urban traffic + parking/congestion)
-  const carSpeedSimMps = 7.2 * BUS_PHYSICAL_TIME_SCALE;
-  const costCar = distMeters / carSpeedSimMps + 580;
+  const carSpeedSimMps = L.carSpeedMps * BUS_PHYSICAL_TIME_SCALE;
+  const costCar = distMeters / carSpeedSimMps + L.carBaseCostSec;
 
   // 3. Public transit generalized cost (pure wait+ride+walk + access/egress + transfer friction + fare)
-  const accessEgressSec = 160;
-  const transferFrictionSec = transfers * 210;
+  const transferFrictionSec = transfers * L.transferFrictionSec;
   const fareRatio = Math.max(40, fareCents) / DEFAULT_FARE_CENTS;
   const overBase = Math.max(0, fareRatio - 1);
-  const fareTimeEquivSec = fareRatio * 180 + overBase * overBase * 280;
+  const fareTimeEquivSec =
+    (fareRatio * L.fareBaseEquivSec + overBase * overBase * L.fareOverBasePenaltySec) *
+    fareSensitivityMult;
   const costTransit = Math.max(
-    160,
-    transitTimeSec + accessEgressSec + transferFrictionSec + fareTimeEquivSec
+    L.minTransitCostSec,
+    transitTimeSec + L.accessEgressSec + transferFrictionSec + fareTimeEquivSec
   );
 
   // Softmax / Logit choice probability (shift by minCost for numerical stability)
-  const beta = 0.0032;
   const minCost = Math.min(costWalk, costCar, costTransit);
-  const uTransit = Math.exp(-beta * (costTransit - minCost));
-  const uWalk = Math.exp(-beta * (costWalk - minCost));
-  const uCar = Math.exp(-beta * (costCar - minCost));
+  const uTransit = Math.exp(-L.beta * (costTransit - minCost));
+  const uWalk = Math.exp(-L.beta * (costWalk - minCost));
+  const uCar = Math.exp(-L.beta * (costCar - minCost));
   const logitShare = uTransit / (uTransit + uWalk + uCar);
 
   // Short-hop minimum deterrence (people rarely board a bus for <250m) + gentle long-distance gravity decay
-  const shortRamp = Math.min(1.0, Math.max(0.14, (distMeters - 70) / 280));
+  const shortRamp = Math.min(
+    1.0,
+    Math.max(L.shortRampFloor, (distMeters - L.shortRampOffsetMeters) / L.shortRampSpanMeters)
+  );
   const longDecay =
-    distMeters <= 2400 ? 1.0 : 1 / (1 + Math.pow((distMeters - 2400) / 3400, 1.15));
+    distMeters <= L.longDecayStartMeters
+      ? 1.0
+      : 1 / (1 + Math.pow((distMeters - L.longDecayStartMeters) / L.longDecaySpanMeters, L.longDecayExponent));
 
   return Math.max(0.03, Math.min(0.96, logitShare * shortRamp * longDecay));
 }
@@ -137,33 +152,38 @@ export function computeModeSplitBreakdown(
   transitTimeSec: number,
   transfers: number,
   fareCents: number,
-  congestionDelaySec = 0
+  congestionDelaySec = 0,
+  fareSensitivityMult = 1.0
 ): ModeSplitBreakdown {
+  const L = DEMAND_CONFIG.logit;
   const safeDist = Math.max(50, distMeters);
-  const walkSpeedSimMps = 1.35 * BUS_PHYSICAL_TIME_SCALE;
+  const walkSpeedSimMps = L.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
   const walkFatigueSec =
-    safeDist > 600 ? Math.pow((safeDist - 600) / 140, 1.85) * 180 : 0;
+    safeDist > L.walkFatigueStartMeters
+      ? Math.pow((safeDist - L.walkFatigueStartMeters) / L.walkFatigueDivisorMeters, L.walkFatigueExponent) *
+        L.walkFatigueWeightSec
+      : 0;
   const costWalk = safeDist / walkSpeedSimMps + walkFatigueSec;
 
-  const carSpeedSimMps = 7.2 * BUS_PHYSICAL_TIME_SCALE;
-  const costCar = safeDist / carSpeedSimMps + 580;
+  const carSpeedSimMps = L.carSpeedMps * BUS_PHYSICAL_TIME_SCALE;
+  const costCar = safeDist / carSpeedSimMps + L.carBaseCostSec;
 
-  const accessEgressSec = 160;
-  const transferFrictionSec = Math.max(0, transfers) * 210;
+  const transferFrictionSec = Math.max(0, transfers) * L.transferFrictionSec;
   const fareRatio = Math.max(40, fareCents) / DEFAULT_FARE_CENTS;
   const overBase = Math.max(0, fareRatio - 1);
-  const fareTimeEquivSec = fareRatio * 180 + overBase * overBase * 280;
+  const fareTimeEquivSec =
+    (fareRatio * L.fareBaseEquivSec + overBase * overBase * L.fareOverBasePenaltySec) *
+    fareSensitivityMult;
   const safeTransitTime = Math.max(60, transitTimeSec) + Math.max(0, congestionDelaySec);
   const costTransit = Math.max(
-    160,
-    safeTransitTime + accessEgressSec + transferFrictionSec + fareTimeEquivSec
+    L.minTransitCostSec,
+    safeTransitTime + L.accessEgressSec + transferFrictionSec + fareTimeEquivSec
   );
 
-  const beta = 0.0032;
   const minCost = Math.min(costWalk, costCar, costTransit);
-  const uTransit = Math.exp(-beta * (costTransit - minCost));
-  const uWalk = Math.exp(-beta * (costWalk - minCost));
-  const uCar = Math.exp(-beta * (costCar - minCost));
+  const uTransit = Math.exp(-L.beta * (costTransit - minCost));
+  const uWalk = Math.exp(-L.beta * (costWalk - minCost));
+  const uCar = Math.exp(-L.beta * (costCar - minCost));
   const totalU = Math.max(1e-9, uTransit + uWalk + uCar);
 
   const rawTransit = (uTransit / totalU) * 100;
@@ -968,26 +988,27 @@ export function computeBlueprintForecast(
     return { res: b.res, work: b.work, fun: b.fun };
   });
 
-  let totalCityDestWeight = 0;
-  for (const cell of demandCells) {
-    totalCityDestWeight +=
-      cell.workWeight * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.2) +
-      cell.residentialWeight * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
-      cell.funWeight * 0.8;
-  }
-  const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
-
-  const modeReliabilityBonus = mode === 'tram' ? 1.12 : mode === 'trolleybus' ? 1.04 : 1.0;
+  const cityScale = DEMAND_CONFIG.externalMetroDemandScale;
+  const routingCfg = DEMAND_CONFIG.routing;
+  const modeReliabilityBonus =
+    mode === 'tram'
+      ? routingCfg.tramReliabilityBonus
+      : mode === 'trolleybus'
+        ? routingCfg.trolleybusReliabilityBonus
+        : 1.0;
   const baseCruiseMps = mode === 'tram' ? 9.6 : 9.2;
   const effectiveSpeedMps = Math.max(
     1.8,
     baseCruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
   );
   const cycleLength = Math.max(250, isLoop ? totalLengthMeters : totalLengthMeters * 2);
-  const cycleSimSec = cycleLength / effectiveSpeedMps + plannedStops.length * 10;
+  const cycleSimSec = cycleLength / effectiveSpeedMps + plannedStops.length * routingCfg.stopDwellEstimateSec;
   const estVehicles = Math.max(1, Math.min(4, Math.round(cycleSimSec / 650)));
-  const estHeadwaySec = Math.max(90, Math.min(2400, cycleSimSec / estVehicles));
-  const estWaitSec = estHeadwaySec * 0.45;
+  const estHeadwaySec = Math.max(
+    routingCfg.minHeadwaySec,
+    Math.min(routingCfg.maxHeadwaySec, cycleSimSec / estVehicles)
+  );
+  const estWaitSec = estHeadwaySec * routingCfg.waitHeadwayFraction;
 
   let totalDailyFromMatrix = 0;
   const legFlowAccum = new Array<number>(legPairs.length).fill(0);
@@ -999,7 +1020,7 @@ export function computeBlueprintForecast(
         profA.res * (0.7 + AVG_DAILY_TIME_CURVE.morningCommuteBias * 1.1) +
         profA.work * (0.45 + AVG_DAILY_TIME_CURVE.eveningReturnBias * 1.15) +
         profA.fun * 0.6;
-      const effOrig = Math.min(115, Math.pow(Math.max(4, oWeight), 0.66));
+      const effOrig = Math.min(115, Math.pow(Math.max(4, oWeight), DEMAND_CONFIG.cellConcaveExponent));
       const normOrig = Math.max(1, profA.res + profA.work + profA.fun);
       const sA = plannedStops[a];
 
@@ -1055,16 +1076,16 @@ export function computeBlueprintForecast(
       }
 
       if (effectiveDestSum <= 0) continue;
-      const reachFactor = Math.min(
-        1.0,
-        Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
-      );
+      const reachExp = DEMAND_CONFIG.networkReachExponent;
+      const wPow = Math.pow(effectiveDestSum, reachExp);
+      const cPow = Math.pow(cityScale, reachExp);
+      const reachFactor = Math.min(1.0, wPow / (wPow + cPow));
 
+      const dailyScale = 0.63 * DEMAND_CONFIG.baseFlowRateScale * 86400;
       for (const dest of weightedDests) {
         const share = dest.effectiveWeight / effectiveDestSum;
         const modeQualityFactor = 0.55 + dest.modeShare * 0.85;
-        // 0.63 avg daily curve * 0.00120 baseRateScale * 86400 sec/day = 65.32
-        const dailyAB = effOrig * share * reachFactor * modeQualityFactor * 65.32;
+        const dailyAB = effOrig * share * reachFactor * modeQualityFactor * dailyScale;
         totalDailyFromMatrix += dailyAB;
 
         for (const segIdx of dest.segIndices) {
@@ -1107,10 +1128,16 @@ export function computeBlueprintForecast(
       }
     }
   }
-  const perStopCost = mode === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
+  const perStopCost = scaleCapexCents(
+    mode === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS,
+    state.city.difficulty
+  );
   const tramRailCost =
     mode === 'tram'
-      ? Math.round((totalTramNewMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS)
+      ? scaleCapexCents(
+          Math.round((totalTramNewMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS),
+          state.city.difficulty
+        )
       : 0;
   const totalBuildCostCents = newStopCount * perStopCost + tramRailCost;
   const totalEstimatedDailyRiders = Math.round(totalDailyFromMatrix);

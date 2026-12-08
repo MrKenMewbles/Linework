@@ -17,9 +17,12 @@ import {
   type CitySearchResult,
 } from '../../data/cities';
 import {
+  DIFFICULTY_ORDER,
+  DIFFICULTY_PRESETS,
   latLonToTile,
   tileToGeoBounds,
   type CityConfig,
+  type DifficultyId,
   type TileId,
 } from '../../core';
 import type { RoomSummary } from '../../net/protocol';
@@ -68,6 +71,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<CitySearchResult[]>([]);
   const [ignoreOneWay, setIgnoreOneWay] = useState(false);
+  const [difficulty, setDifficulty] = useState<DifficultyId>('normal');
 
   const fetchActiveRooms = useCallback(async () => {
     setLoadingRooms(true);
@@ -158,6 +162,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         centerTile: chosenTile,
         seed: Math.abs(Math.round(tileCenterLat * 10000 + tileCenterLon * 10000)),
         ignoreOneWay: ignoreOneWay || undefined,
+        difficulty,
       };
     }
 
@@ -171,6 +176,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       originLon: isCustomTileOffset ? tileCenterLon : base.originLon,
       centerTile: chosenTile,
       ignoreOneWay: ignoreOneWay || undefined,
+      difficulty,
     };
   };
 
@@ -481,6 +487,43 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               onPanCenter={handlePanCenter}
               onResetCenter={handleResetCenter}
             />
+
+            {/* Difficulty selector (solo & multiplayer room creation) */}
+            <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-slate-300">Сложность экономики</span>
+                <span
+                  className="font-semibold"
+                  style={{ color: DIFFICULTY_PRESETS[difficulty].badgeColor }}
+                >
+                  {DIFFICULTY_PRESETS[difficulty].name}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+                {DIFFICULTY_ORDER.map((id) => {
+                  const preset = DIFFICULTY_PRESETS[id];
+                  const active = difficulty === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setDifficulty(id)}
+                      className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer truncate border ${
+                        active
+                          ? 'bg-slate-800 text-white font-semibold'
+                          : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                      style={active ? { borderColor: preset.badgeColor } : undefined}
+                    >
+                      {preset.shortName}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-400 leading-snug">
+                {DIFFICULTY_PRESETS[difficulty].description}
+              </p>
+            </div>
 
             <label className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 cursor-pointer select-none">
               <input

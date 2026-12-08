@@ -28,6 +28,7 @@ interface LineAnalyticsModalProps {
   open: boolean;
   analytics: LineDetailedAnalytics | null;
   cashCents?: number;
+  isSandbox?: boolean;
   isLoadMapActive: boolean;
   onClose: () => void;
   onToggleLoadMap: (lineId: string) => void;
@@ -54,6 +55,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
   open,
   analytics,
   cashCents = 0,
+  isSandbox = false,
   isLoadMapActive,
   onClose,
   onToggleLoadMap,
@@ -276,12 +278,14 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
               {onBuildBusLane && analytics.mode !== 'tram' && analytics.busLaneCostCents > 0 && (
                 <button
                   onClick={() => onBuildBusLane(analytics.lineId)}
-                  disabled={cashCents < analytics.busLaneCostCents}
+                  disabled={!isSandbox && cashCents < analytics.busLaneCostCents}
                   className="shrink-0 flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-semibold text-xs transition-colors cursor-pointer disabled:cursor-not-allowed"
                   title={`Оснастить ${analytics.busLaneUpgradeMeters} м маршрута выделенной полосой (-80% потерь в пробках)`}
                 >
                   <ShieldCheck className="w-4 h-4" />
-                  <span>Построить выделенку ({fmtEuro(analytics.busLaneCostCents)})</span>
+                  <span>
+                    Построить выделенку ({isSandbox ? '∞' : fmtEuro(analytics.busLaneCostCents)})
+                  </span>
                 </button>
               )}
             </div>

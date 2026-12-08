@@ -5,7 +5,9 @@ import {
   COMPANY_PALETTE,
   CoreEngine,
   LOAN_OFFERS,
+  TIME_CONFIG,
   generateFallbackTile,
+  isValidDifficultyId,
   parseMvtTile,
   parseTileKey,
   type BusModelId,
@@ -176,10 +178,11 @@ export function sanitizeCityConfig(raw: unknown): CityConfig | null {
         ? Math.floor(Math.abs(c.seed)) % 1_000_000
         : 104729,
     ignoreOneWay: c.ignoreOneWay === true ? true : undefined,
+    difficulty: isValidDifficultyId(c.difficulty) ? c.difficulty : 'normal',
   };
 }
 
-const VALID_SIM_SPEEDS = new Set<number>([0, 1, 2, 5, 10]);
+const VALID_SIM_SPEEDS = new Set<number>(TIME_CONFIG.allowedSpeeds);
 const VALID_TRANSIT_MODES = new Set<string>(['bus', 'trolleybus', 'tram']);
 const VALID_STOP_KINDS = new Set<string>(['bus', 'tram']);
 

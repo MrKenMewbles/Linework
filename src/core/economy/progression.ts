@@ -1,6 +1,9 @@
 import {
   BASE_TILE_UNLOCK_COST_CENTS,
+  ECONOMY_CONFIG,
+  scaleCapexCents,
   type CompanyState,
+  type DifficultyId,
   type MilestoneProgress,
   type WorldState,
 } from '../state';
@@ -8,19 +11,24 @@ import { hashString32 } from '../map/projection';
 
 /**
  * Progressive district unlock price formula:
- * BASE_COST * Math.pow(1.28, tilesBought) * densityFactor
+ * BASE_COST * Math.pow(tileUnlockGrowthFactor, tilesBought) * densityFactor * capexMult
  */
 export function computeTileUnlockCostCents(
   tilesAlreadyUnlocked: number,
   tileKey: string,
-  densityFactor?: number
+  densityFactor?: number,
+  difficulty?: DifficultyId
 ): number {
   const tilesBought = Math.max(0, tilesAlreadyUnlocked - 1);
   // Deterministic density estimate before tile is downloaded if not yet parsed
   const estDensity =
     densityFactor ?? 0.85 + ((hashString32(tileKey) % 45) / 100);
-  const raw = BASE_TILE_UNLOCK_COST_CENTS * Math.pow(1.28, tilesBought) * estDensity;
-  return Math.round(raw / 5000) * 5000;
+  const raw =
+    BASE_TILE_UNLOCK_COST_CENTS *
+    Math.pow(ECONOMY_CONFIG.tileUnlockGrowthFactor, tilesBought) *
+    estDensity;
+  const scaled = scaleCapexCents(raw, difficulty);
+  return Math.round(scaled / 5000) * 5000;
 }
 
 interface MilestoneRule {

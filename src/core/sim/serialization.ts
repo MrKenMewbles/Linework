@@ -1,6 +1,7 @@
 import type { StopKind } from '../commands';
 import {
   BUS_MODELS,
+  BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
   type BusState,
   type CompanyState,
@@ -82,7 +83,9 @@ export function getUnlockableNeighbors(
       const boundsMeters = tileToLocalBounds(nId, state.city.originLat, state.city.originLon);
       const costCents = computeTileUnlockCostCents(
         company ? company.unlockedTileKeys.length : unlockedCount,
-        nKey
+        nKey,
+        undefined,
+        state.city.difficulty
       );
       candidateMap.set(nKey, {
         tileKey: nKey,
@@ -380,9 +383,14 @@ export function buildHudSnapshot(
   const lines = Object.values(state.lines).map((l) => {
     const owner = state.companies[l.companyId];
     const perf = owner?.linePerformance[l.id] ?? createEmptyLinePerformance(l.id);
-    const busLaneUpgrade = computeLineBusLaneUpgrade(state.roadGraph, l);
+    const busLaneUpgrade = computeLineBusLaneUpgrade(
+      state.roadGraph,
+      l,
+      undefined,
+      state.city.difficulty
+    );
     let totalDelaySec = 0;
-    const baseEffSpeed = (l.mode === 'tram' ? 9.6 : 9.1) * 0.34;
+    const baseEffSpeed = (l.mode === 'tram' ? 9.6 : 9.1) * BUS_PHYSICAL_TIME_SCALE;
     for (const leg of l.legs) {
       totalDelaySec += computeLegTrafficDelaySec(
         state.roadGraph,
@@ -445,6 +453,7 @@ export function buildHudSnapshot(
   return {
     cityName: state.city.name,
     district: state.city.district,
+    difficulty: state.city.difficulty ?? 'normal',
     tileCount: tiles.length,
     buildingCount,
     sourceLabel: mvtCount > 0 ? 'MVT OSM' : 'Генерация',
@@ -473,14 +482,15 @@ export function buildHudSnapshot(
     ledgerHistory: company.ledgerHistory.map((d) => ({ ...d })),
     milestones,
     contracts: (company.contracts ?? []).map((c) => ({ ...c })),
-    crisisGrantAvailable: isCrisisGrantAvailable(company),
+    crisisGrantAvailable: isCrisisGrantAvailable(company, state.city.difficulty),
     activeEvents: state.activeEvents.map((e) => ({ ...e })),
     unlockableNeighbors,
     unlockedTileKeys: [...company.unlockedTileKeys],
     nextTileBaseCostCents: computeTileUnlockCostCents(
       company.unlockedTileKeys.length,
       'preview',
-      1.0
+      1.0,
+      state.city.difficulty
     ),
   };
 }

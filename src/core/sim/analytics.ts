@@ -1,6 +1,7 @@
 import {
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
+  getDifficultyPreset,
   type LineDetailedAnalytics,
   type LineLeg,
   type LineLegAnalytics,
@@ -466,7 +467,12 @@ export function computeLineDetailedAnalytics(
     };
   });
 
-  const busLaneUpgrade = computeLineBusLaneUpgrade(state.roadGraph, line);
+  const busLaneUpgrade = computeLineBusLaneUpgrade(
+    state.roadGraph,
+    line,
+    undefined,
+    state.city.difficulty
+  );
   const hasBusLaneCoveragePct =
     line.mode === 'tram'
       ? 100
@@ -873,8 +879,9 @@ export function computeStopDetailedAnalytics(
   const catchmentStats = computeStopCatchmentStats(state, stop.x, stop.y);
 
   // Explainable Logit X-Ray: compare typical 950m urban trip from this stop on active serving lines vs car & walk
+  const fareSensitivityMult = getDifficultyPreset(state.city.difficulty).fareSensitivityMult;
   const activeServing = servingLines.filter((sl) => sl.busCount > 0);
-  let modeSplit = computeModeSplitBreakdown(950, 1800, 0, 180, 0);
+  let modeSplit = computeModeSplitBreakdown(950, 1800, 0, 180, 0, fareSensitivityMult);
   let modeSplitDiagnosis = 'Нет активного маршрута с транспортом — жители выбирают авто или идут пешком.';
 
   if (activeServing.length > 0) {
@@ -914,7 +921,14 @@ export function computeStopDetailedAnalytics(
     avgTrafficDelaySec = avgTrafficDelaySec / activeServing.length;
     const waitSec = Math.min(1800, bestHeadwayMin * 60 * 0.45);
     const rideSec = 950 / bestSpeedMps + 20;
-    modeSplit = computeModeSplitBreakdown(950, waitSec + rideSec, 0, avgFare, avgTrafficDelaySec);
+    modeSplit = computeModeSplitBreakdown(
+      950,
+      waitSec + rideSec,
+      0,
+      avgFare,
+      avgTrafficDelaySec,
+      fareSensitivityMult
+    );
 
     if (modeSplit.primaryLossReason === 'none') {
       modeSplitDiagnosis = `Отличный сервис: ${modeSplit.transitPct}% жителей района выбирают ваш транспорт.`;

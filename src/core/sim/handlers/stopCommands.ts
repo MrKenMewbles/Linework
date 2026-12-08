@@ -3,6 +3,8 @@ import {
   STOP_BUILD_COST_CENTS,
   STOP_REFUND_RATIO,
   TRAM_STOP_BUILD_COST_CENTS,
+  getDifficultyPreset,
+  scaleCapexCents,
   type CompanyState,
   type StopState,
 } from '../../state';
@@ -31,10 +33,13 @@ export function handleBuildStop(
   if (stopKind !== 'bus' && stopKind !== 'tram') {
     return { ok: false, reason: 'Некорректный тип остановки' };
   }
-  const buildCost =
-    stopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
+  const preset = getDifficultyPreset(state.city.difficulty);
+  const buildCost = scaleCapexCents(
+    stopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS,
+    state.city.difficulty
+  );
 
-  if (company.cashCents < buildCost) {
+  if (!preset.infiniteCash && company.cashCents < buildCost) {
     return { ok: false, reason: 'Недостаточно средств на постройку остановки' };
   }
 
@@ -187,7 +192,9 @@ export function handleBuildStop(
       ? `${pairedTargetStop.name} (обр.)`
       : deriveStopName(state, node.id, stopCount));
 
-  finance.recordTransaction(company, 'capexStop', buildCost);
+  if (!preset.infiniteCash) {
+    finance.recordTransaction(company, 'capexStop', buildCost);
+  }
   state.stops[stopId] = {
     id: stopId,
     companyId: company.id,
@@ -227,11 +234,16 @@ export function handleRemoveStop(
   if (!stop || stop.companyId !== company.id) {
     return { ok: false, reason: 'Можно сносить только свои остановки' };
   }
-  const buildCost =
-    stop.stopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
-  const refund = Math.round(buildCost * STOP_REFUND_RATIO);
-  if (refund > 0) {
-    finance.recordTransaction(company, 'busSale', refund);
+  const preset = getDifficultyPreset(state.city.difficulty);
+  if (!preset.infiniteCash) {
+    const buildCost = scaleCapexCents(
+      stop.stopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS,
+      state.city.difficulty
+    );
+    const refund = Math.round(buildCost * STOP_REFUND_RATIO);
+    if (refund > 0) {
+      finance.recordTransaction(company, 'busSale', refund);
+    }
   }
   if (stop.pairedStopId && state.stops[stop.pairedStopId]) {
     state.stops[stop.pairedStopId].pairedStopId = undefined;

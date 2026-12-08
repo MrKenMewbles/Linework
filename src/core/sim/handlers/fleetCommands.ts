@@ -2,9 +2,14 @@ import type { CommandResult, GameCommand } from '../../commands';
 import {
   BUS_MODELS,
   CRISIS_GRANT_CENTS,
+  ECONOMY_CONFIG,
   LOAN_OFFERS,
+  TIME_CONFIG,
   TRANSIT_MODE_LABELS,
+  getDifficultyPreset,
+  scaleCapexCents,
   type CompanyState,
+  type DifficultyId,
 } from '../../state';
 import { samplePolyline } from '../../map/roadGraph';
 import { repayCompanyLoanEarly, takeCompanyLoan } from '../../economy/loans';
@@ -18,11 +23,7 @@ export function handleSetSpeed(
   if (
     typeof cmd.speed !== 'number' ||
     !Number.isFinite(cmd.speed) ||
-    (cmd.speed !== 0 &&
-      cmd.speed !== 1 &&
-      cmd.speed !== 2 &&
-      cmd.speed !== 5 &&
-      cmd.speed !== 10)
+    !TIME_CONFIG.allowedSpeeds.includes(cmd.speed)
   ) {
     return { ok: false, reason: 'Некорректная скорость симуляции' };
   }
@@ -52,17 +53,22 @@ export function handleBuyBus(
   if (line.legs.length === 0) {
     return { ok: false, reason: 'На линии должно быть минимум 2 остановки' };
   }
-  if (company.starRating < spec.unlockStars) {
+
+  const preset = getDifficultyPreset(state.city.difficulty);
+  if (!preset.unlockAllVehicles && company.starRating < spec.unlockStars) {
     return {
       ok: false,
       reason: `Модель открывается на уровне ${spec.unlockStars}★`,
     };
   }
-  if (company.cashCents < spec.purchaseCostCents) {
+  const purchaseCost = scaleCapexCents(spec.purchaseCostCents, state.city.difficulty);
+  if (!preset.infiniteCash && company.cashCents < purchaseCost) {
     return { ok: false, reason: 'Недостаточно средств на покупку транспорта' };
   }
 
-  finance.recordTransaction(company, 'capexBus', spec.purchaseCostCents);
+  if (!preset.infiniteCash) {
+    finance.recordTransaction(company, 'capexBus', purchaseCost);
+  }
 
   const existingOnLine = Object.values(state.buses).filter((b) => b.lineId === line.id).length;
   const startLegIdx = existingOnLine % line.legs.length;
@@ -142,8 +148,15 @@ export function handleSellBus(
   if (!bus || bus.companyId !== company.id) {
     return { ok: false, reason: 'Транспорт не найден' };
   }
-  const refund = Math.round(BUS_MODELS[bus.modelId].purchaseCostCents * 0.65);
-  finance.recordTransaction(company, 'busSale', refund);
+  const preset = getDifficultyPreset(state.city.difficulty);
+  if (!preset.infiniteCash) {
+    const purchaseCost = scaleCapexCents(
+      BUS_MODELS[bus.modelId].purchaseCostCents,
+      state.city.difficulty
+    );
+    const refund = Math.round(purchaseCost * ECONOMY_CONFIG.busSaleRefundRatio);
+    finance.recordTransaction(company, 'busSale', refund);
+  }
   delete state.buses[cmd.busId];
   router.invalidate();
   return { ok: true };
@@ -166,14 +179,18 @@ export function handleUnlockTile(
   if (!target) {
     return { ok: false, reason: 'Можно открывать только соседние сектора' };
   }
-  if (company.cashCents < target.costCents) {
+  const preset = getDifficultyPreset(state.city.difficulty);
+  if (!preset.infiniteCash && company.cashCents < target.costCents) {
     return { ok: false, reason: 'Недостаточно средств для открытия сектора' };
   }
+  const chargedCost = preset.infiniteCash ? 0 : target.costCents;
   pendingTileUnlocks.set(cmd.tileKey, {
     companyId: company.id,
-    costCents: target.costCents,
+    costCents: chargedCost,
   });
-  finance.recordTransaction(company, 'capexTile', target.costCents);
+  if (chargedCost > 0) {
+    finance.recordTransaction(company, 'capexTile', chargedCost);
+  }
   return { ok: true, tileKeyToLoad: cmd.tileKey };
 }
 
@@ -195,14 +212,19 @@ export function handleRepayLoan(
 
 /**
  * Checks whether the one-time municipal crisis bailout (€2,500) is unlocked:
- * cash < €1,000, negative operating surplus, and no further loans can be taken.
+ * enabled on this difficulty, cash < €1,000, negative operating surplus, and no further loans can be taken.
  */
-export function isCrisisGrantAvailable(company: CompanyState): boolean {
+export function isCrisisGrantAvailable(
+  company: CompanyState,
+  difficulty?: DifficultyId
+): boolean {
+  const preset = getDifficultyPreset(difficulty);
+  if (!preset.crisisGrantEnabled || preset.infiniteCash) return false;
   if (company.crisisGrantUsed) return false;
-  if (company.cashCents >= 100_000) return false;
+  if (company.cashCents >= ECONOMY_CONFIG.crisisGrantMaxCashCents) return false;
   if (company.operatingSurplusCents >= 0) return false;
   const canTakeAnyLoan =
-    company.loans.length < 3 &&
+    company.loans.length < ECONOMY_CONFIG.maxActiveLoans &&
     Object.values(LOAN_OFFERS).some(
       (offer) =>
         company.starRating >= offer.minStars &&
@@ -215,10 +237,14 @@ export function handleClaimCrisisGrant(
   ctx: CommandContext,
   company: CompanyState
 ): CommandResult {
+  const preset = getDifficultyPreset(ctx.state.city.difficulty);
+  if (!preset.crisisGrantEnabled) {
+    return { ok: false, reason: 'На выбранном уровне сложности антикризисный грант отключён' };
+  }
   if (company.crisisGrantUsed) {
     return { ok: false, reason: 'Антикризисный грант уже был получен ранее' };
   }
-  if (!isCrisisGrantAvailable(company)) {
+  if (!isCrisisGrantAvailable(company, ctx.state.city.difficulty)) {
     return {
       ok: false,
       reason: 'Грант доступен только при дефиците (< €1 000), убытке и исчерпанных кредитах',

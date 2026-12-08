@@ -1,5 +1,7 @@
 import {
   BUS_PHYSICAL_TIME_SCALE,
+  DEMAND_CONFIG,
+  getDifficultyPreset,
   type StopPassenger,
   type StopState,
   type WorldState,
@@ -15,13 +17,13 @@ import {
 import type { TransitRouteDecision, TransitRouter } from './transitGraph';
 import type { SeededRng } from './prng';
 
-export const STOP_MAX_QUEUE = 120;
-const BASE_PATIENCE_SEC = 2200; // Matches physical bus headway scale (~36 sim min, ~2 min real-time at 1x)
-const MIN_CELL_TO_DEST_METERS = 120;
-const WALK_SPEED_SIM_MPS = 1.35 * BUS_PHYSICAL_TIME_SCALE;
-const CHOICE_LOGIT_BETA = 0.0032;
-const FLOW_CACHE_TTL_SIM_SEC = 600; // Refresh cached OD flows every 10 in-game minutes for 24h curve
-const CELL_CONCAVE_SCALE = 0.39; // Keeps cell-level pow(w, 0.66) calibrated to realistic urban stop ridership without stop-spam duplication
+export const STOP_MAX_QUEUE = DEMAND_CONFIG.stopMaxQueue;
+const BASE_PATIENCE_SEC = DEMAND_CONFIG.basePatienceSec;
+const MIN_CELL_TO_DEST_METERS = DEMAND_CONFIG.minCellToDestMeters;
+const WALK_SPEED_SIM_MPS = DEMAND_CONFIG.logit.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
+const CHOICE_LOGIT_BETA = DEMAND_CONFIG.logit.beta;
+const FLOW_CACHE_TTL_SIM_SEC = DEMAND_CONFIG.flowCacheTtlSimSec;
+const CELL_CONCAVE_SCALE = DEMAND_CONFIG.cellConcaveScale;
 
 export interface CachedFlowEntry {
   resKey: string;
@@ -63,10 +65,11 @@ function recomputePassengerFlows(
   const stops = Object.values(state.stops);
   if (stops.length < 2 || state.demandCells.length === 0) return [];
 
+  const preset = getDifficultyPreset(state.city.difficulty);
   const timeCurve = getTimeOfDayDemandMultiplier(state.simTimeSec);
 
   // Weather / global demand multiplier from active events (e.g. rain)
-  let globalDemandMult = 1.0;
+  let globalDemandMult = preset.demandMult;
   for (const ev of state.activeEvents) {
     if (ev.type === 'rain') {
       globalDemandMult *= ev.demandMultiplier;
@@ -89,7 +92,7 @@ function recomputePassengerFlows(
   const activeStops = stops.filter((s) => activeStopIds.has(s.id));
 
   // Build non-double-counted destination catchment profiles per active stop,
-  // and remember active stops within 280m of each demand cell for origin stop/route choice.
+  // and remember active stops within catchment radius of each demand cell for origin stop/route choice.
   const destStopProfiles = new Map<string, StopCatchmentProfile>();
   for (const st of activeStops) {
     destStopProfiles.set(st.id, { res: 0, work: 0, fun: 0 });
@@ -97,14 +100,9 @@ function recomputePassengerFlows(
 
   const cellNearStopsList: Array<Array<{ stop: StopState; dist: number; accessWalkSec: number }>> =
     new Array(state.demandCells.length);
-  let totalCityDestWeight = 0;
 
   for (let ci = 0; ci < state.demandCells.length; ci++) {
     const cell = state.demandCells[ci];
-    totalCityDestWeight +=
-      cell.workWeight * (0.7 + timeCurve.morningCommuteBias * 1.2) +
-      cell.residentialWeight * (0.45 + timeCurve.eveningReturnBias * 1.15) +
-      cell.funWeight * 0.8;
 
     let nearWeightSum = 0;
     const near: Array<{ stop: StopState; dist: number; accessWalkSec: number; w: number }> = [];
@@ -163,8 +161,9 @@ function recomputePassengerFlows(
     }
   }
 
-  const rateScale = 0.0012 * timeCurve.total * globalDemandMult;
-  const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
+  const rateScale = DEMAND_CONFIG.baseFlowRateScale * timeCurve.total * globalDemandMult;
+  // Fixed external metropolis demand scale: unlocking a new tile does NOT shrink existing tile-1 ridership
+  const cityScale = DEMAND_CONFIG.externalMetroDemandScale;
 
   // Aggregated flat flow map keyed by (fromStopId > toStopId > firstLineId)
   const flowMap = new Map<string, CachedFlowEntry>();
@@ -187,7 +186,11 @@ function recomputePassengerFlows(
     if (cellOrigWeight <= 0.05) continue;
 
     // Concave scaling applied ONCE at the cell level so placing extra stops never duplicates cell population
-    const cellEffOrig = Math.min(28, Math.pow(cellOrigWeight, 0.66)) * CELL_CONCAVE_SCALE;
+    const cellEffOrig =
+      Math.min(
+        DEMAND_CONFIG.cellMaxEffOrig,
+        Math.pow(cellOrigWeight, DEMAND_CONFIG.cellConcaveExponent)
+      ) * CELL_CONCAVE_SCALE;
 
     interface CellDestChoice {
       toStopId: string;
@@ -202,6 +205,9 @@ function recomputePassengerFlows(
 
     const reachableDests: CellDestChoice[] = [];
     let effectiveReachableDestWeight = 0;
+    let spatialReachWeight = 0;
+    const reachableLineIds = new Set<string>();
+    let hasTransferReach = false;
 
     for (const toStop of activeStops) {
       const distCellToDest = Math.hypot(toStop.x - cell.x, toStop.y - cell.y);
@@ -210,7 +216,7 @@ function recomputePassengerFlows(
 
       // For each distinct firstLineId, pick the optimal boarding stop for this cell
       // (prevents backwards detours on paired opposite-curb stops and avoids IIA distortion
-      // when one line has multiple stops within 280m of the same cell).
+      // when one line has multiple stops within catchment radius of the same cell).
       const bestByLine = new Map<
         string,
         {
@@ -230,12 +236,22 @@ function recomputePassengerFlows(
           const totalCost = ns.accessWalkSec + route.generalizedCostSec;
           const prev = bestByLine.get(route.firstLineId);
           if (prev && prev.totalCost <= totalCost) continue;
-          const modeShare = computeTransitModeShare(
-            distCellToDest,
-            route.totalTravelTimeSec,
-            route.transfers,
-            route.firstFareCents
-          );
+          const distStopToStop = Math.hypot(toStop.x - ns.stop.x, toStop.y - ns.stop.y);
+          const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
+          const shortRideFactor =
+            distStopToStop >= minRideM + 30
+              ? 1.0
+              : distStopToStop <= minRideM
+                ? 0.05
+                : 0.05 + ((distStopToStop - minRideM) / 30) * 0.95;
+          const modeShare =
+            computeTransitModeShare(
+              distCellToDest,
+              route.totalTravelTimeSec,
+              route.transfers,
+              route.firstFareCents,
+              preset.fareSensitivityMult
+            ) * shortRideFactor;
           bestByLine.set(route.firstLineId, {
             fromStopId: ns.stop.id,
             route,
@@ -279,9 +295,13 @@ function recomputePassengerFlows(
       if (chosenCandidates.length === 0 || keptProbSum <= 0) continue;
 
       let weightedModeShare = 0;
+      let minTransfers = Infinity;
       for (const c of chosenCandidates) {
         c.prob /= keptProbSum;
         weightedModeShare += c.prob * c.modeShare;
+        if (c.route.transfers < minTransfers) minTransfers = c.route.transfers;
+        reachableLineIds.add(c.route.firstLineId);
+        if (c.route.transfers > 0) hasTransferReach = true;
       }
 
       const toProf = destStopProfiles.get(toStop.id)!;
@@ -295,14 +315,32 @@ function recomputePassengerFlows(
         candidates: chosenCandidates,
       });
       effectiveReachableDestWeight += destEffectiveWeight;
+      // Spatial network reach depends on connected destinations (not bus spam headway)
+      const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
+      const bestFromStop = state.stops[chosenCandidates[0].fromStopId];
+      const rideDist = bestFromStop
+        ? Math.hypot(toStop.x - bestFromStop.x, toStop.y - bestFromStop.y)
+        : distCellToDest;
+      const spatialShortFactor =
+        rideDist >= minRideM + 30
+          ? 1.0
+          : rideDist <= minRideM
+            ? 0.05
+            : 0.05 + ((rideDist - minRideM) / 30) * 0.95;
+      spatialReachWeight +=
+        (purposePull * spatialShortFactor) / (1 + 0.15 * Math.max(0, minTransfers));
     }
 
     if (reachableDests.length === 0 || effectiveReachableDestWeight <= 0) continue;
 
-    const networkReachFactor = Math.min(
-      1.0,
-      Math.pow(effectiveReachableDestWeight / (effectiveReachableDestWeight + cityScale), 0.72)
-    );
+    // Network synergy: connecting a cell into a multi-line transfer network raises transit adoption
+    const effectiveLineCount = reachableLineIds.size + (hasTransferReach && reachableLineIds.size === 1 ? 1 : 0);
+    const networkSynergy =
+      1 + DEMAND_CONFIG.networkLineSynergyBonus * Math.min(3, Math.max(0, effectiveLineCount - 1));
+    const reachExp = DEMAND_CONFIG.networkReachExponent;
+    const wPow = Math.pow(spatialReachWeight * networkSynergy, reachExp);
+    const cPow = Math.pow(cityScale, reachExp);
+    const networkReachFactor = Math.min(1.0, wPow / (wPow + cPow));
 
     for (const dest of reachableDests) {
       const destShare = dest.destEffectiveWeight / effectiveReachableDestWeight;
@@ -313,7 +351,7 @@ function recomputePassengerFlows(
         if (!line) continue;
 
         const originBoost = stopEventBonus.get(cand.fromStopId) ?? 1.0;
-        const modeQualityFactor = 0.55 + cand.modeShare * 0.85;
+        const modeQualityFactor = 0.25 + cand.modeShare * 1.15;
         const flowPerSec =
           cellEffOrig *
           destShare *
@@ -410,6 +448,7 @@ export function stepPassengers(
   const stops = Object.values(state.stops);
   if (stops.length < 2) return;
 
+  const preset = getDifficultyPreset(state.city.difficulty);
   const flows = getCachedPassengerFlows(state, router);
 
   // Fast O(flows) tick loop: advance fractional reservoirs and spawn waiting passengers
@@ -426,7 +465,8 @@ export function stepPassengers(
 
     res.accumulator += entry.flowPerSec * dtSimSec;
     const isTrolleyLine = state.lines[entry.firstLineId]?.mode === 'trolleybus';
-    const patienceMult = isTrolleyLine ? 1.15 : 1.0;
+    const patienceMult =
+      (isTrolleyLine ? DEMAND_CONFIG.trolleybusPatienceMult : 1.0) * preset.patienceMult;
     while (res.accumulator >= 1.0 && fromStop.waiting.length < STOP_MAX_QUEUE) {
       res.accumulator -= 1.0;
       const p: StopPassenger = {
@@ -458,7 +498,10 @@ export function stepPassengers(
         if (company) {
           company.totalPassengersAbandoned += 1;
           company.todayLedger.passengersAbandoned += 1;
-          company.satisfaction = Math.max(20, company.satisfaction - 0.35);
+          company.satisfaction = Math.max(
+            DEMAND_CONFIG.minSatisfaction,
+            company.satisfaction - DEMAND_CONFIG.abandonSatisfactionPenalty
+          );
           if (state.lines[pax.nextLineId]) {
             const perf = finance.ensureLinePerf(company, pax.nextLineId);
             perf.todayAbandoned += 1;

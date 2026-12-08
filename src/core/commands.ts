@@ -14,7 +14,7 @@ export type BusModelId =
   | 'tram_modern';
 
 export type LoanTierId = 'starter' | 'expansion' | 'municipal';
-export type SimSpeed = 0 | 1 | 2 | 5 | 10;
+export type SimSpeed = 0 | 1 | 2 | 3;
 
 export interface PlannedStopDraft {
   tempId: string;

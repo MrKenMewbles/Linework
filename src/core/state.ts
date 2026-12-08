@@ -1,20 +1,48 @@
 import type { BusModelId, LoanTierId, SimSpeed, StopKind, TransitMode } from './commands';
 import type { NormalizedTileData, RoadGraph, TileId, TileKey, Vec2 } from './types/map';
+import {
+  BUS_MODELS,
+  CONTRACT_CONFIG,
+  DEMAND_CONFIG,
+  DIFFICULTY_ORDER,
+  DIFFICULTY_PRESETS,
+  ECONOMY_CONFIG,
+  LOAN_OFFERS,
+  TIME_CONFIG,
+  TRAFFIC_CONFIG,
+  computeFareDemandFactor,
+  getDifficultyPreset,
+  getStartingCashCents,
+  isValidDifficultyId,
+  scaleCapexCents,
+  scaleOpexCents,
+  type BusModelSpec,
+  type DifficultyId,
+  type DifficultyPreset,
+  type LoanOfferSpec,
+} from './config/balance';
 
-export interface BusModelSpec {
-  id: BusModelId;
-  mode: TransitMode;
-  name: string;
-  shortName: string;
-  capacity: number;
-  purchaseCostCents: number;
-  dailyUpkeepCents: number;
-  perKmCostCents: number;
-  maxSpeedKmh: number;
-  lengthMeters: number;
-  unlockStars: number;
-  description: string;
-}
+export {
+  BUS_MODELS,
+  CONTRACT_CONFIG,
+  DEMAND_CONFIG,
+  DIFFICULTY_ORDER,
+  DIFFICULTY_PRESETS,
+  ECONOMY_CONFIG,
+  LOAN_OFFERS,
+  TIME_CONFIG,
+  TRAFFIC_CONFIG,
+  computeFareDemandFactor,
+  getDifficultyPreset,
+  getStartingCashCents,
+  isValidDifficultyId,
+  scaleCapexCents,
+  scaleOpexCents,
+  type BusModelSpec,
+  type DifficultyId,
+  type DifficultyPreset,
+  type LoanOfferSpec,
+};
 
 export const TRANSIT_MODE_LABELS: Record<
   TransitMode,
@@ -30,201 +58,18 @@ export const STOP_KIND_LABELS: Record<StopKind, { name: string; short: string }>
   tram: { name: 'Трамвайная станция', short: 'Трамвай' },
 };
 
-/**
- * Decouples visual street travel speed from macro 24h clock speed:
- * shared across buses.ts, transitGraph.ts, demand.ts, and analytics.ts
- * so routing, mode-split, forecasts, and physical vehicle movement share one exact time scale.
- */
-export const BUS_PHYSICAL_TIME_SCALE = 0.34;
-export const BUS_DWELL_TIME_SCALE = 0.42;
-
-export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
-  minibus: {
-    id: 'minibus',
-    mode: 'bus',
-    name: 'Микроавтобус',
-    shortName: 'Мини',
-    capacity: 22,
-    purchaseCostCents: 110_000,
-    dailyUpkeepCents: 9_500,
-    perKmCostCents: 35,
-    maxSpeedKmh: 52,
-    lengthMeters: 7.4,
-    unlockStars: 1,
-    description: 'Быстрый и недорогой шаттл для подвоза и узких улиц.',
-  },
-  diesel: {
-    id: 'diesel',
-    mode: 'bus',
-    name: 'Городской автобус',
-    shortName: 'Автобус',
-    capacity: 55,
-    purchaseCostCents: 220_000,
-    dailyUpkeepCents: 16_000,
-    perKmCostCents: 55,
-    maxSpeedKmh: 46,
-    lengthMeters: 12.0,
-    unlockStars: 1,
-    description: 'Сбалансированная рабочая лошадка для основных магистралей.',
-  },
-  articulated: {
-    id: 'articulated',
-    mode: 'bus',
-    name: 'Сочленённая гармошка',
-    shortName: 'Гармошка',
-    capacity: 100,
-    purchaseCostCents: 420_000,
-    dailyUpkeepCents: 25_000,
-    perKmCostCents: 75,
-    maxSpeedKmh: 40,
-    lengthMeters: 18.0,
-    unlockStars: 2,
-    description: 'Высокая вместимость для перегруженных коридоров в час пик.',
-  },
-  electric: {
-    id: 'electric',
-    mode: 'bus',
-    name: 'Электробус',
-    shortName: 'Электро',
-    capacity: 68,
-    purchaseCostCents: 380_000,
-    dailyUpkeepCents: 18_500,
-    perKmCostCents: 22,
-    maxSpeedKmh: 48,
-    lengthMeters: 12.6,
-    unlockStars: 3,
-    description: 'Минимальные расходы на километр и тихий ход в центре.',
-  },
-  trolleybus: {
-    id: 'trolleybus',
-    mode: 'trolleybus',
-    name: 'Городской троллейбус',
-    shortName: 'Троллейбус',
-    capacity: 74,
-    purchaseCostCents: 265_000,
-    dailyUpkeepCents: 16_000,
-    perKmCostCents: 20,
-    maxSpeedKmh: 45,
-    lengthMeters: 12.2,
-    unlockStars: 1,
-    description: 'Экологичный электротранспорт с низким расходом энергии на км.',
-  },
-  trolleybus_artic: {
-    id: 'trolleybus_artic',
-    mode: 'trolleybus',
-    name: 'Троллейбус-гармошка',
-    shortName: 'Тб-18',
-    capacity: 124,
-    purchaseCostCents: 440_000,
-    dailyUpkeepCents: 24_000,
-    perKmCostCents: 26,
-    maxSpeedKmh: 42,
-    lengthMeters: 18.2,
-    unlockStars: 2,
-    description: 'Вместительный сочленённый троллейбус для плотных проспектов.',
-  },
-  tram_classic: {
-    id: 'tram_classic',
-    mode: 'tram',
-    name: 'Классический трамвай T3',
-    shortName: 'Трамвай T3',
-    capacity: 135,
-    purchaseCostCents: 460_000,
-    dailyUpkeepCents: 23_500,
-    perKmCostCents: 22,
-    maxSpeedKmh: 44,
-    lengthMeters: 15.8,
-    unlockStars: 1,
-    description: 'Легендарный городской вагон. Бесплатно использует рельсы OSM!',
-  },
-  tram_modern: {
-    id: 'tram_modern',
-    mode: 'tram',
-    name: 'Низкопольный трамвай 15T',
-    shortName: 'Трамвай 15T',
-    capacity: 215,
-    purchaseCostCents: 740_000,
-    dailyUpkeepCents: 34_000,
-    perKmCostCents: 28,
-    maxSpeedKmh: 50,
-    lengthMeters: 23.5,
-    unlockStars: 2,
-    description: 'Трёхсекционный магистральный трамвай для максимальных потоков.',
-  },
-};
-
-export interface LoanOfferSpec {
-  id: LoanTierId;
-  name: string;
-  principalCents: number;
-  dailyInterestRate: number;
-  termDays: number;
-  minStars: number;
-  minOperatingSurplusCents: number;
-  description: string;
-}
-
-export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
-  starter: {
-    id: 'starter',
-    name: 'Оборотный кредит',
-    principalCents: 500_000,
-    dailyInterestRate: 0.008,
-    termDays: 20,
-    minStars: 1,
-    minOperatingSurplusCents: -999_999_999,
-    description: 'Быстрый старт на закупку транспорта и новых остановок.',
-  },
-  expansion: {
-    id: 'expansion',
-    name: 'Кредит на расширение',
-    principalCents: 1_500_000,
-    dailyInterestRate: 0.0065,
-    termDays: 30,
-    minStars: 2,
-    minOperatingSurplusCents: 5_000,
-    description: 'Для открытия соседних районов и запуска трамвайных линий.',
-  },
-  municipal: {
-    id: 'municipal',
-    name: 'Муниципальный заём',
-    principalCents: 3_500_000,
-    dailyInterestRate: 0.0045,
-    termDays: 45,
-    minStars: 3,
-    minOperatingSurplusCents: 25_000,
-    description: 'Низкая ставка для масштабной сети трамваев и электробусов.',
-  },
-};
-
-export const STOP_BUILD_COST_CENTS = 45_000;
-export const TRAM_STOP_BUILD_COST_CENTS = 65_000;
-/** 50% refund when dismantling a stop so players never softlock from misclicks */
-export const STOP_REFUND_RATIO = 0.5;
-/** One-time municipal crisis bailout (€2,500) if cash < €1,000, negative surplus, and no loans left */
-export const CRISIS_GRANT_CENTS = 250_000;
-/** Cost to lay new tram rails on street segments without existing OSM tram tracks (cents per 100m) */
-export const TRAM_TRACK_COST_PER_100M_CENTS = 28_000;
-export const DEFAULT_FARE_CENTS = 180; // €1.80 realistic single city ticket
-export const MIN_FARE_CENTS = 50;      // €0.50
-export const MAX_FARE_CENTS = 600;     // €6.00
-export const BASE_TILE_UNLOCK_COST_CENTS = 380_000;
-
-/**
- * Realistic transit fare price elasticity:
- *  - €1.80 (fair city price) => 1.00 (100% ridership)
- *  - €0.50 => ~1.49 (149% ridership)
- *  - €2.50 => ~0.72 (72% ridership)
- *  - €3.50 => ~0.36 (36% ridership)
- *  - €5.00+ => <= 0.10 (almost nobody rides)
- */
-export function computeFareDemandFactor(fareCents: number): number {
-  const ratio = Math.max(0.2, fareCents / DEFAULT_FARE_CENTS);
-  if (ratio <= 1.0) {
-    return Math.min(1.5, 1 + (1 - ratio) * 0.68);
-  }
-  return Math.max(0.05, Math.exp(-1.12 * Math.pow(ratio - 1, 1.28)));
-}
+/** Re-exported from src/core/config/balance.ts for backwards-compatible imports */
+export const BUS_PHYSICAL_TIME_SCALE = TIME_CONFIG.busPhysicalTimeScale;
+export const BUS_DWELL_TIME_SCALE = TIME_CONFIG.busDwellTimeScale;
+export const STOP_BUILD_COST_CENTS = ECONOMY_CONFIG.stopBuildCostCents;
+export const TRAM_STOP_BUILD_COST_CENTS = ECONOMY_CONFIG.tramStopBuildCostCents;
+export const STOP_REFUND_RATIO = ECONOMY_CONFIG.stopRefundRatio;
+export const CRISIS_GRANT_CENTS = ECONOMY_CONFIG.crisisGrantCents;
+export const TRAM_TRACK_COST_PER_100M_CENTS = ECONOMY_CONFIG.tramTrackCostPer100mCents;
+export const DEFAULT_FARE_CENTS = ECONOMY_CONFIG.defaultFareCents;
+export const MIN_FARE_CENTS = ECONOMY_CONFIG.minFareCents;
+export const MAX_FARE_CENTS = ECONOMY_CONFIG.maxFareCents;
+export const BASE_TILE_UNLOCK_COST_CENTS = ECONOMY_CONFIG.baseTileUnlockCostCents;
 
 export const LINE_PALETTE = [
   '#38bdf8',
@@ -778,6 +623,8 @@ export interface CityConfig {
   seed: number;
   /** When true, all streets are treated as two-way and one-way arrows are hidden */
   ignoreOneWay?: boolean;
+  /** Game difficulty preset (defaults to 'normal') */
+  difficulty?: DifficultyId;
 }
 
 export interface WorldState {
@@ -926,6 +773,7 @@ export interface CompetitorHudInfo {
 export interface GameHudSnapshot {
   cityName: string;
   district: string;
+  difficulty: DifficultyId;
   tileCount: number;
   buildingCount: number;
   sourceLabel: string;

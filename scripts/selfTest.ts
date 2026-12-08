@@ -3831,16 +3831,16 @@ test('Live OSM POI contracts generate deterministically, pay rewards + stars, an
   const firstEdge = Object.values(ws.roadGraph.edges).find((e) => e.roadClass !== 'tram')!;
   firstEdge.busLane = true;
 
-  // Advance >30 sim seconds to trigger contract evaluation tick (at speed 10, 0.15 real sec = 15 sim sec)
-  engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 10 });
-  for (let i = 0; i < 3; i++) engine.advanceRealTime(0.15);
+  // Advance >30 sim seconds to trigger contract evaluation tick (at speed 3, 0.15 real sec = 10.8 sim sec)
+  engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
+  for (let i = 0; i < 4; i++) engine.advanceRealTime(0.15);
 
   assert(
     co.completedContractCount === completedBefore + 2,
     `Expected exactly 2 contracts completed (rush_hour + poi_link), got ${co.completedContractCount}`
   );
-  // Advancing another 45s without new passengers must NOT re-complete replenished rush_hour
-  for (let i = 0; i < 3; i++) engine.advanceRealTime(0.15);
+  // Advancing another ~43s without new passengers must NOT re-complete replenished rush_hour
+  for (let i = 0; i < 4; i++) engine.advanceRealTime(0.15);
   assert(
     co.completedContractCount === completedBefore + 2,
     `Replenished contracts must not auto-complete immediately, got ${co.completedContractCount}`
@@ -3848,7 +3848,10 @@ test('Live OSM POI contracts generate deterministically, pay rewards + stars, an
   assert(co.contractBonusStars >= 1, `Expected contractBonusStars >= 1, got ${co.contractBonusStars}`);
   assert(co.starRating >= 2, `Expected starRating boosted by contract star, got ${co.starRating}`);
   assert(co.cashCents > cashBefore, 'Contract completion must pay out cash reward');
-  assert(co.contracts.length === 3, 'Active contracts must replenish back to 3');
+  // Advance past the 12h contract replenish cooldown so completed slots respawn back to 3
+  ws.simTimeSec += 12 * 3600 + 60;
+  for (let i = 0; i < 4; i++) engine.advanceRealTime(0.15);
+  assert(co.contracts.length === 3, 'Active contracts must replenish back to 3 after 12h cooldown');
 
   // Verify save/load round-trip preserves contracts, contractBonusStars, crisisGrantUsed, and busLaneEdgeIds
   co.crisisGrantUsed = true;
@@ -3984,14 +3987,14 @@ test('3-day headless economy simulation stays solvent with healthy vehicle payba
     assert(!grantSecond.ok, 'Second crisis grant must be rejected');
   }
 
-  // Helper: advance N full simulated days using CoreEngine.advanceRealTime at 10x speed (15 sim sec / call)
+  // Helper: advance N full simulated days using CoreEngine.advanceRealTime at 3x speed (10.8 sim sec / call)
   const advanceSimDays = (engine: CoreEngine, days: number, onNewDay?: (completedDay: number) => void) => {
     const ws = engine.getState();
-    engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 10 });
+    engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
     let lastDay = ws.day;
     const targetDay = ws.day + days;
     let guard = 0;
-    while (ws.day < targetDay && guard < days * 8_000) {
+    while (ws.day < targetDay && guard < days * 12_000) {
       engine.advanceRealTime(0.15);
       guard++;
       if (ws.day > lastDay) {
@@ -4472,6 +4475,360 @@ test('Multiplayer contracts isolate rewards/events, enforce 12h cooldown, sync h
   const simplifiedGraph = buildStitchedRoadGraph([tile], { ignoreOneWay: true });
   const anyOneWay = Object.values(simplifiedGraph.edges).some((e) => e.oneWay !== 'both');
   assert(!anyOneWay, 'buildStitchedRoadGraph({ ignoreOneWay: true }) must produce zero one-way edges');
+});
+
+// ---------------------------------------------------------------------------
+// 48. Centralized Balance, Break-Even Calibration, Network Effect, Anti-Spam & 5 Difficulty Presets
+// ---------------------------------------------------------------------------
+test('Centralized balance: short stub & broken line lose money, network effect boosts profit/bus, anti-spam punishes over-fleeting, and 5 difficulty presets behave as specified', () => {
+  const advanceDays = (engine: CoreEngine, days: number, onDayEnd?: () => void) => {
+    const ws = engine.getState();
+    engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
+    let lastDay = ws.day;
+    const targetDay = ws.day + days;
+    let guard = 0;
+    while (ws.day < targetDay && guard < days * 12_000) {
+      engine.advanceRealTime(0.15);
+      guard++;
+      if (ws.day > lastDay) {
+        onDayEnd?.();
+        lastDay = ws.day;
+      }
+    }
+  };
+
+  const buildStopAt = (engine: CoreEngine, x: number, y: number, name: string, stopKind: 'bus' | 'tram' = 'bus'): string => {
+    const ws = engine.getState();
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, stopKind === 'tram')!;
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+      stopKind,
+    });
+    assert(res.ok && res.createdId, `Failed to build stop ${name}: ${res.reason}`);
+    return res.createdId!;
+  };
+
+  // --- 0) Speed validation: 0..3 allowed, 5 and 10 rejected; sanitizeCityConfig validates difficulty ---
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+    for (const sp of [0, 1, 2, 3] as const) {
+      assert(engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: sp }).ok, `Speed ${sp} must be accepted`);
+    }
+    assert(
+      !engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 5 as unknown as 3 }).ok,
+      'Speed 5 must be rejected'
+    );
+    assert(
+      !engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 10 as unknown as 3 }).ok,
+      'Speed 10 must be rejected'
+    );
+    const sanValid = sanitizeCityConfig({ ...TEST_CITY, difficulty: 'very_hard' });
+    assert(sanValid?.difficulty === 'very_hard', 'sanitizeCityConfig preserves valid difficulty');
+    const sanInvalid = sanitizeCityConfig({ ...TEST_CITY, difficulty: 'nightmare' as unknown as 'normal' });
+    assert(sanInvalid?.difficulty === 'normal', 'sanitizeCityConfig falls back to normal on invalid difficulty');
+  }
+
+  // --- 1) Short stub (< 180m) must be strictly unprofitable (net < 0) ---
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 5_000_000;
+    const s1 = buildStopAt(engine, -60, 0, 'Огрызок А');
+    const s2 = buildStopAt(engine, 60, 0, 'Огрызок Б');
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: [s1, s2] });
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+
+    const nets: number[] = [];
+    advanceDays(engine, 2, () => {
+      const perf = co.linePerformance[lineId];
+      if (perf) nets.push(perf.lastDayRevenueCents - perf.lastDayCostCents);
+    });
+    const fullDayNet = nets[nets.length - 1] ?? 0;
+    console.log(`        [Balance 1: Short stub 120m] net=€${(fullDayNet / 100).toFixed(0)}/d`);
+    assert(fullDayNet < 0, `Short 120m stub line must lose money (net < 0), got €${(fullDayNet / 100).toFixed(0)}/d`);
+  }
+
+  // --- 2) Broken line (isBroken) must earn 0 revenue while upkeep drains cash (net < 0) ---
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 5_000_000;
+    const s1 = buildStopAt(engine, -300, 0, 'Блок А');
+    const s2 = buildStopAt(engine, 300, 0, 'Блок Б');
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: [s1, s2] });
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+    ws.lines[lineId].isBroken = true;
+
+    const samples: Array<{ rev: number; cost: number }> = [];
+    advanceDays(engine, 2, () => {
+      const perf = co.linePerformance[lineId];
+      if (perf) samples.push({ rev: perf.lastDayRevenueCents, cost: perf.lastDayCostCents });
+    });
+    const last = samples[samples.length - 1];
+    console.log(`        [Balance 2: Broken line] rev=€${(last.rev / 100).toFixed(0)}/d, cost=€${(last.cost / 100).toFixed(0)}/d`);
+    assert(last.rev === 0 && last.cost > 0, `Broken line must have 0 revenue and positive upkeep cost, got rev=${last.rev}, cost=${last.cost}`);
+  }
+
+  // --- 3 & 4) 1 normal isolated line vs 2-line connected transfer network + tile unlock invariance ---
+  let isolatedNetPerBus = 0;
+  let isolatedPaxPerBus = 0;
+  let isolatedLine1TileCount1Pax = 0;
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 5_000_000;
+    const sIds = [
+      buildStopAt(engine, -320, 0, 'Запад'),
+      buildStopAt(engine, -105, 0, 'Центр-З'),
+      buildStopAt(engine, 105, 0, 'Центр-В'),
+      buildStopAt(engine, 320, 0, 'Восток'),
+    ];
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: sIds });
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+
+    const samples: Array<{ pax: number; rev: number; cost: number }> = [];
+    advanceDays(engine, 3, () => {
+      const perf = co.linePerformance[lineId];
+      if (perf) samples.push({ pax: perf.lastDayBoardings, rev: perf.lastDayRevenueCents, cost: perf.lastDayCostCents });
+    });
+    const full = samples.slice(1);
+    isolatedPaxPerBus = full.reduce((s, d) => s + d.pax, 0) / full.length;
+    isolatedNetPerBus = full.reduce((s, d) => s + (d.rev - d.cost), 0) / full.length;
+    isolatedLine1TileCount1Pax = isolatedPaxPerBus;
+    const payback = BUS_MODELS.diesel.purchaseCostCents / isolatedNetPerBus;
+    console.log(
+      `        [Balance 3: 1 Isolated Line] pax/bus=${isolatedPaxPerBus.toFixed(0)}/d, net/bus=€${(isolatedNetPerBus / 100).toFixed(0)}/d, payback=${payback.toFixed(2)}d`
+    );
+    assert(
+      isolatedNetPerBus > 0 && payback >= 1.1 && payback <= 1.9,
+      `1 isolated normal bus line payback should be in ~1.2-1.8d window, got ${payback.toFixed(2)}d`
+    );
+
+    // Unlock a 2nd neighbor tile and verify Tile-1 line passenger flow does NOT drop!
+    ws.activeEvents = [];
+    const flowBeforeUnlock = getCachedPassengerFlows(ws, new TransitRouter()).reduce(
+      (s, e) => s + e.flowPerSec,
+      0
+    );
+    const tile2 = makeSyntheticCityTile();
+    tile2.tileId = { z: tile.tileId.z, x: tile.tileId.x + 1, y: tile.tileId.y };
+    tile2.tileKey = `${tile2.tileId.z}/${tile2.tileId.x}/${tile2.tileId.y}`;
+    for (const r of tile2.roads) {
+      r.id = `t2_${r.id}`;
+      r.points = r.points.map((pt) => ({ x: pt.x + 1000, y: pt.y }));
+    }
+    for (const b of tile2.buildings) {
+      b.id = `t2_${b.id}`;
+      b.points = b.points.map((pt) => ({ x: pt.x + 1000, y: pt.y }));
+    }
+    for (const p of tile2.pois) {
+      p.id = `t2_${p.id}`;
+      p.x += 1000;
+    }
+    tile2.boundsMeters = { minX: 500, maxX: 1500, minY: -500, maxY: 500 };
+    engine.addLoadedTile(tile2, 'company-1');
+
+    const flowAfterUnlock = getCachedPassengerFlows(ws, new TransitRouter()).reduce(
+      (s, e) => s + e.flowPerSec,
+      0
+    );
+    console.log(
+      `        [Balance 4a: Tile-2 Unlock Invariance] flow before=${(flowBeforeUnlock * 3600).toFixed(1)} pax/h -> after=${(flowAfterUnlock * 3600).toFixed(1)} pax/h`
+    );
+    assert(
+      flowAfterUnlock >= flowBeforeUnlock * 0.98,
+      `Unlocking a new tile must not shrink existing Tile-1 passenger flow (${(flowBeforeUnlock * 3600).toFixed(1)} -> ${(flowAfterUnlock * 3600).toFixed(1)} pax/h)`
+    );
+  }
+
+  // --- 4b) Connected 2-line transfer network (E-W + N-S sharing central transfer hub): higher profit/bus on Line 1 & faster payback ---
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 5_000_000;
+
+    // Line 1: West <-> East (identical corridor to Balance 3)
+    const l1Stops = [
+      buildStopAt(engine, -320, 0, 'Запад'),
+      buildStopAt(engine, -105, 0, 'Центр-З'),
+      buildStopAt(engine, 105, 0, 'Центр-В'),
+      buildStopAt(engine, 320, 0, 'Восток'),
+    ];
+    const line1 = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: line1, stopIds: l1Stops });
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line1 });
+
+    // Line 2: North <-> Center-West (shared transfer stop!) <-> South (2 buses for fast transfer headway)
+    const l2Stops = [
+      buildStopAt(engine, 0, -320, 'Север'),
+      l1Stops[1], // Direct same-stop transfer hub with Line 1
+      buildStopAt(engine, 0, 320, 'Юг'),
+    ];
+    const line2 = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: line2, stopIds: l2Stops });
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line2 });
+    engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line2 });
+
+    const samples: Array<{ l1Pax: number; l1Net: number; avgNet: number }> = [];
+    advanceDays(engine, 3, () => {
+      const p1 = co.linePerformance[line1];
+      const p2 = co.linePerformance[line2];
+      if (p1 && p2) {
+        const n1 = p1.lastDayRevenueCents - p1.lastDayCostCents;
+        const n2 = p2.lastDayRevenueCents - p2.lastDayCostCents;
+        samples.push({
+          l1Pax: p1.lastDayBoardings,
+          l1Net: n1,
+          avgNet: (n1 + n2) / 3,
+        });
+      }
+    });
+    const full = samples.slice(1);
+    const l1ConnectedNet = full.reduce((s, d) => s + d.l1Net, 0) / full.length;
+    const l1ConnectedPax = full.reduce((s, d) => s + d.l1Pax, 0) / full.length;
+    const avgNetPerBus = full.reduce((s, d) => s + d.avgNet, 0) / full.length;
+    const l1Payback = BUS_MODELS.diesel.purchaseCostCents / l1ConnectedNet;
+    console.log(
+      `        [Balance 4b: 2-Line Transfer Network] L1 pax=${l1ConnectedPax.toFixed(0)}/d (was ${isolatedPaxPerBus.toFixed(0)}), L1 net=€${(l1ConnectedNet / 100).toFixed(0)}/d (was €${(isolatedNetPerBus / 100).toFixed(0)}), avgNet/bus=€${(avgNetPerBus / 100).toFixed(0)}/d, L1 payback=${l1Payback.toFixed(2)}d`
+    );
+    assert(
+      l1ConnectedPax > isolatedPaxPerBus && l1ConnectedNet > isolatedNetPerBus,
+      `Connected 2-line transfer network must boost Line 1 pax/net (${l1ConnectedPax.toFixed(0)} pax, €${(l1ConnectedNet / 100).toFixed(0)}) over isolated Line 1 (${isolatedPaxPerBus.toFixed(0)} pax, €${(isolatedNetPerBus / 100).toFixed(0)})`
+    );
+    assert(
+      l1Payback <= 1.25,
+      `Connected network payback should accelerate into ~0.7-1.2d window, got ${l1Payback.toFixed(2)}d`
+    );
+  }
+
+  // --- 5) Anti-spam: flooding a medium line with 8 diesel buses hurts total net profit / goes negative ---
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+    co.cashCents = 10_000_000;
+
+    const sIds = [
+      buildStopAt(engine, -320, 0, 'Запад'),
+      buildStopAt(engine, -105, 0, 'Центр-З'),
+      buildStopAt(engine, 105, 0, 'Центр-В'),
+      buildStopAt(engine, 320, 0, 'Восток'),
+    ];
+    const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: sIds });
+    for (let i = 0; i < 8; i++) {
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+    }
+
+    const nets: number[] = [];
+    advanceDays(engine, 3, () => {
+      const perf = co.linePerformance[lineId];
+      if (perf) nets.push(perf.lastDayRevenueCents - perf.lastDayCostCents);
+    });
+    const full = nets.slice(1);
+    const spamNet = full.reduce((s, v) => s + v, 0) / full.length;
+    console.log(`        [Balance 5: Anti-spam 8 buses on 1 line] totalNet=€${(spamNet / 100).toFixed(0)}/d vs 1-bus €${(isolatedNetPerBus / 100).toFixed(0)}/d`);
+    assert(
+      spamNet < isolatedNetPerBus && spamNet < 0,
+      `Over-fleeting 8 diesel buses on a medium line must reduce total net profit below 0, got €${(spamNet / 100).toFixed(0)}/d`
+    );
+  }
+
+  // --- 6) Difficulty comparison: easy > normal > very_hard + sandbox unlockAllVehicles & infiniteCash ---
+  {
+    const runDifficultyNet = (difficulty: 'easy' | 'normal' | 'very_hard') => {
+      const tile = makeSyntheticCityTile();
+      const engine = new CoreEngine({ ...TEST_CITY, difficulty }, [tile], 'company-1', false);
+      const ws = engine.getState();
+      const co = ws.companies['company-1'];
+      const startingCash = co.cashCents;
+      co.cashCents = 5_000_000;
+      const sIds = [
+        buildStopAt(engine, -320, 0, 'З'),
+        buildStopAt(engine, -105, 0, 'ЦЗ'),
+        buildStopAt(engine, 105, 0, 'ЦВ'),
+        buildStopAt(engine, 320, 0, 'В'),
+      ];
+      const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+      engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: sIds });
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+
+      const nets: number[] = [];
+      advanceDays(engine, 2, () => {
+        const perf = co.linePerformance[lineId];
+        if (perf) nets.push(perf.lastDayRevenueCents - perf.lastDayCostCents);
+      });
+      return { startingCash, net: nets[nets.length - 1] ?? 0, engine };
+    };
+
+    const easyRes = runDifficultyNet('easy');
+    const normRes = runDifficultyNet('normal');
+    const vhRes = runDifficultyNet('very_hard');
+
+    console.log(
+      `        [Balance 6: Difficulties] easy=€${(easyRes.net / 100).toFixed(0)}/d | normal=€${(normRes.net / 100).toFixed(0)}/d | very_hard=€${(vhRes.net / 100).toFixed(0)}/d`
+    );
+    assert(
+      easyRes.startingCash > normRes.startingCash && normRes.startingCash > vhRes.startingCash,
+      'Starting cash must strictly decrease from easy -> normal -> very_hard'
+    );
+    assert(
+      easyRes.net > normRes.net && normRes.net > vhRes.net,
+      `Net profit must strictly decrease easy (${easyRes.net}) > normal (${normRes.net}) > very_hard (${vhRes.net})`
+    );
+
+    // Very hard disables crisis grant
+    const vhCo = vhRes.engine.getState().companies['company-1'];
+    vhCo.cashCents = 10_000;
+    vhCo.operatingSurplusCents = -50_000;
+    vhCo.loans = [
+      { id: 'l1', tierId: 'starter', name: 'x', originalPrincipalCents: 1, remainingPrincipalCents: 1, dailyInterestRate: 0.01, dailyPaymentCents: 1, daysRemaining: 10, takenOnDay: 1 },
+      { id: 'l2', tierId: 'starter', name: 'x', originalPrincipalCents: 1, remainingPrincipalCents: 1, dailyInterestRate: 0.01, dailyPaymentCents: 1, daysRemaining: 10, takenOnDay: 1 },
+      { id: 'l3', tierId: 'starter', name: 'x', originalPrincipalCents: 1, remainingPrincipalCents: 1, dailyInterestRate: 0.01, dailyPaymentCents: 1, daysRemaining: 10, takenOnDay: 1 },
+    ];
+    assert(
+      !vhRes.engine.dispatch({ type: 'CLAIM_CRISIS_GRANT', companyId: 'company-1' }).ok,
+      'Crisis grant must be disabled on very_hard difficulty'
+    );
+
+    // Sandbox: all models unlocked at 1 star & building/buying works with 0 cash
+    const tile = makeSyntheticCityTile();
+    const sbEngine = new CoreEngine({ ...TEST_CITY, difficulty: 'sandbox' }, [tile], 'company-1', false);
+    const sbCo = sbEngine.getState().companies['company-1'];
+    sbCo.cashCents = 0;
+    const sb1 = buildStopAt(sbEngine, -320, 0, 'Сэндбокс А');
+    const sb2 = buildStopAt(sbEngine, 320, 0, 'Сэндбокс Б');
+    const sbLine = sbEngine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    sbEngine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: sbLine, stopIds: [sb1, sb2] });
+    // Electric bus requires 3 stars on normal, must succeed at 1 star with 0 cash in sandbox!
+    const buyElectric = sbEngine.dispatch({
+      type: 'BUY_BUS',
+      companyId: 'company-1',
+      modelId: 'electric',
+      lineId: sbLine,
+    });
+    assert(buyElectric.ok, `Sandbox must allow buying 3★ electric bus at 1★ with 0 cash: ${buyElectric.reason}`);
+    assert(sbEngine.getHudSnapshot().difficulty === 'sandbox', 'HUD snapshot must expose sandbox difficulty');
+  }
 });
 
 runAsyncTests().then(() => {

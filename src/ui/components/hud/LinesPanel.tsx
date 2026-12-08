@@ -32,6 +32,7 @@ import { LineEditorPanel } from '../LineEditorPanel';
 
 interface LinesPanelProps {
   cashCents: number;
+  isSandbox?: boolean;
   myLines: GameHudSnapshot['lines'];
   competitorLines: GameHudSnapshot['lines'];
   selectedLine: GameHudSnapshot['lines'][number] | null;
@@ -65,6 +66,7 @@ interface LinesPanelProps {
 
 export const LinesPanel: React.FC<LinesPanelProps> = ({
   cashCents,
+  isSandbox = false,
   myLines,
   competitorLines,
   selectedLine,
@@ -557,7 +559,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                 {selectedLine.mode !== 'tram' && (selectedLine.busLaneCostCents ?? 0) > 0 && (
                   <button
                     onClick={() => onBuildBusLane(selectedLine.id)}
-                    disabled={cashCents < (selectedLine.busLaneCostCents ?? 0)}
+                    disabled={!isSandbox && cashCents < (selectedLine.busLaneCostCents ?? 0)}
                     className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:bg-slate-900 disabled:text-slate-500 border border-emerald-500/50 disabled:border-slate-800 text-emerald-200 text-xs font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
                     title="Построить выделенную полосу по маршруту (-80% задержек в пробках)"
                   >
@@ -566,7 +568,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                       Выделенка (-80% пробок)
                     </span>
                     <span className="font-mono tabular-nums">
-                      {fmtEuro(selectedLine.busLaneCostCents ?? 0)}
+                      {isSandbox ? '∞' : fmtEuro(selectedLine.busLaneCostCents ?? 0)}
                     </span>
                   </button>
                 )}

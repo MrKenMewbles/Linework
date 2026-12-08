@@ -2,6 +2,9 @@ import {
   BUS_DWELL_TIME_SCALE,
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
+  DEMAND_CONFIG,
+  getDifficultyPreset,
+  scaleOpexCents,
   type BusState,
   type LineLeg,
   type StopPassenger,
@@ -219,7 +222,8 @@ export function stepBuses(
 
     // Fuel / energy cost per km driven (accumulated fractionally so 1x speed never drops sub-cent costs)
     if (company && stepDist > 0) {
-      const fuelCents = (stepDist / 1000) * spec.perKmCostCents;
+      const fuelCents =
+        (stepDist / 1000) * scaleOpexCents(spec.perKmCostCents, state.city.difficulty);
       if (fuelCents > 0) {
         bus.todayFuelCents += fuelCents;
         finance.recordFractionalTransaction(company, 'busFuel', fuelCents, line.id);
@@ -321,7 +325,9 @@ function handleBusStopArrival(
               nextLineId: nextRoute.firstLineId,
               nextAlighStopId: nextRoute.firstAlightStopId,
               waitTimeSec: 0,
-              maxPatienceSec: 1800,
+              maxPatienceSec:
+                DEMAND_CONFIG.transferPatienceSec *
+                getDifficultyPreset(state.city.difficulty).patienceMult,
               fareCents: nextRoute.firstFareCents,
               isTransfer: true,
               paidCompanyId: pax.paidCompanyId,

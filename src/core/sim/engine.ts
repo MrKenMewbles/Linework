@@ -91,12 +91,16 @@ import {
   serializeWorld,
 } from './serialization';
 
+import {
+  TIME_CONFIG,
+  getStartingCashCents,
+} from '../config/balance';
+
 /** Fixed real-time simulation step (seconds) for deterministic, silky-smooth vehicle motion */
-export const FIXED_DT_REAL_SEC = 0.05;
-/** At 1x speed, 1 real second advances 10 in-game seconds so bus headways match city scale */
-const SIM_SECONDS_PER_REAL_SEC = 10;
-const STARTING_CASH_CENTS = 1_500_000; // €15,000
-const START_OF_DAY_SEC = 7 * 3600 + 30 * 60; // Start at 07:30 morning rush!
+export const FIXED_DT_REAL_SEC = TIME_CONFIG.fixedDtRealSec;
+/** At 1x speed, 1 real second advances 24 in-game seconds (1 game day = 60 min at 1x, 20 min at 3x) */
+const SIM_SECONDS_PER_REAL_SEC = TIME_CONFIG.simSecondsPerRealSec;
+const START_OF_DAY_SEC = TIME_CONFIG.startOfDaySec;
 
 export class CoreEngine {
   private state: WorldState;
@@ -131,11 +135,13 @@ export class CoreEngine {
     const demandCells = buildDemandCells(initialTiles);
     computeRoadGraphTrafficLoads(roadGraph, demandCells);
 
+    const startingCashCents = getStartingCashCents(city.difficulty);
+
     const company: CompanyState = {
       id: playerCompanyId,
       name: 'Городской Транзит',
       color: '#38bdf8',
-      cashCents: STARTING_CASH_CENTS,
+      cashCents: startingCashCents,
       unlockedTileKeys: [...unlockedKeys],
       loans: [],
       ledgerHistory: [],
@@ -197,7 +203,7 @@ export class CoreEngine {
       id: companyId,
       name: name.trim() || `Перевозчик #${idx + 1}`,
       color: assignedColor,
-      cashCents: STARTING_CASH_CENTS,
+      cashCents: getStartingCashCents(this.state.city.difficulty),
       unlockedTileKeys: Object.keys(this.state.tiles) as TileKey[],
       loans: [],
       ledgerHistory: [],

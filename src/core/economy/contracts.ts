@@ -1,4 +1,6 @@
 import {
+  CONTRACT_CONFIG,
+  getDifficultyPreset,
   type CityContract,
   type CityContractType,
   type CompanyState,
@@ -12,9 +14,14 @@ import type { TransitRouter } from '../sim/transitGraph';
 import { STOP_CATCHMENT_RADIUS_M } from '../sim/demand';
 import { getUnlockableNeighbors } from '../sim/serialization';
 
-const MAX_ACTIVE_CONTRACTS = 3;
+const MAX_ACTIVE_CONTRACTS = CONTRACT_CONFIG.maxActiveContracts;
 /** Cooldown (12 in-game hours) before a completed contract slot spawns a replacement */
-export const CONTRACT_REPLENISH_COOLDOWN_SIM_SEC = 12 * 3600;
+export const CONTRACT_REPLENISH_COOLDOWN_SIM_SEC = CONTRACT_CONFIG.replenishCooldownSimSec;
+
+function scaleContractReward(baseCents: number, state: WorldState): number {
+  const mult = getDifficultyPreset(state.city.difficulty).contractRewardMult;
+  return Math.max(5_000, Math.round((baseCents * mult) / 5_000) * 5_000);
+}
 
 interface NamedAnchor {
   name: string;
@@ -164,12 +171,12 @@ function generateContractOfType(
     const anchors = collectCityAnchors(state);
     if (anchors.length < 2) return null;
 
-    // Pick a deterministic well-separated pair of real OSM POIs (>= 360m apart)
+    // Pick a deterministic well-separated pair of real OSM POIs
     const pairs: Array<{ a: NamedAnchor; b: NamedAnchor; dist: number }> = [];
     for (let i = 0; i < Math.min(anchors.length, 16); i++) {
       for (let j = i + 1; j < Math.min(anchors.length, 16); j++) {
         const d = Math.hypot(anchors[i].x - anchors[j].x, anchors[i].y - anchors[j].y);
-        if (d >= 360) {
+        if (d >= CONTRACT_CONFIG.poiLinkMinDistMeters) {
           pairs.push({ a: anchors[i], b: anchors[j], dist: d });
         }
       }
@@ -179,11 +186,12 @@ function generateContractOfType(
         ? pairs[rng.int(0, Math.min(pairs.length - 1, 7))]
         : { a: anchors[0], b: anchors[1], dist: Math.hypot(anchors[0].x - anchors[1].x, anchors[0].y - anchors[1].y) };
 
-    const paxTarget = Math.round((300 * scale) / 10) * 10;
-    const rewardCash = Math.min(
-      180_000,
-      Math.round((100_000 + Math.min(80_000, chosen.dist * 55)) / 5_000) * 5_000
+    const paxTarget = Math.round((CONTRACT_CONFIG.poiLinkBasePax * scale) / 10) * 10;
+    const baseReward = Math.min(
+      CONTRACT_CONFIG.poiLinkMaxRewardCents,
+      Math.round((CONTRACT_CONFIG.poiLinkBaseRewardCents + Math.min(80_000, chosen.dist * 55)) / 5_000) * 5_000
     );
+    const rewardCash = scaleContractReward(baseReward, state);
 
     return {
       id: nextId('ctr'),
@@ -196,7 +204,7 @@ function generateContractOfType(
       progressTarget: paxTarget,
       unitLabel: 'пасс.',
       createdDay: state.day,
-      expiresDay: state.day + 5,
+      expiresDay: state.day + CONTRACT_CONFIG.poiLinkDurationDays,
       focusX: chosen.a.x,
       focusY: chosen.a.y,
       targetX: chosen.b.x,
@@ -208,23 +216,23 @@ function generateContractOfType(
   }
 
   if (type === 'rush_hour') {
-    const paxTarget = Math.round((390 * scale) / 10) * 10;
+    const paxTarget = Math.round((CONTRACT_CONFIG.rushHourBasePax * scale) / 10) * 10;
     const center = state.roadGraph.worldBounds;
     return {
       id: nextId('ctr'),
       type: 'rush_hour',
       title: 'Выдержать час пик',
-      description: `Удержите рейтинг ≥ 80% и перевезите ещё ${paxTarget} пасс.`,
-      rewardCashCents: 110_000,
+      description: `Удержите рейтинг ≥ ${CONTRACT_CONFIG.rushHourMinSatisfaction}% и перевезите ещё ${paxTarget} пасс.`,
+      rewardCashCents: scaleContractReward(CONTRACT_CONFIG.rushHourRewardCents, state),
       rewardStars: 0,
       progressCurrent: 0,
       progressTarget: paxTarget,
       unitLabel: 'пасс.',
       createdDay: state.day,
-      expiresDay: state.day + 4,
+      expiresDay: state.day + CONTRACT_CONFIG.rushHourDurationDays,
       focusX: (center.minX + center.maxX) * 0.5,
       focusY: (center.minY + center.maxY) * 0.5,
-      minSatisfaction: 80,
+      minSatisfaction: CONTRACT_CONFIG.rushHourMinSatisfaction,
       baselinePassengers: company.totalPassengersCarried,
     };
   }
@@ -233,7 +241,7 @@ function generateContractOfType(
     const art = findMostCongestedArterialPoint(state);
     const currentBest = getBestAntiTrafficLinePax(state, company.id);
     const paxTarget = Math.max(
-      Math.round((330 * scale) / 10) * 10,
+      Math.round((CONTRACT_CONFIG.beatTrafficBasePax * scale) / 10) * 10,
       Math.ceil((currentBest + 180) / 10) * 10
     );
     return {
@@ -241,13 +249,13 @@ function generateContractOfType(
       type: 'beat_traffic',
       title: `Победить пробки: ${art.streetName}`,
       description: `Запустите трамвай или выделенную полосу и достигните ${paxTarget} пасс./день на такой линии.`,
-      rewardCashCents: 170_000,
+      rewardCashCents: scaleContractReward(CONTRACT_CONFIG.beatTrafficRewardCents, state),
       rewardStars: 0,
       progressCurrent: Math.min(paxTarget, currentBest),
       progressTarget: paxTarget,
       unitLabel: 'пасс./д',
       createdDay: state.day,
-      expiresDay: state.day + 6,
+      expiresDay: state.day + CONTRACT_CONFIG.beatTrafficDurationDays,
       focusX: art.x,
       focusY: art.y,
     };
@@ -270,13 +278,13 @@ function generateContractOfType(
     type: 'expansion',
     title: 'Новые горизонты района',
     description: `Откройте новый сектор города и доведите охват сети до ${targetCov}%.`,
-    rewardCashCents: 160_000,
+    rewardCashCents: scaleContractReward(CONTRACT_CONFIG.expansionRewardCents, state),
     rewardStars: 1,
     progressCurrent: currentCov,
     progressTarget: targetCov,
     unitLabel: '%',
     createdDay: state.day,
-    expiresDay: state.day + 7,
+    expiresDay: state.day + CONTRACT_CONFIG.expansionDurationDays,
     focusX: fx,
     focusY: fy,
     targetCoveragePct: targetCov,

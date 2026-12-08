@@ -1,22 +1,13 @@
 import type { TransitMode } from '../commands';
+import { TRAFFIC_CONFIG, scaleCapexCents, type DifficultyId } from '../config/balance';
 import type { DemandCell, LineLeg, TransitLineState } from '../state';
 import type { RoadClass, RoadEdge, RoadGraph } from '../types/map';
 
-/** Cost to paint & equip a dedicated bus/trolleybus lane on a street (cents per 100m, ~€95/100m vs tram €280/100m) */
-export const BUS_LANE_COST_PER_100M_CENTS = 9_500;
+/** Cost to paint & equip a dedicated bus/trolleybus lane on a street (cents per 100m) */
+export const BUS_LANE_COST_PER_100M_CENTS = TRAFFIC_CONFIG.busLaneCostPer100mCents;
 
-const TRAFFIC_CELL_RADIUS_M = 220;
-
-const ROAD_CLASS_BASE_LOAD: Record<RoadClass, number> = {
-  motorway: 0.58,
-  primary: 0.62,
-  secondary: 0.50,
-  tertiary: 0.36,
-  minor: 0.16,
-  service: 0.08,
-  pedestrian: 0.02,
-  tram: 0.0,
-};
+const TRAFFIC_CELL_RADIUS_M = TRAFFIC_CONFIG.cellRadiusMeters;
+const ROAD_CLASS_BASE_LOAD: Record<RoadClass, number> = TRAFFIC_CONFIG.roadClassBaseLoad;
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -155,9 +146,15 @@ export function getVehicleTrafficSpeedMultiplier(
   const congestion = getEdgeCongestion(edge, simTimeSec);
   if (congestion <= 0.01) return 1.0;
   if (edge.busLane) {
-    return Math.max(0.84, 1 - congestion * 0.12);
+    return Math.max(
+      TRAFFIC_CONFIG.busLaneMinSpeedMult,
+      1 - congestion * TRAFFIC_CONFIG.busLaneDrag
+    );
   }
-  return Math.max(0.38, 1 - congestion * 0.62);
+  return Math.max(
+    TRAFFIC_CONFIG.mixedTrafficMinSpeedMult,
+    1 - congestion * TRAFFIC_CONFIG.mixedTrafficDrag
+  );
 }
 
 /**
@@ -214,7 +211,10 @@ export function evaluateLegTraffic(
     return { speedMultiplier: 1.0, avgCongestion: 0, hasBusLane: false, busLaneRatio: 0 };
   }
 
-  const speedMultiplier = Math.max(0.38, Math.min(1.0, totalLen / weightedTimeFactor));
+  const speedMultiplier = Math.max(
+    TRAFFIC_CONFIG.mixedTrafficMinSpeedMult,
+    Math.min(1.0, totalLen / weightedTimeFactor)
+  );
   const avgCongestion = clamp01(weightedCongestion / totalLen);
   const busLaneRatio = clamp01(busLaneLen / totalLen);
   return {
@@ -250,7 +250,8 @@ export function computeLegTrafficDelaySec(
 export function computeLineBusLaneUpgrade(
   roadGraph: RoadGraph,
   line: TransitLineState,
-  restrictEdgeIds?: string[]
+  restrictEdgeIds?: string[],
+  difficulty?: DifficultyId
 ): {
   edgeIds: string[];
   lengthMeters: number;
@@ -293,10 +294,14 @@ export function computeLineBusLaneUpgrade(
     }
   }
 
-  const costCents =
+  const baseCostCents =
     upgradeMeters > 0
-      ? Math.max(5_000, Math.round((upgradeMeters / 100) * BUS_LANE_COST_PER_100M_CENTS))
+      ? Math.max(
+          TRAFFIC_CONFIG.busLaneMinCostCents,
+          Math.round((upgradeMeters / 100) * BUS_LANE_COST_PER_100M_CENTS)
+        )
       : 0;
+  const costCents = scaleCapexCents(baseCostCents, difficulty);
 
   return {
     edgeIds: upgradeEdgeIds,

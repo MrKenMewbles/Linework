@@ -2,17 +2,19 @@ import {
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
+  DEMAND_CONFIG,
+  getDifficultyPreset,
   type WorldState,
 } from '../state';
 import { evaluateLegTraffic, getTrafficTimeBucket } from './traffic';
 
-export const MAX_TRANSFER_WALK_METERS = 150;
-const WALK_SPEED_MPS = 1.35;
-const TRANSFER_PENALTY_SEC = 180;
-const INITIAL_WALK_FRICTION_SEC = 40;
-const MAX_TRANSIT_HOPS = 3; // 1 ride = 0 transfers, 2 rides = 1 transfer, 3 rides = 2 transfers
-const MAX_ALT_ROUTES = 3;
-const MAX_ALT_COST_RATIO = 1.75;
+export const MAX_TRANSFER_WALK_METERS = DEMAND_CONFIG.maxTransferWalkMeters;
+const WALK_SPEED_MPS = DEMAND_CONFIG.logit.walkSpeedMps;
+const TRANSFER_PENALTY_SEC = DEMAND_CONFIG.routing.transferPenaltySec;
+const INITIAL_WALK_FRICTION_SEC = DEMAND_CONFIG.routing.initialWalkFrictionSec;
+const MAX_TRANSIT_HOPS = DEMAND_CONFIG.routing.maxTransitHops;
+const MAX_ALT_ROUTES = DEMAND_CONFIG.routing.maxAltRoutes;
+const MAX_ALT_COST_RATIO = DEMAND_CONFIG.routing.maxAltCostRatio;
 
 export interface TransitRouteDecision {
   reachable: boolean;
@@ -152,13 +154,20 @@ export class TransitRouter {
       arr.push(edge);
     };
 
+    const routingCfg = DEMAND_CONFIG.routing;
+    const fareSensitivityMult = getDifficultyPreset(state.city.difficulty).fareSensitivityMult;
+
     // 1. Direct transit legs for every active line with at least 1 assigned vehicle
     for (const line of Object.values(state.lines)) {
       const fleet = fleetStatsByLine.get(line.id);
       if (line.isBroken || !fleet || fleet.count <= 0 || line.stopIds.length < 2) continue;
 
       const modeReliabilityBonus =
-        line.mode === 'tram' ? 1.12 : line.mode === 'trolleybus' ? 1.04 : 1.0;
+        line.mode === 'tram'
+          ? routingCfg.tramReliabilityBonus
+          : line.mode === 'trolleybus'
+            ? routingCfg.trolleybusReliabilityBonus
+            : 1.0;
       const effectiveSpeedMps = Math.max(
         1.8,
         (fleet.speedSumMps / fleet.count) * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
@@ -195,11 +204,15 @@ export class TransitRouter {
             ? retLegRideSecs.reduce((acc, v) => acc + v, 0)
             : cycleRideSec;
       }
-      const cycleSimSec = Math.max(90, cycleRideSec) + line.stopIds.length * 10;
-      const estHeadwaySec = Math.max(90, Math.min(2400, cycleSimSec / fleet.count));
-      const pureWaitSec = estHeadwaySec * 0.45;
+      const cycleSimSec = Math.max(90, cycleRideSec) + line.stopIds.length * routingCfg.stopDwellEstimateSec;
+      const estHeadwaySec = Math.max(
+        routingCfg.minHeadwaySec,
+        Math.min(routingCfg.maxHeadwaySec, cycleSimSec / fleet.count)
+      );
+      const pureWaitSec = estHeadwaySec * routingCfg.waitHeadwayFraction;
       // Symmetric fare utility for line-vs-line competition (excluded from pure totalTravelTimeSec)
-      const fareUtilitySec = (line.fareCents - DEFAULT_FARE_CENTS) * 0.85;
+      const fareUtilitySec =
+        (line.fareCents - DEFAULT_FARE_CENTS) * routingCfg.fareUtilityPerCentSec * fareSensitivityMult;
 
       // Direct ride edge from stop A to any downstream stop B on the same line
       const addChain = (legs: typeof line.legs, legRideSecs: number[], wrapAround: boolean) => {

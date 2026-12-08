@@ -142,6 +142,7 @@ export default function App() {
         open={lineStatsModalLineId !== null}
         analytics={lineAnalytics}
         cashCents={snapshot?.cashCents ?? 0}
+        isSandbox={snapshot?.difficulty === 'sandbox'}
         isLoadMapActive={
           lineStatsModalLineId !== null && lineLoadMapLineId === lineStatsModalLineId
         }

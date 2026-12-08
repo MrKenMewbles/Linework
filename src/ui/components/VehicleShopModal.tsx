@@ -3,7 +3,11 @@ import { Check, LayoutGrid, Lock, Plus, ShoppingBag, Star, X } from 'lucide-reac
 import {
   BUS_MODELS,
   TRANSIT_MODE_LABELS,
+  getDifficultyPreset,
+  scaleCapexCents,
+  scaleOpexCents,
   type BusModelId,
+  type DifficultyId,
   type LineHudInfo,
   type TransitMode,
 } from '../../core';
@@ -15,6 +19,7 @@ interface VehicleShopModalProps {
   onClose: () => void;
   cashCents: number;
   starRating: number;
+  difficulty?: DifficultyId;
   lines: LineHudInfo[];
   selectedLineId: string | null;
   onSelectLine: (id: string) => void;
@@ -236,6 +241,7 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
   onClose,
   cashCents,
   starRating,
+  difficulty,
   lines,
   selectedLineId,
   onSelectLine,
@@ -256,6 +262,7 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
 
   if (!open) return null;
 
+  const preset = getDifficultyPreset(difficulty);
   const allModels = Object.values(BUS_MODELS);
   const visibleModels =
     filterMode === 'all' ? allModels : allModels.filter((m) => m.mode === filterMode);
@@ -272,8 +279,11 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
             <div>
               <h2 className="text-base font-semibold text-white">Автосалон и трамвайное депо</h2>
               <p className="text-xs text-slate-400">
-                Бюджет: <strong className="text-white font-mono tabular-nums">{fmtEuro(cashCents)}</strong> · Рейтинг:{' '}
-                <strong className="text-amber-400">{starRating}★</strong>
+                Бюджет:{' '}
+                <strong className="text-white font-mono tabular-nums">
+                  {preset.infiniteCash ? '∞ (Песочница)' : fmtEuro(cashCents)}
+                </strong>{' '}
+                · Рейтинг: <strong className="text-amber-400">{starRating}★</strong>
               </p>
             </div>
           </div>
@@ -352,8 +362,11 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
         {/* Vehicle Cards Grid */}
         <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {visibleModels.map((m) => {
-            const locked = starRating < m.unlockStars;
-            const canAfford = cashCents >= m.purchaseCostCents;
+            const locked = !preset.unlockAllVehicles && starRating < m.unlockStars;
+            const purchaseCostCents = scaleCapexCents(m.purchaseCostCents, difficulty);
+            const dailyUpkeepCents = Math.round(scaleOpexCents(m.dailyUpkeepCents, difficulty));
+            const perKmCostCents = Math.round(scaleOpexCents(m.perKmCostCents, difficulty));
+            const canAfford = preset.infiniteCash || cashCents >= purchaseCostCents;
             const matchingLine =
               selectedLine && selectedLine.mode === m.mode
                 ? selectedLine
@@ -382,7 +395,7 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                     {TRANSIT_MODE_LABELS[m.mode].name}
                   </span>
                   <span className="absolute top-2 right-2 px-2 py-0.5 rounded bg-slate-950/85 border border-slate-700 text-[11px] font-mono tabular-nums font-bold text-white">
-                    {fmtEuro(m.purchaseCostCents)}
+                    {preset.infiniteCash ? 'Бесплатно' : fmtEuro(purchaseCostCents)}
                   </span>
                 </div>
 
@@ -439,7 +452,7 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                       />
                     </span>
                     <span className="font-mono tabular-nums text-slate-200">
-                      €{(m.perKmCostCents / 100).toFixed(2)}/км · {fmtEuro(m.dailyUpkeepCents)}/д
+                      €{(perKmCostCents / 100).toFixed(2)}/км · {fmtEuro(dailyUpkeepCents)}/д
                     </span>
                   </div>
                 </div>
@@ -474,7 +487,9 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
                       className="w-full py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      Купить на {matchingLine.code} · {fmtEuro(m.purchaseCostCents)}
+                      {preset.infiniteCash
+                        ? `Выпустить на ${matchingLine.code}`
+                        : `Купить на ${matchingLine.code} · ${fmtEuro(purchaseCostCents)}`}
                     </button>
                   )}
                 </div>

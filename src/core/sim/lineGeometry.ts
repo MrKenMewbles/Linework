@@ -4,6 +4,8 @@ import {
   LINE_PALETTE,
   TRAM_TRACK_COST_PER_100M_CENTS,
   TRANSIT_MODE_LABELS,
+  getDifficultyPreset,
+  scaleCapexCents,
   type CompanyState,
   type LineLeg,
   type LineValidationIssue,
@@ -141,7 +143,8 @@ export function computeNewTramRailCost(
       }
     }
   }
-  const costCents = Math.round((newRailMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS);
+  const baseCostCents = Math.round((newRailMeters / 100) * TRAM_TRACK_COST_PER_100M_CENTS);
+  const costCents = scaleCapexCents(baseCostCents, state.city.difficulty);
   return { costCents, edgeIds };
 }
 
@@ -169,6 +172,7 @@ export function applyTramRailCapexOrRollback(
     insufficientReason?: (totalCostCents: number, railCostCents: number) => string;
   }
 ): CommandResult | null {
+  const preset = getDifficultyPreset(state.city.difficulty);
   const pendingStopCostCents = options.pendingStopCostCents ?? 0;
   const checkRail =
     line.mode === 'tram' && (options.requireNotBroken ? !line.isBroken : true);
@@ -177,7 +181,7 @@ export function applyTramRailCapexOrRollback(
     : { costCents: 0, edgeIds: [] };
 
   const totalCostCents = pendingStopCostCents + rail.costCents;
-  if (totalCostCents > 0 && company.cashCents < totalCostCents) {
+  if (!preset.infiniteCash && totalCostCents > 0 && company.cashCents < totalCostCents) {
     options.onRollback();
     const reason = options.insufficientReason
       ? options.insufficientReason(totalCostCents, rail.costCents)
@@ -185,11 +189,13 @@ export function applyTramRailCapexOrRollback(
     return { ok: false, reason };
   }
 
-  if (pendingStopCostCents > 0) {
-    finance.recordTransaction(company, 'capexStop', pendingStopCostCents);
-  }
-  if (rail.costCents > 0) {
-    finance.recordTransaction(company, 'capexStop', rail.costCents);
+  if (!preset.infiniteCash) {
+    if (pendingStopCostCents > 0) {
+      finance.recordTransaction(company, 'capexStop', pendingStopCostCents);
+    }
+    if (rail.costCents > 0) {
+      finance.recordTransaction(company, 'capexStop', rail.costCents);
+    }
   }
   if (rail.edgeIds.length > 0) {
     markTramTrackEdges(state, rail.edgeIds);
