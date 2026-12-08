@@ -109,6 +109,8 @@ export interface StreetLabelAnchor {
   roadClass: RoadClass;
   x: number;
   y: number;
+  /** Tangent direction (radians in world XZ) along the road centerline */
+  angleRad?: number;
 }
 
 export interface NormalizedTileData {
@@ -150,6 +152,10 @@ export interface RoadEdge {
   oneWay: OneWayRule;
   busAccess: boolean;
   tramTrack?: boolean;
+  /** Dedicated bus/trolleybus lane cutting congestion drag by ~80% */
+  busLane?: boolean;
+  /** Static road-class + urban density traffic pressure (0..1) */
+  baseTrafficLoad?: number;
   layer: number;
   name?: string;
   /** Smoothed world-space polyline from `from` to `to` */

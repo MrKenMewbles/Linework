@@ -56,6 +56,8 @@ const ALLOWED_COMMAND_TYPES = new Set<GameCommand['type']>([
   'UNLOCK_TILE',
   'TAKE_LOAN',
   'REPAY_LOAN',
+  'BUILD_BUS_LANE',
+  'CLAIM_CRISIS_GRANT',
 ]);
 
 export interface RoomServerDeps {
@@ -440,6 +442,21 @@ export function validateGameCommand(
     case 'REPAY_LOAN':
       if (!isNonEmptyStr(c.loanId, 64)) return { ok: false, reason: 'Не указан кредит' };
       return { ok: true, command: { type: 'REPAY_LOAN', companyId, loanId: c.loanId } };
+
+    case 'BUILD_BUS_LANE': {
+      if (!isNonEmptyStr(c.lineId, 64)) return { ok: false, reason: 'Не указана линия' };
+      let edgeIds: string[] | undefined;
+      if (c.edgeIds !== undefined) {
+        if (!Array.isArray(c.edgeIds) || c.edgeIds.length > 500 || !c.edgeIds.every((id) => isNonEmptyStr(id, 96))) {
+          return { ok: false, reason: 'Некорректный список сегментов выделенки' };
+        }
+        edgeIds = c.edgeIds as string[];
+      }
+      return { ok: true, command: { type: 'BUILD_BUS_LANE', companyId, lineId: c.lineId, edgeIds } };
+    }
+
+    case 'CLAIM_CRISIS_GRANT':
+      return { ok: true, command: { type: 'CLAIM_CRISIS_GRANT', companyId } };
 
     default:
       return { ok: false, reason: 'Неизвестная команда' };

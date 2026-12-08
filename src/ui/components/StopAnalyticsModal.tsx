@@ -4,7 +4,9 @@ import {
   ArrowLeftRight,
   ArrowRight,
   ArrowUpRight,
+  Car,
   Compass,
+  Footprints,
   MapPin,
   Route,
   Users,
@@ -192,6 +194,61 @@ export const StopAnalyticsModal: React.FC<StopAnalyticsModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Explainable Logit X-Ray: Mode Split (Transit vs Car vs Walk) */}
+          {analytics.modeSplit && (
+            <div className="rounded-xl bg-slate-900/90 border border-slate-800 px-3.5 py-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-1.5 font-semibold text-white">
+                  <span>Выбор транспорта в районе</span>
+                  <InfoTip text="Логит-модель выбора способа поездки жителями в радиусе 280 м. Чтобы пересадить водителей из авто на ваш транспорт, уменьшайте интервал, стройте выделенки или снижайте тариф." />
+                </div>
+                <div className="flex items-center gap-3 font-mono tabular-nums text-[11px]">
+                  <span className="text-emerald-400 font-semibold">
+                    Ваш транспорт {analytics.modeSplit.transitPct}%
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-rose-300">
+                    <Car className="w-3 h-3" />
+                    Авто {analytics.modeSplit.carPct}%
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-sky-300">
+                    <Footprints className="w-3 h-3" />
+                    Пешком {analytics.modeSplit.walkPct}%
+                  </span>
+                </div>
+              </div>
+
+              <div className="h-3 rounded-full bg-slate-800 overflow-hidden flex">
+                {analytics.modeSplit.transitPct > 0 && (
+                  <div
+                    className="h-full bg-emerald-400 transition-all"
+                    style={{ width: `${analytics.modeSplit.transitPct}%` }}
+                    title={`Общественный транспорт: ${analytics.modeSplit.transitPct}%`}
+                  />
+                )}
+                {analytics.modeSplit.carPct > 0 && (
+                  <div
+                    className="h-full bg-rose-500 transition-all"
+                    style={{ width: `${analytics.modeSplit.carPct}%` }}
+                    title={`Личные автомобили: ${analytics.modeSplit.carPct}%`}
+                  />
+                )}
+                {analytics.modeSplit.walkPct > 0 && (
+                  <div
+                    className="h-full bg-sky-400 transition-all"
+                    style={{ width: `${analytics.modeSplit.walkPct}%` }}
+                    title={`Пешком: ${analytics.modeSplit.walkPct}%`}
+                  />
+                )}
+              </div>
+
+              {analytics.modeSplitDiagnosis && (
+                <p className="text-[11px] text-slate-300 leading-snug">
+                  {analytics.modeSplitDiagnosis}
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* Left column: Queue by destination + Serving lines */}

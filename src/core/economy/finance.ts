@@ -8,7 +8,7 @@ import type {
 import { BUS_MODELS } from '../state';
 
 export const MAX_LEDGER_DAYS = 14;
-export const STOP_DAILY_UPKEEP_CENTS = 3_000; // €30/day per stop
+export const STOP_DAILY_UPKEEP_CENTS = 1_200; // €12/day per stop
 
 export function createEmptyLedger(day: number): DailyLedger {
   return {

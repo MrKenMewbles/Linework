@@ -1581,3 +1581,129 @@ export function samplePolyline(
     angle: Math.atan2(last.y - prev.y, last.x - prev.x),
   };
 }
+
+function samplePolylineExtrapolated(
+  polyline: Vec2[],
+  distance: number,
+  totalLength: number
+): { x: number; y: number; angle: number } {
+  if (distance < 0) {
+    const start = samplePolyline(polyline, 0);
+    return {
+      x: start.x + Math.cos(start.angle) * distance,
+      y: start.y + Math.sin(start.angle) * distance,
+      angle: start.angle,
+    };
+  }
+  if (distance > totalLength) {
+    const end = samplePolyline(polyline, totalLength);
+    const over = distance - totalLength;
+    return {
+      x: end.x + Math.cos(end.angle) * over,
+      y: end.y + Math.sin(end.angle) * over,
+      angle: end.angle,
+    };
+  }
+  return samplePolyline(polyline, distance);
+}
+
+/**
+ * Computes a realistic two-axle (front + rear axle) chassis pose along a polyline.
+ * Naturally sweeps a smooth fillet arc around 90-degree intersections and prevents instant heading snaps.
+ */
+export function samplePolylineChassisPose(
+  polyline: Vec2[],
+  distance: number,
+  wheelbaseMeters = 7.2
+): { x: number; y: number; angle: number } {
+  if (polyline.length <= 2) return samplePolyline(polyline, distance);
+
+  let totalLength = 0;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    totalLength += Math.hypot(polyline[i + 1].x - polyline[i].x, polyline[i + 1].y - polyline[i].y);
+  }
+  if (totalLength < 2.0) return samplePolyline(polyline, distance);
+
+  const halfWb = Math.min(Math.max(1.8, wheelbaseMeters * 0.5), totalLength * 0.42);
+  const rear = samplePolylineExtrapolated(polyline, distance - halfWb, totalLength);
+  const front = samplePolylineExtrapolated(polyline, distance + halfWb, totalLength);
+  const dx = front.x - rear.x;
+  const dy = front.y - rear.y;
+  if (Math.hypot(dx, dy) < 0.25) {
+    return samplePolyline(polyline, distance);
+  }
+
+  return {
+    x: (front.x + rear.x) * 0.5,
+    y: (front.y + rear.y) * 0.5,
+    angle: Math.atan2(dy, dx),
+  };
+}
+
+function absAngleDiff(a: number, b: number): number {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return Math.abs(d);
+}
+
+/**
+ * Inspects upcoming polyline geometry within `lookaheadMeters` (plus immediate corner apex)
+ * and returns the sharpest turn angle (radians) and distance to it for curvature-dependent braking.
+ */
+export function sampleUpcomingTurnSeverity(
+  polyline: Vec2[],
+  distance: number,
+  lookaheadMeters = 32
+): { maxTurnRad: number; distToTurnMeters: number } {
+  if (polyline.length < 3) {
+    return { maxTurnRad: 0, distToTurnMeters: lookaheadMeters };
+  }
+
+  let maxTurnRad = 0;
+  let distToTurnMeters = lookaheadMeters;
+
+  // 1. Check sharp individual vertices in [distance - 5, distance + lookaheadMeters]
+  let accDist = 0;
+  let prevAngle: number | null = null;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const a = polyline[i];
+    const b = polyline[i + 1];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    if (segLen < 0.25) continue;
+    const segAngle = Math.atan2(b.y - a.y, b.x - a.x);
+
+    if (prevAngle !== null) {
+      const distAhead = accDist - distance;
+      if (distAhead >= -5 && distAhead <= lookaheadMeters) {
+        const turn = absAngleDiff(segAngle, prevAngle);
+        if (turn > maxTurnRad + 0.05 || (turn > maxTurnRad - 0.05 && distAhead < distToTurnMeters)) {
+          maxTurnRad = Math.max(maxTurnRad, turn);
+          distToTurnMeters = Math.max(0, Math.min(distToTurnMeters, distAhead));
+        }
+      }
+    }
+
+    prevAngle = segAngle;
+    accDist += segLen;
+    if (accDist > distance + lookaheadMeters + 12) break;
+  }
+
+  // 2. Also detect smooth multi-vertex OSM curves (e.g., 3x30° curve = 90° turn over 18m)
+  const basePose = samplePolyline(polyline, Math.max(0, distance - 2));
+  const probes = [8, 16, 24, Math.min(lookaheadMeters, 34)];
+  for (const probeDist of probes) {
+    if (probeDist > lookaheadMeters) break;
+    const aheadDist = distance + probeDist;
+    if (aheadDist > accDist) break;
+    const aheadPose = samplePolyline(polyline, aheadDist);
+    const bend = absAngleDiff(aheadPose.angle, basePose.angle);
+    if (bend > maxTurnRad) {
+      maxTurnRad = bend;
+      distToTurnMeters = Math.max(0, probeDist * 0.55);
+    }
+  }
+
+  return { maxTurnRad, distToTurnMeters };
+}
+

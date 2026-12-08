@@ -15,6 +15,7 @@ import {
   type DemandLevel,
   type LineEditDemandCell,
   type LineEditDemandOverlay,
+  type ModeSplitBreakdown,
   type StopDesireTarget,
   type WorldState,
 } from '../state';
@@ -125,6 +126,84 @@ export function computeTransitModeShare(
     distMeters <= 2400 ? 1.0 : 1 / (1 + Math.pow((distMeters - 2400) / 3400, 1.15));
 
   return Math.max(0.03, Math.min(0.96, logitShare * shortRamp * longDecay));
+}
+
+/**
+ * Explainable Multinomial Logit breakdown returning integer percentages (transit + car + walk === 100)
+ * and the primary reason riders are lost to private cars or walking.
+ */
+export function computeModeSplitBreakdown(
+  distMeters: number,
+  transitTimeSec: number,
+  transfers: number,
+  fareCents: number,
+  congestionDelaySec = 0
+): ModeSplitBreakdown {
+  const safeDist = Math.max(50, distMeters);
+  const walkSpeedSimMps = 1.35 * BUS_PHYSICAL_TIME_SCALE;
+  const walkFatigueSec =
+    safeDist > 600 ? Math.pow((safeDist - 600) / 140, 1.85) * 180 : 0;
+  const costWalk = safeDist / walkSpeedSimMps + walkFatigueSec;
+
+  const carSpeedSimMps = 7.2 * BUS_PHYSICAL_TIME_SCALE;
+  const costCar = safeDist / carSpeedSimMps + 580;
+
+  const accessEgressSec = 160;
+  const transferFrictionSec = Math.max(0, transfers) * 210;
+  const fareRatio = Math.max(40, fareCents) / DEFAULT_FARE_CENTS;
+  const overBase = Math.max(0, fareRatio - 1);
+  const fareTimeEquivSec = fareRatio * 180 + overBase * overBase * 280;
+  const safeTransitTime = Math.max(60, transitTimeSec) + Math.max(0, congestionDelaySec);
+  const costTransit = Math.max(
+    160,
+    safeTransitTime + accessEgressSec + transferFrictionSec + fareTimeEquivSec
+  );
+
+  const beta = 0.0032;
+  const minCost = Math.min(costWalk, costCar, costTransit);
+  const uTransit = Math.exp(-beta * (costTransit - minCost));
+  const uWalk = Math.exp(-beta * (costWalk - minCost));
+  const uCar = Math.exp(-beta * (costCar - minCost));
+  const totalU = Math.max(1e-9, uTransit + uWalk + uCar);
+
+  const rawTransit = (uTransit / totalU) * 100;
+  const rawCar = (uCar / totalU) * 100;
+  const rawWalk = (uWalk / totalU) * 100;
+
+  // Largest-remainder rounding guarantees transitPct + carPct + walkPct === 100
+  let transitPct = Math.floor(rawTransit);
+  let carPct = Math.floor(rawCar);
+  let walkPct = Math.floor(rawWalk);
+  let remainder = 100 - (transitPct + carPct + walkPct);
+  const fracs: Array<{ key: 't' | 'c' | 'w'; frac: number }> = [
+    { key: 't', frac: rawTransit - transitPct },
+    { key: 'c', frac: rawCar - carPct },
+    { key: 'w', frac: rawWalk - walkPct },
+  ];
+  fracs.sort((a, b) => b.frac - a.frac);
+  for (let i = 0; i < remainder; i++) {
+    const k = fracs[i % 3].key;
+    if (k === 't') transitPct += 1;
+    else if (k === 'c') carPct += 1;
+    else walkPct += 1;
+  }
+
+  let primaryLossReason: ModeSplitBreakdown['primaryLossReason'] = 'none';
+  if (transitPct < 60) {
+    if (walkPct >= carPct && safeDist < 550) {
+      primaryLossReason = 'short_walk';
+    } else if (congestionDelaySec >= 90) {
+      primaryLossReason = 'congestion';
+    } else if (fareCents > DEFAULT_FARE_CENTS * 1.35) {
+      primaryLossReason = 'high_fare';
+    } else if (transfers >= 1 && transferFrictionSec >= 210) {
+      primaryLossReason = 'transfers';
+    } else {
+      primaryLossReason = 'slow_wait';
+    }
+  }
+
+  return { transitPct, carPct, walkPct, primaryLossReason };
 }
 
 function polygonAreaMeters2(pts: Array<{ x: number; y: number }>): number {
@@ -876,7 +955,7 @@ export function computeBlueprintForecast(
   }
 
   // 5. Pairwise daily ridership matrix using Purpose-Segmented Gravity x Multinomial Logit Mode Split
-  //    synchronized with stepPassengers (avg 24h curve ~0.63 * 0.00064 rateScale * 86400 sec/day = 34.84)
+  //    synchronized with stepPassengers (avg 24h curve ~0.63 * 0.00120 rateScale * 86400 sec/day = 65.32)
   const stopProfiles: StopCatchmentProfile[] = stopCatchment.map((b) => {
     const sum = b.res + b.work + b.fun;
     if (sum < 4) {
@@ -984,8 +1063,8 @@ export function computeBlueprintForecast(
       for (const dest of weightedDests) {
         const share = dest.effectiveWeight / effectiveDestSum;
         const modeQualityFactor = 0.55 + dest.modeShare * 0.85;
-        // 0.63 avg daily curve * 0.00064 baseRateScale * 86400 sec/day = 34.84
-        const dailyAB = effOrig * share * reachFactor * modeQualityFactor * 34.84;
+        // 0.63 avg daily curve * 0.00120 baseRateScale * 86400 sec/day = 65.32
+        const dailyAB = effOrig * share * reachFactor * modeQualityFactor * 65.32;
         totalDailyFromMatrix += dailyAB;
 
         for (const segIdx of dest.segIndices) {

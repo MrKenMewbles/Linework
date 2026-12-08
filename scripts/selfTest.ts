@@ -17,9 +17,16 @@ import {
   buildStitchedRoadGraph,
   CoreEngine,
   findShortestRoadPath,
+  BUS_MODELS,
+  CRISIS_GRANT_CENTS,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
+  STOP_BUILD_COST_CENTS,
+  STOP_REFUND_RATIO,
   projectPointToRoadGraph,
+  samplePolylineChassisPose,
+  sampleUpcomingTurnSeverity,
+  searchMapWorld,
   splitRoadEdgeAtPoint,
   type CityConfig,
   type NormalizedTileData,
@@ -39,10 +46,16 @@ import {
 import { buildTileBuildingsGroup } from '../src/scene/builders/buildBuildings';
 import {
   computeLineEditDemandOverlay,
+  computeModeSplitBreakdown,
   computeOverlayAnalytics,
   computePurposeAffinity,
   computeTransitModeShare,
 } from '../src/core/sim/demand';
+import {
+  computeLineBusLaneUpgrade,
+  getVehicleTrafficSpeedMultiplier,
+  rushHourTrafficCurve,
+} from '../src/core/sim/traffic';
 import { TransitRouter } from '../src/core/sim/transitGraph';
 import { getCachedPassengerFlows } from '../src/core/sim/passengers';
 import { stepBuses } from '../src/core/sim/buses';
@@ -3662,6 +3675,596 @@ test('Save/load round-trip preserves bus legIndex/distanceOnLeg, linePerformance
   assert(
     rws.companies['company-2'].linePerformance[lineId]?.todayBoardings === 33,
     'linePerformance preserved across save/load'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 40. Traffic Congestion, Rush Hour Speed Hierarchy & Dedicated Bus Lanes (08:30)
+// ---------------------------------------------------------------------------
+test('Traffic at 08:30 slows mixed-traffic buses, bus lanes restore 80% drag, trams stay immune', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  ws.companies['company-1'].cashCents = 5_000_000;
+  ws.simTimeSec = 8.5 * 3600; // 08:30 morning rush peak
+
+  const rushIntensity = rushHourTrafficCurve(ws.simTimeSec);
+  assert(rushIntensity > 0.85, `Expected high rush-hour intensity at 08:30, got ${rushIntensity.toFixed(2)}`);
+  assert(
+    rushHourTrafficCurve(3 * 3600) < 0.15,
+    `Expected near-free flow at 03:00, got ${rushHourTrafficCurve(3 * 3600).toFixed(2)}`
+  );
+
+  // Build bus line along busy primary arterial (y = 0, Avenue 3 with tramTrack=true)
+  const mkStop = (x: number, y: number, kind: 'bus' | 'tram', name: string) => {
+    const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, kind === 'tram')!;
+    const res = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name,
+      stopKind: kind,
+    });
+    assert(res.ok && res.createdId, `Failed to build ${kind} stop ${name}: ${res.reason}`);
+    return res.createdId!;
+  };
+
+  const b1 = mkStop(-320, 0, 'bus', 'Запад');
+  const b2 = mkStop(-105, 0, 'bus', 'Центр');
+  const b3 = mkStop(320, 0, 'bus', 'Восток');
+
+  const busLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  const setRes = engine.dispatch({
+    type: 'SET_LINE_STOPS',
+    companyId: 'company-1',
+    lineId: busLineId,
+    stopIds: [b1, b2, b3],
+  });
+  assert(setRes.ok, `SET_LINE_STOPS failed: ${setRes.reason}`);
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: busLineId });
+
+  const busLine = ws.lines[busLineId];
+  const sampleEdgeId = busLine.legs[0].edgeIds[0];
+  const sampleEdge = ws.roadGraph.edges[sampleEdgeId];
+  assert(sampleEdge && (sampleEdge.baseTrafficLoad ?? 0) > 0.4, 'Primary arterial must have high baseTrafficLoad');
+
+  const busSpeedMixed = getVehicleTrafficSpeedMultiplier('bus', sampleEdge, ws.simTimeSec);
+  const tramSpeed = getVehicleTrafficSpeedMultiplier('tram', sampleEdge, ws.simTimeSec);
+  assert(tramSpeed === 1.0, `Tram must be 100% immune to car traffic, got ${tramSpeed}`);
+  assert(busSpeedMixed < 0.72, `Mixed-traffic bus at 08:30 must experience meaningful congestion, got ${busSpeedMixed.toFixed(3)}`);
+
+  const analyticsBefore = computeLineDetailedAnalytics(ws, new TransitRouter(), busLineId)!;
+  const delayBeforeMin = analyticsBefore.legs.reduce((s, l) => s + l.trafficDelayMin, 0);
+  assert(delayBeforeMin > 0.2, `Expected noticeable rush-hour delay before bus lane, got ${delayBeforeMin.toFixed(2)}`);
+
+  // Build dedicated bus lane along the bus corridor
+  const upgradePreview = computeLineBusLaneUpgrade(ws.roadGraph, busLine);
+  assert(upgradePreview.edgeIds.length > 0 && upgradePreview.costCents > 0, 'Bus lane upgrade preview must find eligible edges');
+  const cashBefore = ws.companies['company-1'].cashCents;
+  const blRes = engine.dispatch({ type: 'BUILD_BUS_LANE', companyId: 'company-1', lineId: busLineId });
+  assert(blRes.ok, `BUILD_BUS_LANE failed: ${blRes.reason}`);
+  assert(
+    ws.companies['company-1'].cashCents === cashBefore - upgradePreview.costCents,
+    'BUILD_BUS_LANE must charge exact CAPEX'
+  );
+  assert(sampleEdge.busLane === true, 'Traversed road edge must now be marked busLane=true');
+
+  const busSpeedDedicated = getVehicleTrafficSpeedMultiplier('bus', sampleEdge, ws.simTimeSec);
+  assert(
+    busSpeedMixed < busSpeedDedicated && busSpeedDedicated < tramSpeed,
+    `Expected speed order: mixed (${busSpeedMixed.toFixed(3)}) < busLane (${busSpeedDedicated.toFixed(3)}) < tram (${tramSpeed.toFixed(3)})`
+  );
+
+  const analyticsAfter = computeLineDetailedAnalytics(ws, new TransitRouter(), busLineId)!;
+  const delayAfterMin = analyticsAfter.legs.reduce((s, l) => s + l.trafficDelayMin, 0);
+  assert(
+    delayAfterMin < delayBeforeMin * 0.35,
+    `Dedicated bus lane must slash delay (${delayBeforeMin.toFixed(2)}m -> ${delayAfterMin.toFixed(2)}m)`
+  );
+
+  // Second BUILD_BUS_LANE on the same fully upgraded corridor must reject and not double-charge
+  const cashAfterFirst = ws.companies['company-1'].cashCents;
+  const dupRes = engine.dispatch({ type: 'BUILD_BUS_LANE', companyId: 'company-1', lineId: busLineId });
+  assert(!dupRes.ok && ws.companies['company-1'].cashCents === cashAfterFirst, 'Duplicate BUILD_BUS_LANE must fail without charging');
+});
+
+// ---------------------------------------------------------------------------
+// 41. Live Municipal OSM POI Contracts & Save/Load Round-Trip
+// ---------------------------------------------------------------------------
+test('Live OSM POI contracts generate deterministically, pay rewards + stars, and survive save/load', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const ws = engine.getState();
+  const co = ws.companies['company-1'];
+
+  // Initial contracts are generated immediately on engine construction
+  assert(co.contracts.length === 3, `Expected 3 active municipal contracts, got ${co.contracts.length}`);
+
+  const poiContract = co.contracts.find((c) => c.type === 'poi_link');
+  assert(Boolean(poiContract && poiContract.poiAName && poiContract.poiBName), 'poi_link contract must name two real POIs from tile');
+  assert(poiContract!.rewardStars === 1, 'poi_link contract should reward +1 star');
+
+  // Satisfy rush_hour & poi_link contracts and verify payout + star boost + replenishment
+  const rushContract = co.contracts.find((c) => c.type === 'rush_hour')!;
+  assert(Boolean(rushContract), 'Expected rush_hour contract in initial active set');
+  const cashBefore = co.cashCents;
+  const completedBefore = co.completedContractCount;
+  co.satisfaction = 92;
+  co.totalPassengersCarried =
+    Math.max(
+      (rushContract.baselinePassengers ?? 0) + rushContract.progressTarget,
+      (poiContract!.baselinePassengers ?? 0) + poiContract!.progressTarget
+    ) + 25;
+
+  // Connect poiContract focus -> target with a direct line
+  const pA = projectPointToRoadGraph(ws.roadGraph, poiContract!.focusX, poiContract!.focusY, 200, false)!;
+  const pB = projectPointToRoadGraph(ws.roadGraph, poiContract!.targetX!, poiContract!.targetY!, 200, false)!;
+  const stA = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pA.edgeId,
+    distAlongEdge: pA.distAlongEdge,
+    snapX: pA.snapX,
+    snapY: pA.snapY,
+    name: 'POI A',
+  }).createdId!;
+  const stB = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pB.edgeId,
+    distAlongEdge: pB.distAlongEdge,
+    snapX: pB.snapX,
+    snapY: pB.snapY,
+    name: 'POI B',
+  }).createdId!;
+  const linkLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: linkLineId, stopIds: [stA, stB] });
+  engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'minibus', lineId: linkLineId });
+
+  const firstEdge = Object.values(ws.roadGraph.edges).find((e) => e.roadClass !== 'tram')!;
+  firstEdge.busLane = true;
+
+  // Advance >30 sim seconds to trigger contract evaluation tick (at speed 10, 0.15 real sec = 15 sim sec)
+  engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 10 });
+  for (let i = 0; i < 3; i++) engine.advanceRealTime(0.15);
+
+  assert(
+    co.completedContractCount === completedBefore + 2,
+    `Expected exactly 2 contracts completed (rush_hour + poi_link), got ${co.completedContractCount}`
+  );
+  // Advancing another 45s without new passengers must NOT re-complete replenished rush_hour
+  for (let i = 0; i < 3; i++) engine.advanceRealTime(0.15);
+  assert(
+    co.completedContractCount === completedBefore + 2,
+    `Replenished contracts must not auto-complete immediately, got ${co.completedContractCount}`
+  );
+  assert(co.contractBonusStars >= 1, `Expected contractBonusStars >= 1, got ${co.contractBonusStars}`);
+  assert(co.starRating >= 2, `Expected starRating boosted by contract star, got ${co.starRating}`);
+  assert(co.cashCents > cashBefore, 'Contract completion must pay out cash reward');
+  assert(co.contracts.length === 3, 'Active contracts must replenish back to 3');
+
+  // Verify save/load round-trip preserves contracts, contractBonusStars, crisisGrantUsed, and busLaneEdgeIds
+  co.crisisGrantUsed = true;
+  const saved = engine.serialize();
+  assert(saved.busLaneEdgeIds?.includes(firstEdge.id), 'Serialized save must include busLaneEdgeIds');
+
+  const restored = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  restored.loadSerialized(saved, [tile]);
+  const rws = restored.getState();
+  const rco = rws.companies['company-1'];
+  assert(rco.contracts.length === 3, 'Contracts must be preserved across save/load');
+  assert(rco.contractBonusStars === co.contractBonusStars, 'contractBonusStars must be preserved across save/load');
+  assert(rco.crisisGrantUsed === true, 'crisisGrantUsed must be preserved across save/load');
+  assert(rws.roadGraph.edges[firstEdge.id]?.busLane === true, 'busLane road flag must be restored on loadSerialized');
+});
+
+// ---------------------------------------------------------------------------
+// 42. Explainable Logit Mode-Split Breakdown & Stop X-Ray Diagnosis
+// ---------------------------------------------------------------------------
+test('Logit mode-split sums strictly to 100% and responds monotonically to fare, wait time, and congestion', () => {
+  const cases: Array<[number, number, number, number, number]> = [
+    [250, 220, 0, 180, 0],
+    [850, 420, 0, 180, 0],
+    [1400, 620, 1, 240, 180],
+    [2600, 900, 2, 420, 320],
+    [1200, 350, 0, 50, 0],
+  ];
+  for (const [dist, tSec, tr, fare, delay] of cases) {
+    const split = computeModeSplitBreakdown(dist, tSec, tr, fare, delay);
+    assert(
+      split.transitPct + split.carPct + split.walkPct === 100,
+      `Mode split must sum to 100, got ${split.transitPct}+${split.carPct}+${split.walkPct}`
+    );
+    assert(
+      split.transitPct >= 0 && split.carPct >= 0 && split.walkPct >= 0,
+      'Mode split percentages must be non-negative'
+    );
+  }
+
+  const base = computeModeSplitBreakdown(1200, 480, 0, 180, 0);
+  const fasterWait = computeModeSplitBreakdown(1200, 260, 0, 180, 0);
+  const congested = computeModeSplitBreakdown(1200, 480, 0, 180, 240);
+  const pricey = computeModeSplitBreakdown(1200, 480, 0, 420, 0);
+
+  assert(
+    fasterWait.transitPct > base.transitPct,
+    `Shorter wait/ride must boost transitPct (${base.transitPct}% -> ${fasterWait.transitPct}%)`
+  );
+  assert(
+    congested.transitPct < base.transitPct,
+    `Traffic congestion must reduce transitPct (${base.transitPct}% -> ${congested.transitPct}%)`
+  );
+  assert(
+    pricey.transitPct < base.transitPct,
+    `Raising fare €1.80 -> €4.20 must reduce transitPct (${base.transitPct}% -> ${pricey.transitPct}%)`
+  );
+
+  // Stop X-Ray analytics must expose modeSplit + non-empty Russian diagnosis
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  const ws = engine.getState();
+  const stopId = Object.keys(ws.stops)[0];
+  const stopAnalytics = computeStopDetailedAnalytics(ws, stopId)!;
+  assert(
+    stopAnalytics.modeSplit.transitPct +
+      stopAnalytics.modeSplit.carPct +
+      stopAnalytics.modeSplit.walkPct ===
+      100,
+    'StopDetailedAnalytics modeSplit must sum to 100%'
+  );
+  assert(stopAnalytics.modeSplitDiagnosis.length > 10, 'StopDetailedAnalytics must include explainable modeSplitDiagnosis');
+});
+
+// ---------------------------------------------------------------------------
+// 43. 3-Day Headless Economy Audit (Starter M1 + Bus/Trolleybus/Tram Payback + Anti-Softlock)
+// ---------------------------------------------------------------------------
+test('3-day headless economy simulation stays solvent with healthy vehicle payback + stop refund & crisis grant', () => {
+  // --- Part A: Anti-softlock safeguards (50% stop refund + one-time €2,500 crisis grant) ---
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+
+    const p = projectPointToRoadGraph(ws.roadGraph, -180, 0, 60, false)!;
+    const cash0 = co.cashCents;
+    const buildRes = engine.dispatch({
+      type: 'BUILD_STOP',
+      companyId: 'company-1',
+      edgeId: p.edgeId,
+      distAlongEdge: p.distAlongEdge,
+      snapX: p.snapX,
+      snapY: p.snapY,
+      name: 'Temp Stop',
+    });
+    assert(buildRes.ok && buildRes.createdId, 'Temp stop built');
+    assert(co.cashCents === cash0 - STOP_BUILD_COST_CENTS, 'Stop build cost deducted');
+
+    const cashBeforeRemove = co.cashCents;
+    const remRes = engine.dispatch({
+      type: 'REMOVE_STOP',
+      companyId: 'company-1',
+      stopId: buildRes.createdId!,
+    });
+    assert(remRes.ok, `REMOVE_STOP failed: ${remRes.reason}`);
+    const expectedRefund = Math.round(STOP_BUILD_COST_CENTS * STOP_REFUND_RATIO);
+    assert(
+      co.cashCents === cashBeforeRemove + expectedRefund,
+      `REMOVE_STOP must refund 50% (${expectedRefund}c), got ${co.cashCents - cashBeforeRemove}c`
+    );
+
+    // Crisis grant ineligible while rich
+    const denyRich = engine.dispatch({ type: 'CLAIM_CRISIS_GRANT', companyId: 'company-1' });
+    assert(!denyRich.ok, 'Crisis grant must be rejected when company has healthy cash');
+
+    // Push into true crisis state: max 3 loans taken, cash < €1,000, negative operating surplus
+    engine.dispatch({ type: 'TAKE_LOAN', companyId: 'company-1', tierId: 'starter' });
+    engine.dispatch({ type: 'TAKE_LOAN', companyId: 'company-1', tierId: 'starter' });
+    engine.dispatch({ type: 'TAKE_LOAN', companyId: 'company-1', tierId: 'starter' });
+    co.cashCents = 40_000;
+    co.operatingSurplusCents = -25_000;
+    const grantRes = engine.dispatch({ type: 'CLAIM_CRISIS_GRANT', companyId: 'company-1' });
+    assert(grantRes.ok, `Crisis grant should succeed in crisis state: ${grantRes.reason}`);
+    assert(
+      co.cashCents === 40_000 + CRISIS_GRANT_CENTS,
+      `Crisis grant must add ${CRISIS_GRANT_CENTS}c, got ${co.cashCents}`
+    );
+    assert(co.crisisGrantUsed === true, 'crisisGrantUsed must be set true');
+
+    // Second crisis grant must be rejected
+    co.cashCents = 20_000;
+    const grantSecond = engine.dispatch({ type: 'CLAIM_CRISIS_GRANT', companyId: 'company-1' });
+    assert(!grantSecond.ok, 'Second crisis grant must be rejected');
+  }
+
+  // Helper: advance N full simulated days using CoreEngine.advanceRealTime at 10x speed (15 sim sec / call)
+  const advanceSimDays = (engine: CoreEngine, days: number, onNewDay?: (completedDay: number) => void) => {
+    const ws = engine.getState();
+    engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 10 });
+    let lastDay = ws.day;
+    const targetDay = ws.day + days;
+    let guard = 0;
+    while (ws.day < targetDay && guard < days * 8_000) {
+      engine.advanceRealTime(0.15);
+      guard++;
+      if (ws.day > lastDay) {
+        onNewDay?.(lastDay);
+        lastDay = ws.day;
+      }
+    }
+  };
+
+  // --- Part B: 3-day headless simulation of Starter M1 ---
+  let starterM1Net = 0;
+  let starterM1Pax = 0;
+  {
+    const tile = makeSyntheticCityTile();
+    const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+    const ws = engine.getState();
+    const co = ws.companies['company-1'];
+
+    advanceSimDays(engine, 3);
+
+    const hist = co.ledgerHistory.slice(-3);
+    assert(hist.length >= 2, `Expected >= 2 completed daily ledgers after 3 days, got ${hist.length}`);
+    // Skip partial Day 1 (which starts at 07:30) for clean full-day operating average
+    const fullDays = hist.length >= 3 ? hist.slice(1) : hist;
+    const avgPax = fullDays.reduce((s, d) => s + d.passengersCarried, 0) / fullDays.length;
+    const avgRev = fullDays.reduce((s, d) => s + d.fareRevenueCents, 0) / fullDays.length;
+    const avgUpkeep = fullDays.reduce((s, d) => s + d.busUpkeepCents, 0) / fullDays.length;
+    const avgFuel = fullDays.reduce((s, d) => s + d.busFuelCents, 0) / fullDays.length;
+    const avgStop = fullDays.reduce((s, d) => s + d.stopUpkeepCents, 0) / fullDays.length;
+    const avgCost = avgUpkeep + avgFuel + avgStop;
+    const avgNet = avgRev - avgCost;
+
+    console.log(
+      `        [Economy 3d Starter M1] avgPax=${avgPax.toFixed(0)}/d | rev=€${(avgRev / 100).toFixed(0)}/d | cost=€${(avgCost / 100).toFixed(0)}/d (upkeep €${(avgUpkeep / 100).toFixed(0)} + fuel €${(avgFuel / 100).toFixed(0)} + stops €${(avgStop / 100).toFixed(0)}) | net=€${(avgNet / 100).toFixed(0)}/d | cash=€${(co.cashCents / 100).toFixed(0)}`
+    );
+    starterM1Net = avgNet;
+    starterM1Pax = avgPax;
+  }
+
+  // --- Part C: 3-day apples-to-apples payback benchmark for Bus, Trolleybus, and Tram T3 ---
+  {
+    const runModeBenchmark = (
+      mode: 'bus' | 'trolleybus' | 'tram',
+      modelId: 'diesel' | 'trolleybus' | 'tram_classic'
+    ) => {
+      const tile = makeSyntheticCityTile();
+      const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+      const ws = engine.getState();
+      const co = ws.companies['company-1'];
+      co.cashCents = 5_000_000;
+
+      const stopKind = mode === 'tram' ? 'tram' : 'bus';
+      const coords: Array<[number, number, string]> = [
+        [-320, 0, 'Запад'],
+        [-105, 0, 'Центр-З'],
+        [105, 0, 'Центр-В'],
+        [320, 0, 'Восток'],
+      ];
+      const stopIds = coords.map(([x, y, name]) => {
+        const p = projectPointToRoadGraph(ws.roadGraph, x, y, 60, stopKind === 'tram')!;
+        return engine.dispatch({
+          type: 'BUILD_STOP',
+          companyId: 'company-1',
+          edgeId: p.edgeId,
+          distAlongEdge: p.distAlongEdge,
+          snapX: p.snapX,
+          snapY: p.snapY,
+          name,
+          stopKind,
+        }).createdId!;
+      });
+
+      const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode }).createdId!;
+      engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds });
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId, lineId });
+
+      const samples: Array<{ pax: number; rev: number; cost: number }> = [];
+      advanceSimDays(engine, 3, () => {
+        const perf = co.linePerformance[lineId];
+        if (perf) {
+          samples.push({
+            pax: perf.lastDayBoardings,
+            rev: perf.lastDayRevenueCents,
+            cost: perf.lastDayCostCents,
+          });
+        }
+      });
+
+      const full = samples.length >= 3 ? samples.slice(1) : samples;
+      const avgPax = full.reduce((s, d) => s + d.pax, 0) / full.length;
+      const avgRev = full.reduce((s, d) => s + d.rev, 0) / full.length;
+      const avgCost = full.reduce((s, d) => s + d.cost, 0) / full.length;
+      const net = avgRev - avgCost;
+      const paybackDays = net > 0 ? BUS_MODELS[modelId].purchaseCostCents / net : Infinity;
+      return { avgPax, avgRev, avgCost, net, paybackDays };
+    };
+
+    const busBench = runModeBenchmark('bus', 'diesel');
+    const tbBench = runModeBenchmark('trolleybus', 'trolleybus');
+    const tramBench = runModeBenchmark('tram', 'tram_classic');
+
+    console.log(
+      `        [Economy 3d Arterial Benchmark] Bus(diesel): ${busBench.avgPax.toFixed(0)} pax/d, rev=€${(busBench.avgRev / 100).toFixed(0)}, cost=€${(busBench.avgCost / 100).toFixed(0)}, net=€${(busBench.net / 100).toFixed(0)}/d, payback=${busBench.paybackDays.toFixed(1)}d`
+    );
+    console.log(
+      `        [Economy 3d Arterial Benchmark] Trolleybus:  ${tbBench.avgPax.toFixed(0)} pax/d, rev=€${(tbBench.avgRev / 100).toFixed(0)}, cost=€${(tbBench.avgCost / 100).toFixed(0)}, net=€${(tbBench.net / 100).toFixed(0)}/d, payback=${tbBench.paybackDays.toFixed(1)}d`
+    );
+    console.log(
+      `        [Economy 3d Arterial Benchmark] Tram(T3):    ${tramBench.avgPax.toFixed(0)} pax/d, rev=€${(tramBench.avgRev / 100).toFixed(0)}, cost=€${(tramBench.avgCost / 100).toFixed(0)}, net=€${(tramBench.net / 100).toFixed(0)}/d, payback=${tramBench.paybackDays.toFixed(1)}d`
+    );
+
+    assert(starterM1Pax >= 200, `Starter M1 should carry >= 200 pax/day, got ${starterM1Pax.toFixed(1)}`);
+    assert(starterM1Net > 0, `Starter M1 must be operating-profitable on average, got €${(starterM1Net / 100).toFixed(0)}/d`);
+    assert(busBench.net > 0 && busBench.paybackDays <= 6.5, `Diesel bus payback out of healthy range: ${busBench.paybackDays.toFixed(1)}d`);
+    assert(tbBench.net > 0 && tbBench.paybackDays <= 6.5, `Trolleybus payback out of healthy range: ${tbBench.paybackDays.toFixed(1)}d`);
+    assert(tramBench.net > 0 && tramBench.paybackDays <= 9.0, `Tram T3 payback out of healthy range: ${tramBench.paybackDays.toFixed(1)}d`);
+    assert(
+      tramBench.avgPax >= busBench.avgPax,
+      `Traffic-immune tram should carry at least as many pax as mixed-traffic bus on congested primary arterial (${tramBench.avgPax.toFixed(0)} vs ${busBench.avgPax.toFixed(0)})`
+    );
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 44. Realistic Vehicle Physics: Launch Acceleration, 90-Degree Cornering Slowdown & Smooth Two-Axle Arc
+// ---------------------------------------------------------------------------
+test('Bus accelerates smoothly from stops, slows down before 90-degree turns, and arcs smoothly via two-axle kinematics', () => {
+  // 1. Direct geometry checks on a sharp 90-degree L-corner
+  const lCorner: Vec2[] = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 100 },
+  ];
+  const turnFar = sampleUpcomingTurnSeverity(lCorner, 20, 32);
+  assert(turnFar.maxTurnRad < 0.05, `Straight far from corner should have ~0 turn, got ${turnFar.maxTurnRad}`);
+  const turnApproach = sampleUpcomingTurnSeverity(lCorner, 84, 32);
+  assert(
+    turnApproach.maxTurnRad > 1.4 && turnApproach.distToTurnMeters <= 18,
+    `Approaching 90-deg corner must detect ~1.57 rad turn ahead, got ${turnApproach.maxTurnRad.toFixed(2)} at ${turnApproach.distToTurnMeters.toFixed(1)}m`
+  );
+  // Two-axle chassis right at the vertex (dist = 100) must smoothly rotate to ~45 deg (PI/4) instead of snapping 0->90
+  const apexPose = samplePolylineChassisPose(lCorner, 100, 7.0);
+  assert(
+    Math.abs(apexPose.angle - Math.PI / 4) < 0.08,
+    `Two-axle chassis at 90-deg corner apex should bisect smoothly (~0.785 rad), got ${apexPose.angle.toFixed(3)}`
+  );
+  // Corner fillet: chassis center cuts slightly inside the sharp vertex (x < 100, y > 0)
+  assert(
+    apexPose.x < 99.5 && apexPose.y > 0.5,
+    `Two-axle chassis must arc smoothly inside sharp vertex, got (${apexPose.x.toFixed(2)}, ${apexPose.y.toFixed(2)})`
+  );
+
+  // 2. Full CoreEngine physics check on a route with a straightaway and a 90-degree intersection
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  // Set midday off-peak so traffic doesn't obscure cornering speed drop
+  ws.simTimeSec = 13 * 3600;
+
+  const pWest = projectPointToRoadGraph(ws.roadGraph, -260, 0, 60, false)!;
+  const pSouth = projectPointToRoadGraph(ws.roadGraph, 0, 260, 60, false)!;
+  const sA = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pWest.edgeId,
+    distAlongEdge: pWest.distAlongEdge,
+    snapX: pWest.snapX,
+    snapY: pWest.snapY,
+    name: 'West Ave',
+  }).createdId!;
+  const sB = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pSouth.edgeId,
+    distAlongEdge: pSouth.distAlongEdge,
+    snapX: pSouth.snapX,
+    snapY: pSouth.snapY,
+    name: 'South Ave',
+  }).createdId!;
+
+  const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: [sA, sB] });
+  const busId = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId }).createdId!;
+  const bus = ws.buses[busId];
+  bus.dwellRemainingSec = 0;
+  bus.speedMps = 0;
+  bus.distanceOnLeg = 0;
+
+  // Advance ~0.1s real time -> must launch smoothly (not teleport instantaneously to cruise speed)
+  engine.advanceRealTime(0.05);
+  engine.advanceRealTime(0.05);
+  const launchSpeedKmh = bus.speedMps * 3.6;
+  assert(
+    launchSpeedKmh > 1 && launchSpeedKmh < 18,
+    `Bus should launch smoothly instead of instant cruise snap, got ${launchSpeedKmh.toFixed(1)} km/h`
+  );
+
+  // Sample speeds along the entire leg until arrival at sB
+  let maxStraightKmh = 0;
+  let minCornerKmh = Infinity;
+  let sawCorner = false;
+  for (let i = 0; i < 400; i++) {
+    engine.advanceRealTime(0.1);
+    if (bus.dwellRemainingSec > 0 || bus.direction !== 1) break;
+    const kmh = bus.speedMps * 3.6;
+    const distFromOriginCorner = Math.hypot(bus.x, bus.y);
+    if (distFromOriginCorner > 75 && bus.distanceOnLeg > 50 && bus.distanceOnLeg < 210) {
+      maxStraightKmh = Math.max(maxStraightKmh, kmh);
+    }
+    if (distFromOriginCorner < 28) {
+      sawCorner = true;
+      minCornerKmh = Math.min(minCornerKmh, kmh);
+    }
+  }
+
+  assert(
+    maxStraightKmh >= 30,
+    `Bus should accelerate to realistic straight cruise (>=30 km/h), got ${maxStraightKmh.toFixed(1)} km/h`
+  );
+  assert(
+    sawCorner && minCornerKmh < maxStraightKmh * 0.72,
+    `Bus must noticeably slow down in 90-degree intersection (corner=${minCornerKmh.toFixed(1)} km/h vs straight=${maxStraightKmh.toFixed(1)} km/h)`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 45. Google Maps-Style In-Game Search (Streets, POIs, Transit Stops)
+// ---------------------------------------------------------------------------
+test('searchMapWorld finds and ranks streets, POIs, and transit stops with prefix priority and ё/е normalization', () => {
+  const tile = makeSyntheticCityTile();
+  tile.streetLabels.push(
+    { name: 'Тверская улица', roadClass: 'primary', x: 120, y: -40, angleRad: 0.25 },
+    { name: 'Улица Королёва', roadClass: 'secondary', x: -80, y: 110, angleRad: 1.57 }
+  );
+  tile.pois.push(
+    { id: 'poi_test_1', name: 'Тверской сквер', kind: 'park', x: 130, y: -25, weight: 2.0 },
+    { id: 'poi_test_2', name: 'Центральный вокзал', kind: 'station', x: 0, y: 0, weight: 3.5 }
+  );
+
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const pStop = projectPointToRoadGraph(ws.roadGraph, -140, 0, 60, false)!;
+  const stopRes = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pStop.edgeId,
+    distAlongEdge: pStop.distAlongEdge,
+    snapX: pStop.snapX,
+    snapY: pStop.snapY,
+    name: 'Тверская площадь',
+  });
+  assert(stopRes.ok && Boolean(stopRes.createdId), 'Mid-block stop builds cleanly');
+  if (stopRes.createdId && ws.stops[stopRes.createdId]) {
+    ws.stops[stopRes.createdId].name = 'Тверская площадь';
+  }
+
+  // Search "тверск" -> should find stop, street, and POI
+  const resTversk = searchMapWorld(ws, 'тверск');
+  assert(resTversk.length >= 3, `Expected >=3 results for "тверск", got ${resTversk.length}`);
+  const kinds = new Set(resTversk.map((r) => r.kind));
+  assert(
+    kinds.has('stop') && kinds.has('street') && kinds.has('poi'),
+    `Search should return stop, street, and poi results, got ${Array.from(kinds).join(',')}`
+  );
+
+  // ё/е normalization check: "королева" matches "Улица Королёва"
+  const resKorolev = searchMapWorld(ws, 'королева');
+  assert(
+    resKorolev.some((r) => r.kind === 'street' && r.name === 'Улица Королёва'),
+    'Search must normalize ё/е so "королева" matches "Улица Королёва"'
+  );
+
+  // Exact POI check: "вокзал" matches "Центральный вокзал"
+  const resStation = searchMapWorld(ws, 'вокзал');
+  assert(
+    resStation.length > 0 && resStation[0].kind === 'poi' && resStation[0].name === 'Центральный вокзал',
+    `Expected top result "Центральный вокзал", got ${resStation[0]?.name}`
   );
 });
 

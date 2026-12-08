@@ -96,6 +96,8 @@ export type GameCommand =
   | { type: 'UNLOCK_TILE'; companyId: string; tileKey: TileKey }
   | { type: 'TAKE_LOAN'; companyId: string; tierId: LoanTierId }
   | { type: 'REPAY_LOAN'; companyId: string; loanId: string }
+  | { type: 'BUILD_BUS_LANE'; companyId: string; lineId: string; edgeIds?: string[] }
+  | { type: 'CLAIM_CRISIS_GRANT'; companyId: string }
   | { type: 'SET_SPEED'; companyId: string; speed: SimSpeed };
 
 export interface CommandResult {

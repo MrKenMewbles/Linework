@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   STOP_CATCHMENT_RADIUS_M,
+  getTrafficTimeBucket,
   type ActiveCityEvent,
   type DemandCellAnalytics,
   type OverlayMapMode,
@@ -9,7 +10,11 @@ import {
   type TileKey,
   type UnlockableNeighborTile,
 } from '../core';
-import { buildOrganicOverlayHeatmap, type OverlayMeshHandle } from './builders/buildHeatmapOverlay';
+import {
+  buildOrganicOverlayHeatmap,
+  buildTrafficOverlayGroup,
+  type OverlayMeshHandle,
+} from './builders/buildHeatmapOverlay';
 
 interface NeighborRenderEntry {
   tileKey: TileKey;
@@ -97,22 +102,39 @@ export class WorldOverlaysLayer {
     mode: OverlayMapMode,
     roadGraph: RoadGraph | null,
     maxAnisotropy: number,
-    visible: boolean
+    visible: boolean,
+    simTimeSec = 27_000,
+    isMobile = false
   ): void {
-    let hash = 2166136261 >>> 0;
-    for (let i = 0; i < analytics.length; i++) {
-      const a = analytics[i];
-      const covCode =
-        a.coverageStatus === 'served' ? 2 : a.coverageStatus === 'unserved_stop' ? 1 : 0;
-      const v1 = Math.round(a.potentialScore * 10);
-      const v2 = Math.round(a.accessibilityPct * 2);
-      const v3 = Math.round(a.totalWeight * 10);
-      hash ^= (v1 & 0xffff) ^ ((covCode & 0x3) << 16) ^ ((v2 & 0x3ff) << 18);
-      hash = Math.imul(hash, 16777619) >>> 0;
-      hash ^= v3 & 0xffff;
-      hash = Math.imul(hash, 16777619) >>> 0;
+    let sig: string;
+    if (mode === 'traffic') {
+      let edgeCount = 0;
+      let busLaneCount = 0;
+      if (roadGraph) {
+        const edges = Object.values(roadGraph.edges);
+        edgeCount = edges.length;
+        for (const e of edges) {
+          if (e.busLane) busLaneCount += 1;
+        }
+      }
+      const bucket = getTrafficTimeBucket(simTimeSec);
+      sig = `traffic:${bucket}:${edgeCount}:${busLaneCount}`;
+    } else {
+      let hash = 2166136261 >>> 0;
+      for (let i = 0; i < analytics.length; i++) {
+        const a = analytics[i];
+        const covCode =
+          a.coverageStatus === 'served' ? 2 : a.coverageStatus === 'unserved_stop' ? 1 : 0;
+        const v1 = Math.round(a.potentialScore * 10);
+        const v2 = Math.round(a.accessibilityPct * 2);
+        const v3 = Math.round(a.totalWeight * 10);
+        hash ^= (v1 & 0xffff) ^ ((covCode & 0x3) << 16) ^ ((v2 & 0x3ff) << 18);
+        hash = Math.imul(hash, 16777619) >>> 0;
+        hash ^= v3 & 0xffff;
+        hash = Math.imul(hash, 16777619) >>> 0;
+      }
+      sig = `${mode}:${isMobile ? 'm' : 'd'}:${analytics.length}:${hash.toString(16)}`;
     }
-    const sig = `${mode}:${analytics.length}:${hash.toString(16)}`;
     if (sig === this.lastOverlaySignature) return;
     this.lastOverlaySignature = sig;
 
@@ -121,9 +143,21 @@ export class WorldOverlaysLayer {
       this.heatmapHandle.dispose();
       this.heatmapHandle = null;
     }
-    if (analytics.length === 0 || mode === 'none') return;
+    if (mode === 'none') return;
 
-    this.heatmapHandle = buildOrganicOverlayHeatmap(analytics, mode, roadGraph, maxAnisotropy);
+    if (mode === 'traffic') {
+      if (!roadGraph) return;
+      this.heatmapHandle = buildTrafficOverlayGroup(roadGraph, simTimeSec);
+    } else {
+      if (analytics.length === 0) return;
+      this.heatmapHandle = buildOrganicOverlayHeatmap(
+        analytics,
+        mode,
+        roadGraph,
+        maxAnisotropy,
+        isMobile
+      );
+    }
     this.heatmapRoot.add(this.heatmapHandle.group);
     this.heatmapRoot.visible = visible;
   }

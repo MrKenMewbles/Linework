@@ -3,12 +3,14 @@ import {
   CoreEngine,
   HttpMvtTileProvider,
   parseTileKey,
+  searchMapWorld,
   type BusModelId,
   type CityConfig,
   type GameCommand,
   type GameHudSnapshot,
   type LineDetailedAnalytics,
   type LoanTierId,
+  type MapSearchResult,
   type OverlayMapMode,
   type SerializedSaveData,
   type SimSpeed,
@@ -151,8 +153,9 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       sceneRef.current?.setOverlayMode('none');
     } else if (transportRef.current) {
       lastOverlayRefreshMsRef.current = performance.now();
-      const analytics = transportRef.current.getOverlayAnalytics();
-      sceneRef.current?.setOverlayMode(next, analytics);
+      const ws = transportRef.current.getWorldState();
+      const analytics = next === 'traffic' ? [] : transportRef.current.getOverlayAnalytics();
+      sceneRef.current?.setOverlayMode(next, analytics, ws.simTimeSec);
     }
   }, []);
 
@@ -545,7 +548,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     const unsubEv = transport.subscribeVisualEvents((events) => {
       scene.pushVisualEvents(events);
       for (const ev of events) {
-        if (ev.kind === 'milestone' || ev.kind === 'tile_unlocked') {
+        if (ev.kind === 'milestone' || ev.kind === 'tile_unlocked' || ev.kind === 'contract') {
           soundRef.current?.playRouteConnected();
           pushToast(ev.text, 'success');
         } else if (ev.kind === 'city_event') {
@@ -884,6 +887,25 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     },
     toggleHeadwayHold: (lineId: string) =>
       void sendCommand({ type: 'TOGGLE_HEADWAY_HOLD', lineId }),
+    buildBusLane: (lineId: string) => {
+      void sendCommand({ type: 'BUILD_BUS_LANE', lineId }).then((res) => {
+        if (res.ok) {
+          soundRef.current?.playRouteConnected();
+          pushToast('Выделенная полоса построена (-80% задержек в пробках)', 'success');
+          if (lineStatsLineRef.current === lineId && transportRef.current) {
+            setLineAnalytics(transportRef.current.getLineAnalytics(lineId));
+          }
+        }
+      });
+    },
+    claimCrisisGrant: () => {
+      void sendCommand({ type: 'CLAIM_CRISIS_GRANT' }).then((res) => {
+        if (res.ok) {
+          soundRef.current?.playRouteConnected();
+          pushToast('Муниципальный антикризисный грант +€2 500 зачислен!', 'success');
+        }
+      });
+    },
     deleteLine: (lineId: string) => void sendCommand({ type: 'DELETE_LINE', lineId }),
     removeStop: (stopId: string) => {
       void sendCommand({ type: 'REMOVE_STOP', stopId }).then((res) => {
@@ -927,6 +949,21 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       setFollowBusState(false);
       sceneRef.current?.setFollowBus(false);
       sceneRef.current?.focusPoint(x, y, dist);
+    },
+    searchMap: (query: string): MapSearchResult[] => {
+      const transport = transportRef.current;
+      if (!transport) return [];
+      return searchMapWorld(transport.getWorldState(), query, 10);
+    },
+    focusSearchResult: (result: MapSearchResult) => {
+      setFollowBusState(false);
+      sceneRef.current?.setFollowBus(false);
+      const targetDist = result.kind === 'street' ? 290 : 210;
+      sceneRef.current?.focusPoint(result.x, result.y, targetDist);
+      sceneRef.current?.showSearchPin(result.x, result.y);
+      if (result.kind === 'stop' && result.stopId) {
+        selectStop(result.stopId);
+      }
     },
     returnToMenu: () => {
       teardownSession();

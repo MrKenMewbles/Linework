@@ -1,9 +1,11 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Check } from 'lucide-react';
 import {
+  BUS_MODELS,
   LOAN_OFFERS,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
+  STOP_DAILY_UPKEEP_CENTS,
   computeFareDemandFactor,
   computeLedgerOperatingSurplusCents,
   type GameHudSnapshot,
@@ -21,6 +23,16 @@ interface FinancePanelProps {
   onRepayLoan: (loanId: string) => void;
 }
 
+const DAY1_START_SEC = 7.5 * 3600; // 07:30 start of Day 1
+
+function formatElapsedDuration(elapsedSec: number): string {
+  const totalMin = Math.max(0, Math.floor(elapsedSec / 60));
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h === 0) return `${m} мин`;
+  return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
+}
+
 export const FinancePanel: React.FC<FinancePanelProps> = ({
   snapshot,
   globalFareDraft,
@@ -29,62 +41,131 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
   onTakeLoan,
   onRepayLoan,
 }) => {
-  const todayNetCents = computeLedgerOperatingSurplusCents(snapshot.todayLedger);
+  const [viewMode, setViewMode] = useState<'today' | 'yesterday'>('today');
+  const lastCompletedLedger =
+    snapshot.ledgerHistory.length > 0
+      ? snapshot.ledgerHistory[snapshot.ledgerHistory.length - 1]
+      : null;
+
+  const showingYesterday = viewMode === 'yesterday' && lastCompletedLedger !== null;
+  const activeLedger = showingYesterday ? lastCompletedLedger : snapshot.todayLedger;
+  const ledgerNetCents = computeLedgerOperatingSurplusCents(activeLedger);
+
+  // Full 24h fixed upkeep rates for the player's current fleet & stops
+  let dailyFleetUpkeepCents = 0;
+  let myBusCount = 0;
+  for (const b of snapshot.buses) {
+    if (b.companyId !== snapshot.companyId) continue;
+    myBusCount += 1;
+    dailyFleetUpkeepCents += BUS_MODELS[b.modelId]?.dailyUpkeepCents ?? 0;
+  }
+  let myStopCount = 0;
+  for (const s of snapshot.stops) {
+    if (s.companyId === snapshot.companyId) myStopCount += 1;
+  }
+  const dailyStopsUpkeepCents = myStopCount * STOP_DAILY_UPKEEP_CENTS;
+
+  // Elapsed simulated time in the current day (Day 1 begins at 07:30)
+  const daySec = ((snapshot.simTimeSec % 86400) + 86400) % 86400;
+  const elapsedTodaySec =
+    snapshot.day === 1 ? Math.max(0, daySec - DAY1_START_SEC) : daySec;
+  const elapsedPct = Math.min(100, Math.round((elapsedTodaySec / 86400) * 100));
 
   return (
     <>
       {/* Clear Itemized Daily Report */}
       <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-800 space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="font-semibold text-white flex items-center gap-1">
-            Отчёт за день {snapshot.day}
-            <InfoTip
-              align="left"
-              text="Все доходы и операционные расходы компании за текущие игровые сутки (без учёта разовой покупки машин и остановок)."
-            />
-          </span>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <span className="font-semibold text-white flex items-center gap-1">
+              {showingYesterday
+                ? `Итог за день ${activeLedger.day}`
+                : `День ${snapshot.day} · на ${snapshot.timeOfDayLabel}`}
+              <InfoTip
+                align="left"
+                text="Фиксированное обслуживание транспорта и остановок списывается плавно в течение всех 24 игровых часов, а не разово в полночь. Поэтому утром первого дня начислена лишь небольшая доля от суточной ставки."
+              />
+            </span>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              {showingYesterday
+                ? 'Полные завершённые сутки (24 ч)'
+                : `Накоплено за ${formatElapsedDuration(elapsedTodaySec)} (${elapsedPct}% суток)`}
+            </div>
+          </div>
           <span
-            className={`font-mono tabular-nums font-bold ${
-              todayNetCents >= 0 ? 'text-emerald-400' : 'text-rose-400'
+            className={`font-mono tabular-nums font-bold shrink-0 ${
+              ledgerNetCents >= 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
-            {fmtEuro(todayNetCents, true)}
+            {fmtEuro(ledgerNetCents, true)}
           </span>
         </div>
 
-        <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-slate-300">
+        {lastCompletedLedger && (
+          <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-slate-950/80 border border-slate-800/80 text-[11px]">
+            <button
+              onClick={() => setViewMode('today')}
+              className={`py-1 rounded-md font-medium transition cursor-pointer ${
+                !showingYesterday
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Сегодня (Д{snapshot.day})
+            </button>
+            <button
+              onClick={() => setViewMode('yesterday')}
+              className={`py-1 rounded-md font-medium transition cursor-pointer ${
+                showingYesterday
+                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Вчера (Д{lastCompletedLedger.day})
+            </button>
+          </div>
+        )}
+
+        <div className="space-y-1.5 pt-1.5 border-t border-slate-800/80 text-slate-300">
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1">
-              Выручка с билетов ({snapshot.todayLedger.passengersCarried} пас.)
+              Выручка с билетов ({activeLedger.passengersCarried} пас.)
               <InfoTip
                 align="left"
-                text="Деньги, которые пассажиры заплатили при посадке на ваши маршруты сегодня."
+                text="Деньги, которые пассажиры заплатили при посадке на ваши маршруты."
               />
             </span>
             <span className="font-mono tabular-nums text-emerald-400">
-              {fmtEuroExact(snapshot.todayLedger.fareRevenueCents, true)}
+              {fmtEuroExact(activeLedger.fareRevenueCents, true)}
             </span>
           </div>
 
-          {snapshot.todayLedger.eventBonusCents > 0 && (
+          {activeLedger.eventBonusCents > 0 && (
             <div className="flex items-center justify-between gap-2">
-              <span>Бонусы городских событий</span>
+              <span>Бонусы и контракты</span>
               <span className="font-mono tabular-nums text-emerald-400">
-                {fmtEuroExact(snapshot.todayLedger.eventBonusCents, true)}
+                {fmtEuroExact(activeLedger.eventBonusCents, true)}
               </span>
             </div>
           )}
 
           <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1">
-              Обслуживание транспорта
-              <InfoTip
-                align="left"
-                text="Ежедневный техосмотр, зарплата водителей и амортизация всего автопарка."
-              />
-            </span>
-            <span className="font-mono tabular-nums text-rose-300">
-              -{fmtEuroExact(snapshot.todayLedger.busUpkeepCents)}
+            <div className="min-w-0">
+              <span className="flex items-center gap-1">
+                Обслуживание ({myBusCount} ед.)
+                <InfoTip
+                  align="left"
+                  text="Ежедневный техосмотр, зарплата водителей и амортизация автопарка. Списывается равномерно по минутам в течение 24 часов."
+                />
+              </span>
+              {!showingYesterday && dailyFleetUpkeepCents > 0 && (
+                <div className="text-[10px] text-slate-500 font-mono tabular-nums">
+                  ставка {fmtEuro(dailyFleetUpkeepCents)}/сут
+                </div>
+              )}
+            </div>
+            <span className="font-mono tabular-nums text-rose-300 shrink-0">
+              -{fmtEuroExact(activeLedger.busUpkeepCents)}
             </span>
           </div>
 
@@ -96,21 +177,28 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
                 text="Расход дизеля или электричества пропорционально пройденным километрам."
               />
             </span>
-            <span className="font-mono tabular-nums text-rose-300">
-              -{fmtEuroExact(snapshot.todayLedger.busFuelCents)}
+            <span className="font-mono tabular-nums text-rose-300 shrink-0">
+              -{fmtEuroExact(activeLedger.busFuelCents)}
             </span>
           </div>
 
           <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1">
-              Содержание остановок
-              <InfoTip
-                align="left"
-                text="Уборка, освещение и обслуживание всех построенных остановок и станций."
-              />
-            </span>
-            <span className="font-mono tabular-nums text-rose-300">
-              -{fmtEuroExact(snapshot.todayLedger.stopUpkeepCents)}
+            <div className="min-w-0">
+              <span className="flex items-center gap-1">
+                Содержание остановок ({myStopCount})
+                <InfoTip
+                  align="left"
+                  text="Уборка, освещение и обслуживание всех построенных остановок и станций (€12/сут за каждую)."
+                />
+              </span>
+              {!showingYesterday && dailyStopsUpkeepCents > 0 && (
+                <div className="text-[10px] text-slate-500 font-mono tabular-nums">
+                  ставка {fmtEuro(dailyStopsUpkeepCents)}/сут
+                </div>
+              )}
+            </div>
+            <span className="font-mono tabular-nums text-rose-300 shrink-0">
+              -{fmtEuroExact(activeLedger.stopUpkeepCents)}
             </span>
           </div>
 
@@ -119,14 +207,34 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
               Проценты по кредитам
               <InfoTip
                 align="left"
-                text="Ежедневные проценты банку по активным займам."
+                text="Ежедневные проценты банку по активным займам (списываются в конце суток)."
               />
             </span>
-            <span className="font-mono tabular-nums text-rose-300">
-              -{fmtEuroExact(snapshot.todayLedger.loanInterestCents)}
+            <span className="font-mono tabular-nums text-rose-300 shrink-0">
+              -{fmtEuroExact(activeLedger.loanInterestCents)}
             </span>
           </div>
         </div>
+
+        {/* Full-day projected run-rate summary */}
+        {!showingYesterday && (
+          <div className="flex items-center justify-between pt-2 border-t border-slate-800/90 text-[11px]">
+            <span className="text-slate-400 flex items-center gap-1">
+              Прогноз за полные сутки
+              <InfoTip
+                align="left"
+                text="Оценка суточного баланса с учётом полных суточных ставок обслуживания и текущего пассажиропотока."
+              />
+            </span>
+            <span
+              className={`font-mono tabular-nums font-semibold ${
+                snapshot.operatingSurplusCents >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {fmtEuro(snapshot.operatingSurplusCents, true)}/сут
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Global Ticket Tariff */}

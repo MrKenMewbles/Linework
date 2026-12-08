@@ -30,6 +30,7 @@ import {
 import { createEmptyLedger, FinanceManager } from '../economy/finance';
 import { processDailyLoanPayments } from '../economy/loans';
 import { evaluateCompanyMilestones } from '../economy/progression';
+import { ensureActiveContracts, evaluateCompanyContracts } from '../economy/contracts';
 import {
   assignDemandCellsToStops,
   buildDemandCells,
@@ -44,6 +45,7 @@ import { stepPassengers } from './passengers';
 import { stepBuses } from './buses';
 import { stepCityEvents } from './events';
 import { SeededRng } from './prng';
+import { computeRoadGraphTrafficLoads } from './traffic';
 import {
   computeLineDetailedAnalytics,
   computeStopCatchmentStats,
@@ -58,6 +60,7 @@ import {
 import { handleBuildStop, handleRemoveStop } from './handlers/stopCommands';
 import {
   handleAppendStopToLine,
+  handleBuildBusLane,
   handleBuildPlannedLine,
   handleCreateLine,
   handleDeleteLine,
@@ -71,6 +74,7 @@ import {
 import {
   handleAssignBus,
   handleBuyBus,
+  handleClaimCrisisGrant,
   handleRepayLoan,
   handleSellBus,
   handleSetSpeed,
@@ -123,6 +127,7 @@ export class CoreEngine {
 
     const roadGraph = buildStitchedRoadGraph(initialTiles);
     const demandCells = buildDemandCells(initialTiles);
+    computeRoadGraphTrafficLoads(roadGraph, demandCells);
 
     const company: CompanyState = {
       id: playerCompanyId,
@@ -135,6 +140,10 @@ export class CoreEngine {
       todayLedger: createEmptyLedger(1),
       linePerformance: {},
       completedMilestones: [],
+      contracts: [],
+      completedContractCount: 0,
+      contractBonusStars: 0,
+      crisisGrantUsed: false,
       starRating: 1,
       satisfaction: 84,
       totalPassengersCarried: 0,
@@ -165,6 +174,7 @@ export class CoreEngine {
     if (bootstrapStarterNetwork) {
       bootstrapStarterLine(this.state, this.router, playerCompanyId, this.nextId);
     }
+    ensureActiveContracts(this.state, company, this.rng, this.nextId);
   }
 
   addCompany(
@@ -192,6 +202,10 @@ export class CoreEngine {
       todayLedger: createEmptyLedger(this.state.day),
       linePerformance: {},
       completedMilestones: [],
+      contracts: [],
+      completedContractCount: 0,
+      contractBonusStars: 0,
+      crisisGrantUsed: false,
       starRating: 1,
       satisfaction: 84,
       totalPassengersCarried: 0,
@@ -204,6 +218,7 @@ export class CoreEngine {
     if (bootstrapStarter) {
       bootstrapStarterLine(this.state, this.router, companyId, this.nextId);
     }
+    ensureActiveContracts(this.state, company, this.rng, this.nextId);
     return company;
   }
 
@@ -290,9 +305,29 @@ export class CoreEngine {
       }
     }
 
+    // Remember existing dedicated bus lane midpoints so tile expansion preserves player upgrades
+    const existingBusLaneMids: Array<{ x: number; y: number }> = [];
+    for (const edge of Object.values(this.state.roadGraph.edges)) {
+      if (edge.busLane && edge.points.length >= 2) {
+        const mid = edge.points[Math.floor(edge.points.length / 2)];
+        existingBusLaneMids.push({ x: mid.x, y: mid.y });
+      }
+    }
+
     const allTiles = Object.values(this.state.tiles);
     this.state.roadGraph = buildStitchedRoadGraph(allTiles);
     this.state.demandCells = buildDemandCells(allTiles);
+    computeRoadGraphTrafficLoads(this.state.roadGraph, this.state.demandCells);
+
+    if (existingBusLaneMids.length > 0) {
+      for (const edge of Object.values(this.state.roadGraph.edges)) {
+        if (edge.roadClass === 'tram' || edge.points.length < 2) continue;
+        const mid = edge.points[Math.floor(edge.points.length / 2)];
+        if (existingBusLaneMids.some((m) => Math.hypot(m.x - mid.x, m.y - mid.y) <= 8)) {
+          edge.busLane = true;
+        }
+      }
+    }
 
     for (const stop of Object.values(this.state.stops)) {
       if (!this.state.roadGraph.nodes[stop.roadNodeId]) {
@@ -410,6 +445,10 @@ export class CoreEngine {
         return handleTakeLoan(ctx, company, cmd);
       case 'REPAY_LOAN':
         return handleRepayLoan(ctx, company, cmd);
+      case 'BUILD_BUS_LANE':
+        return handleBuildBusLane(ctx, company, cmd);
+      case 'CLAIM_CRISIS_GRANT':
+        return handleClaimCrisisGrant(ctx, company);
       default:
         return { ok: false, reason: 'Неизвестная команда' };
     }
@@ -498,6 +537,17 @@ export class CoreEngine {
             text: `Достижение: ${m.title} (+1★)`,
             color: '#10b981',
           });
+        }
+        const contractEvents = evaluateCompanyContracts(
+          this.state,
+          company,
+          this.router,
+          this.finance,
+          this.rng,
+          this.nextId
+        );
+        for (const ev of contractEvents) {
+          this.emitVisualEvent(ev);
         }
       }
     }

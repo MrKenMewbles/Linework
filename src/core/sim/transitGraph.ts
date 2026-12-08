@@ -4,6 +4,7 @@ import {
   DEFAULT_FARE_CENTS,
   type WorldState,
 } from '../state';
+import { evaluateLegTraffic, getTrafficTimeBucket } from './traffic';
 
 export const MAX_TRANSFER_WALK_METERS = 150;
 const WALK_SPEED_MPS = 1.35;
@@ -113,6 +114,7 @@ export class TransitRouter {
   private dirty = true;
   private version = 1;
   private lastAllowInterCompanyTransfers: boolean | null = null;
+  private lastTrafficBucket: number | null = null;
   private edgesByStop = new Map<string, TransitGraphEdge[]>();
   /** 1-to-all shortest-path trees cached per (originStopId, allowInitialWalk, restrictCompanyId) */
   private treeCache = new Map<string, Map<string, TransitRouteDecision[]>>();
@@ -161,29 +163,57 @@ export class TransitRouter {
         1.8,
         (fleet.speedSumMps / fleet.count) * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
       );
-      const cycleLength = Math.max(
-        250,
-        line.isLoop ? line.totalLengthMeters : line.totalLengthMeters * 2
-      );
-      const cycleSimSec = cycleLength / effectiveSpeedMps + line.stopIds.length * 10;
+
+      // Compute traffic-adjusted ride seconds for every leg so rush hour slows mixed-traffic buses
+      // while trams and dedicated bus lanes keep fast travel times & headways
+      const outLegRideSecs = line.legs.map((leg) => {
+        const { speedMultiplier } = evaluateLegTraffic(
+          state.roadGraph,
+          leg,
+          line.mode,
+          state.simTimeSec
+        );
+        return leg.lengthMeters / Math.max(1.2, effectiveSpeedMps * speedMultiplier);
+      });
+      const retLegRideSecs =
+        !line.isLoop && line.returnLegs.length > 0
+          ? line.returnLegs.map((leg) => {
+              const { speedMultiplier } = evaluateLegTraffic(
+                state.roadGraph,
+                leg,
+                line.mode,
+                state.simTimeSec
+              );
+              return leg.lengthMeters / Math.max(1.2, effectiveSpeedMps * speedMultiplier);
+            })
+          : [];
+
+      let cycleRideSec = outLegRideSecs.reduce((acc, v) => acc + v, 0);
+      if (!line.isLoop) {
+        cycleRideSec +=
+          retLegRideSecs.length > 0
+            ? retLegRideSecs.reduce((acc, v) => acc + v, 0)
+            : cycleRideSec;
+      }
+      const cycleSimSec = Math.max(90, cycleRideSec) + line.stopIds.length * 10;
       const estHeadwaySec = Math.max(90, Math.min(2400, cycleSimSec / fleet.count));
       const pureWaitSec = estHeadwaySec * 0.45;
       // Symmetric fare utility for line-vs-line competition (excluded from pure totalTravelTimeSec)
       const fareUtilitySec = (line.fareCents - DEFAULT_FARE_CENTS) * 0.85;
 
       // Direct ride edge from stop A to any downstream stop B on the same line
-      const addChain = (legs: typeof line.legs, wrapAround: boolean) => {
+      const addChain = (legs: typeof line.legs, legRideSecs: number[], wrapAround: boolean) => {
         const n = legs.length;
         for (let i = 0; i < n; i++) {
-          let accDist = 0;
+          let accRideSec = 0;
           const fromStopId = legs[i].fromStopId;
           const maxSteps = wrapAround ? n : n - i;
           for (let step = 0; step < maxSteps; step++) {
             const j = (i + step) % n;
-            accDist += legs[j].lengthMeters;
+            accRideSec += legRideSecs[j];
             const toStopId = legs[j].toStopId;
             if (toStopId === fromStopId) break;
-            const rideSec = accDist / effectiveSpeedMps + step * 10;
+            const rideSec = accRideSec + step * 10;
             const pureTimeSec = Math.max(25, pureWaitSec + rideSec);
             const weightSec = Math.max(25, pureTimeSec + fareUtilitySec);
             addEdge(fromStopId, {
@@ -198,9 +228,9 @@ export class TransitRouter {
         }
       };
 
-      addChain(line.legs, line.isLoop);
+      addChain(line.legs, outLegRideSecs, line.isLoop);
       if (!line.isLoop && line.returnLegs.length > 0) {
-        addChain(line.returnLegs, false);
+        addChain(line.returnLegs, retLegRideSecs, false);
       }
     }
 
@@ -237,6 +267,7 @@ export class TransitRouter {
 
     this.dirty = false;
     this.lastAllowInterCompanyTransfers = state.allowInterCompanyTransfers;
+    this.lastTrafficBucket = getTrafficTimeBucket(state.simTimeSec);
   }
 
   private computeTree(
@@ -454,8 +485,17 @@ export class TransitRouter {
     restrictCompanyId?: string
   ): TransitRouteDecision[] {
     if (originStopId === destinationStopId) return [];
-    if (this.dirty || this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers) {
-      if (!this.dirty && this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers) {
+    const trafficBucket = getTrafficTimeBucket(state.simTimeSec);
+    if (
+      this.dirty ||
+      this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers ||
+      this.lastTrafficBucket !== trafficBucket
+    ) {
+      if (
+        !this.dirty &&
+        (this.lastAllowInterCompanyTransfers !== state.allowInterCompanyTransfers ||
+          this.lastTrafficBucket !== trafficBucket)
+      ) {
         this.version += 1;
       }
       this.rebuild(state);

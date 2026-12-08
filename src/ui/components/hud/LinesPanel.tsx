@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   Repeat,
+  ShieldCheck,
   ShoppingBag,
   Trash2,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ import { InfoTip, ModeGlyph } from '../InfoTip';
 import { LineEditorPanel } from '../LineEditorPanel';
 
 interface LinesPanelProps {
+  cashCents: number;
   myLines: GameHudSnapshot['lines'];
   competitorLines: GameHudSnapshot['lines'];
   selectedLine: GameHudSnapshot['lines'][number] | null;
@@ -51,11 +53,13 @@ interface LinesPanelProps {
   onOpenLineStats: (lineId: string) => void;
   onSetLineLoadMap: (lineId: string) => void;
   onToggleHeadwayHold: (lineId: string) => void;
+  onBuildBusLane: (lineId: string) => void;
   onDeleteLine: (lineId: string) => void;
   onOpenShop: () => void;
 }
 
 export const LinesPanel: React.FC<LinesPanelProps> = ({
+  cashCents,
   myLines,
   competitorLines,
   selectedLine,
@@ -79,6 +83,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   onOpenLineStats,
   onSetLineLoadMap,
   onToggleHeadwayHold,
+  onBuildBusLane,
   onDeleteLine,
   onOpenShop,
 }) => {
@@ -167,6 +172,12 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                         <>
                           Загр. {line.performance.avgOccupancyPct}% ·{' '}
                           {line.performance.todayBoardings} пас/д
+                          {line.avgTrafficDelayMin !== undefined && line.avgTrafficDelayMin >= 0.3 && (
+                            <span className="text-amber-300">
+                              {' '}
+                              · +{line.avgTrafficDelayMin.toFixed(1)}м пробки
+                            </span>
+                          )}
                         </>
                       )}
                     </div>
@@ -418,9 +429,26 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
               </button>
             </div>
 
-            {/* Own-line editing & deletion controls */}
+            {/* Own-line editing, bus lane & deletion controls */}
             {isSelectedLineMine && (
               <>
+                {selectedLine.mode !== 'tram' && (selectedLine.busLaneCostCents ?? 0) > 0 && (
+                  <button
+                    onClick={() => onBuildBusLane(selectedLine.id)}
+                    disabled={cashCents < (selectedLine.busLaneCostCents ?? 0)}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:bg-slate-900 disabled:text-slate-500 border border-emerald-500/50 disabled:border-slate-800 text-emerald-200 text-xs font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed"
+                    title="Построить выделенную полосу по маршруту (-80% задержек в пробках)"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      Выделенка (-80% пробок)
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      {fmtEuro(selectedLine.busLaneCostCents ?? 0)}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   onClick={() => onOpenLineEditor(selectedLine.id, null)}
                   className="w-full flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/60 text-sky-200 text-xs font-semibold transition-colors cursor-pointer"

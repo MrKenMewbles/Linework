@@ -1,6 +1,7 @@
 import type { CommandResult, GameCommand, StopKind } from '../../commands';
 import {
   STOP_BUILD_COST_CENTS,
+  STOP_REFUND_RATIO,
   TRAM_STOP_BUILD_COST_CENTS,
   type CompanyState,
   type StopState,
@@ -221,10 +222,16 @@ export function handleRemoveStop(
   company: CompanyState,
   cmd: Extract<GameCommand, { type: 'REMOVE_STOP' }>
 ): CommandResult {
-  const { state, router } = ctx;
+  const { state, finance, router } = ctx;
   const stop = state.stops[cmd.stopId];
   if (!stop || stop.companyId !== company.id) {
     return { ok: false, reason: 'Можно сносить только свои остановки' };
+  }
+  const buildCost =
+    stop.stopKind === 'tram' ? TRAM_STOP_BUILD_COST_CENTS : STOP_BUILD_COST_CENTS;
+  const refund = Math.round(buildCost * STOP_REFUND_RATIO);
+  if (refund > 0) {
+    finance.recordTransaction(company, 'busSale', refund);
   }
   if (stop.pairedStopId && state.stops[stop.pairedStopId]) {
     state.stops[stop.pairedStopId].pairedStopId = undefined;

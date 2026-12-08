@@ -10,7 +10,12 @@ import { buildTilePoiIconsGroup } from './buildPoiIcons';
 export interface TileSceneHandle {
   tileKey: string;
   group: THREE.Group;
-  updateLOD: (cameraDistance: number, focusX?: number, focusZ?: number) => void;
+  updateLOD: (
+    cameraDistance: number,
+    focusX?: number,
+    focusZ?: number,
+    cameraYaw?: number
+  ) => void;
   dispose: () => void;
 }
 
@@ -19,12 +24,13 @@ export interface TileSceneHandle {
  * - Baked 512x512 CanvasTexture landcover (Y=0.00, 1 draw call)
  * - Batched roads + tram rails + junction caps + bridges + tunnels
  * - Windowless 3D architectural buildings with courtyard holes (<=8 draw calls)
- * - Real OSM street name labels & POI icon badges with zoom LOD
+ * - Real OSM road-aligned street names & POI icon badges with zoom LOD
  */
 export function buildTileGroup(
   tile: NormalizedTileData,
   materials: SceneMaterialLibrary,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isMobile = false
 ): TileSceneHandle {
   const group = new THREE.Group();
   group.name = `tile_${tile.tileKey}`;
@@ -32,8 +38,8 @@ export function buildTileGroup(
   const landcover = buildTileLandcoverMesh(tile, maxAnisotropy);
   const roads = buildTileRoadsGroup(tile, materials);
   const buildings = buildTileBuildingsGroup(tile.buildings, materials);
-  const streetLabels = buildTileStreetLabelsGroup(tile, maxAnisotropy);
-  const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy);
+  const streetLabels = buildTileStreetLabelsGroup(tile, maxAnisotropy, isMobile);
+  const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy, isMobile);
 
   group.add(landcover.mesh);
   group.add(roads.group);
@@ -44,8 +50,8 @@ export function buildTileGroup(
   return {
     tileKey: tile.tileKey,
     group,
-    updateLOD: (cameraDistance: number, focusX = 0, focusZ = 0) => {
-      streetLabels.updateForCameraDistance(cameraDistance);
+    updateLOD: (cameraDistance: number, focusX = 0, focusZ = 0, cameraYaw = -0.32) => {
+      streetLabels.updateForCameraDistance(cameraDistance, cameraYaw);
       poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ);
     },
     dispose: () => {

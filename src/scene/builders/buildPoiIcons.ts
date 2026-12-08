@@ -1005,7 +1005,8 @@ function buildCategoryClusters(
  */
 export function buildTilePoiIconsGroup(
   tile: NormalizedTileData,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isMobile = false
 ): {
   group: THREE.Group;
   updateForCameraDistance: (dist: number, focusX?: number, focusZ?: number) => void;
@@ -1176,7 +1177,7 @@ export function buildTilePoiIconsGroup(
   const tileCenterX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const tileCenterY = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
 
-  const MAX_ACTIVE_DETAIL_PER_TILE = 20;
+  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 8 : 20;
   let activeDetailCount = 0;
 
   const evictDetailTexture = (e: IndividualPoiEntry) => {

@@ -21,6 +21,7 @@ import {
 import { createEmptyLinePerformance } from '../../economy/finance';
 import { assignDemandCellsToStops, computeBlueprintForecast } from '../demand';
 import { STOP_MAX_QUEUE } from '../passengers';
+import { computeLineBusLaneUpgrade } from '../traffic';
 import {
   applyTramRailCapexOrRollback,
   createStopWithOptionalPair,
@@ -831,5 +832,42 @@ export function handleDeleteLine(
   delete company.linePerformance[cmd.lineId];
   router.invalidate();
   pruneOrRerouteWaitingPassengers(state, router, cmd.lineId, undefined);
+  return { ok: true };
+}
+
+export function handleBuildBusLane(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'BUILD_BUS_LANE' }>
+): CommandResult {
+  const { state, finance, router } = ctx;
+  const line = state.lines[cmd.lineId];
+  if (!line || line.companyId !== company.id) {
+    return { ok: false, reason: 'Линия не найдена' };
+  }
+  if (line.mode === 'tram') {
+    return { ok: false, reason: 'Трамвай уже не зависит от автомобильных пробок' };
+  }
+  if (line.legs.length === 0) {
+    return { ok: false, reason: 'У линии нет готовых перегонов' };
+  }
+
+  const upgrade = computeLineBusLaneUpgrade(state.roadGraph, line, cmd.edgeIds);
+  if (upgrade.edgeIds.length === 0 || upgrade.costCents <= 0) {
+    return { ok: false, reason: 'Вся трасса этой линии уже оборудована выделенной полосой' };
+  }
+  if (company.cashCents < upgrade.costCents) {
+    return {
+      ok: false,
+      reason: `Недостаточно средств (нужно €${Math.round(upgrade.costCents / 100)})`,
+    };
+  }
+
+  finance.recordTransaction(company, 'capexStop', upgrade.costCents, line.id);
+  for (const eid of upgrade.edgeIds) {
+    const edge = state.roadGraph.edges[eid];
+    if (edge) edge.busLane = true;
+  }
+  router.invalidate();
   return { ok: true };
 }

@@ -76,9 +76,9 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   onRemoveStop,
 }) => {
   return (
-    <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 max-w-[calc(100vw-140px)]">
+    <div className="absolute bottom-[74px] md:bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 w-[calc(100vw-20px)] md:w-auto max-w-[calc(100vw-20px)] md:max-w-[calc(100vw-140px)]">
       {hoverHint && (
-        <div className="px-3 py-1 rounded-lg bg-[#0D1628]/95 border border-sky-500/50 text-xs text-sky-200 shadow-md whitespace-nowrap">
+        <div className="hidden md:block px-3 py-1 rounded-lg bg-[#0D1628]/95 border border-sky-500/50 text-xs text-sky-200 shadow-md whitespace-nowrap">
           {hoverHint}
         </div>
       )}
@@ -483,12 +483,12 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
           </span>
           <button
             onClick={() => onOpenStopStats(selectedStop.id)}
-            title="Подробная статистика остановки"
-            aria-label="Статистика остановки"
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-sky-400/70 text-sky-200 font-medium cursor-pointer"
+            title="Подробная статистика остановки и выбор транспорта"
+            aria-label="Подробнее об остановке"
+            className="flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/70 text-sky-200 font-semibold cursor-pointer"
           >
-            <BarChart3 className="w-3.5 h-3.5 text-sky-400" />
-            Статистика
+            <BarChart3 className="w-3.5 h-3.5 text-sky-300" />
+            <span>Подробнее</span>
           </button>
           {!isSelectedStopMine && selectedStop.ownerCompanyName && (
             <span className="text-[11px] text-slate-400">· {selectedStop.ownerCompanyName}</span>
@@ -496,16 +496,16 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
           {isSelectedStopMine && (
             <button
               onClick={() => onRemoveStop(selectedStop.id)}
-              title="Снести остановку"
+              title="Снести остановку (возврат 50%)"
               aria-label="Снести остановку"
-              className="p-1.5 rounded-lg bg-rose-950/75 hover:bg-rose-900 border border-rose-800/60 text-rose-300 cursor-pointer"
+              className="p-2 rounded-lg bg-rose-950/75 hover:bg-rose-900 border border-rose-800/60 text-rose-300 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
           )}
           <button
             onClick={() => selectStop(null)}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
             aria-label="Закрыть"
           >
             <X className="w-4 h-4" />

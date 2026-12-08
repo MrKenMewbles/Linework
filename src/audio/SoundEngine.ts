@@ -5,6 +5,36 @@
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private unlocked = false;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      const unlock = () => {
+        if (this.unlocked) return;
+        const ctx = this.ensureContext();
+        if (ctx) {
+          if (ctx.state === 'suspended') {
+            void ctx.resume();
+          }
+          // Play a 1-sample silent buffer to satisfy iOS Safari WebKit audio unlock policy
+          try {
+            const buf = ctx.createBuffer(1, 1, 22050);
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(ctx.destination);
+            src.start(0);
+          } catch {
+            // Ignore if browser blocks before gesture completes
+          }
+          this.unlocked = true;
+          window.removeEventListener('pointerdown', unlock, true);
+          window.removeEventListener('touchstart', unlock, true);
+        }
+      };
+      window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
+      window.addEventListener('touchstart', unlock, { capture: true, passive: true });
+    }
+  }
 
   isMuted(): boolean {
     return this.muted;

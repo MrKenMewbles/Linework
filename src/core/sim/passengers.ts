@@ -163,7 +163,7 @@ function recomputePassengerFlows(
     }
   }
 
-  const rateScale = 0.00064 * timeCurve.total * globalDemandMult;
+  const rateScale = 0.0012 * timeCurve.total * globalDemandMult;
   const cityScale = Math.max(420, Math.min(1800, totalCityDestWeight * 0.16));
 
   // Aggregated flat flow map keyed by (fromStopId > toStopId > firstLineId)
@@ -425,6 +425,8 @@ export function stepPassengers(
     }
 
     res.accumulator += entry.flowPerSec * dtSimSec;
+    const isTrolleyLine = state.lines[entry.firstLineId]?.mode === 'trolleybus';
+    const patienceMult = isTrolleyLine ? 1.15 : 1.0;
     while (res.accumulator >= 1.0 && fromStop.waiting.length < STOP_MAX_QUEUE) {
       res.accumulator -= 1.0;
       const p: StopPassenger = {
@@ -434,7 +436,7 @@ export function stepPassengers(
         nextLineId: entry.firstLineId,
         nextAlighStopId: entry.firstAlightStopId,
         waitTimeSec: 0,
-        maxPatienceSec: BASE_PATIENCE_SEC * rng.range(0.85, 1.25),
+        maxPatienceSec: BASE_PATIENCE_SEC * patienceMult * rng.range(0.85, 1.25),
         fareCents: entry.fareCents,
         isTransfer: false,
       };

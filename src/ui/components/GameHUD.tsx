@@ -2,13 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Award,
+  Building2,
   Bus,
+  Car,
+  ClipboardCheck,
   Coins,
   Compass,
   Copy,
   Download,
   Flame,
-  GitCommitHorizontal,
   GitFork,
   HelpCircle,
   Home,
@@ -34,12 +36,11 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_FARE_CENTS,
-  STOP_BUILD_COST_CENTS,
-  TRAM_STOP_BUILD_COST_CENTS,
   type BusModelId,
   type GameHudSnapshot,
   type LineEditDemandOverlay,
   type LoanTierId,
+  type MapSearchResult,
   type OverlayMapMode,
   type SimSpeed,
   type StopHudInfo,
@@ -50,16 +51,19 @@ import type { MultiplayerSessionInfo } from '../../net/protocol';
 import type { DebugProbeSummary, InteractionTool } from '../../scene';
 import type { BlueprintPlanState, ToastNotice } from '../hooks/useGameController';
 import { fmtEuro } from '../utils/format';
-import { InfoTip, ModeGlyph } from './InfoTip';
+import { InfoTip } from './InfoTip';
 import { VehicleShopModal } from './VehicleShopModal';
 import { LinesPanel } from './hud/LinesPanel';
 import { FleetPanel } from './hud/FleetPanel';
 import { FinancePanel } from './hud/FinancePanel';
-import { UpgradesPanel } from './hud/UpgradesPanel';
+import { ContractsPanel } from './hud/ContractsPanel';
 import { MultiplayerPanel } from './hud/MultiplayerPanel';
 import { BottomContextBar } from './hud/BottomContextBar';
+import { MobileBottomSheet } from './hud/MobileBottomSheet';
+import { MapSearchBar } from './hud/MapSearchBar';
 
-type SidePanelId = 'lines' | 'fleet' | 'finance' | 'upgrades' | 'multiplayer';
+type SidePanelId = 'lines' | 'fleet' | 'finance' | 'contracts' | 'multiplayer' | 'city';
+type MobileCityTab = 'contracts' | 'finance' | 'layers' | 'multiplayer';
 
 interface GameHUDProps {
   snapshot: GameHudSnapshot;
@@ -102,6 +106,8 @@ interface GameHUDProps {
     setLineFare: (lineId: string, fareCents: number) => void;
     setAllFares: (fareCents: number) => void;
     toggleHeadwayHold: (lineId: string) => void;
+    buildBusLane: (lineId: string) => void;
+    claimCrisisGrant: () => void;
     deleteLine: (lineId: string) => void;
     removeStop: (stopId: string) => void;
     buyBus: (modelId: BusModelId, lineId: string) => void;
@@ -116,6 +122,8 @@ interface GameHUDProps {
     zoomOut: () => void;
     resetCamera: () => void;
     focusPoint: (x: number, y: number, dist?: number) => void;
+    searchMap: (query: string) => MapSearchResult[];
+    focusSearchResult: (result: MapSearchResult) => void;
     returnToMenu: () => void;
     copyInviteLink: () => void;
     saveGame: (download?: boolean) => void;
@@ -149,6 +157,16 @@ const OVERLAY_META: Record<
       { color: 'bg-emerald-500', text: 'Есть транспорт (280 м)' },
       { color: 'bg-amber-400', text: 'Остановка без машин' },
       { color: 'bg-rose-500', text: 'Нет остановок' },
+    ],
+  },
+  traffic: {
+    label: 'Пробки и выделенки',
+    tip: 'Живая загруженность магистралей в зависимости от времени суток. Трамваи не стоят в пробках, а выделенные полосы срезают задержки автобусов и троллейбусов на 80%.',
+    legend: [
+      { color: 'bg-cyan-400', text: 'Выделенная полоса' },
+      { color: 'bg-emerald-500', text: 'Свободно' },
+      { color: 'bg-amber-400', text: 'Плотно' },
+      { color: 'bg-rose-500', text: 'Пробки' },
     ],
   },
   accessibility: {
@@ -195,6 +213,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   actions,
 }) => {
   const [openPanel, setOpenPanel] = useState<SidePanelId | null>(null);
+  const [mobileCityTab, setMobileCityTab] = useState<MobileCityTab>('contracts');
   const [menuOpen, setMenuOpen] = useState(false);
   const [shopOpen, setShopOpen] = useState(false);
   const [globalFareDraft, setGlobalFareDraft] = useState<number>(DEFAULT_FARE_CENTS);
@@ -314,43 +333,59 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   const canAffordPlan = plan.forecast
     ? snapshot.cashCents >= plan.forecast.totalBuildCostCents
     : true;
+  const activeContractsCount = snapshot.contracts?.length ?? 0;
+
+  const cycleMobileSpeed = () => {
+    if (multiplayer && !multiplayer.isHost) return;
+    const idx = speeds.indexOf(snapshot.speed);
+    const next = speeds[(idx + 1) % speeds.length];
+    actions.setSpeed(next);
+  };
 
   return (
     <>
       <div className="pointer-events-none fixed inset-0 z-20 select-none text-slate-100">
         {/* TOP BAR */}
-        <div className="absolute top-3 left-3 right-3 flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
-            {/* Left: Compact Telemetry Strip */}
-            <div className="pointer-events-auto flex items-center gap-3 px-3.5 py-2 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg whitespace-nowrap">
-              <span className="font-semibold text-white text-sm">{snapshot.cityName}</span>
-              <span className="text-slate-700">|</span>
-              <span className="font-mono tabular-nums font-semibold text-white text-sm">
+        <div className="absolute top-0 md:top-3 left-0 right-0 md:left-3 md:right-3 pt-safe md:pt-0 px-2.5 md:px-0 flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-1.5 md:gap-2">
+            {/* Left: Compact Telemetry Strip (single row on mobile 414px, full on desktop) */}
+            <div className="pointer-events-auto flex items-center gap-2 md:gap-3 px-2.5 md:px-3.5 py-1.5 md:py-2 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg whitespace-nowrap min-w-0">
+              <span className="hidden md:inline font-semibold text-white text-sm">
+                {snapshot.cityName}
+              </span>
+              <span className="hidden md:inline text-slate-700">|</span>
+              <span className="font-mono tabular-nums font-semibold text-white text-xs md:text-sm">
                 {fmtEuro(snapshot.cashCents)}
               </span>
               <span className="inline-flex items-center gap-1">
                 <span
-                  className={`font-mono tabular-nums ${
+                  className={`font-mono tabular-nums text-[11px] md:text-xs ${
                     surplusPositive ? 'text-emerald-400' : 'text-rose-400'
                   }`}
                 >
                   {fmtEuro(snapshot.operatingSurplusCents, true)}/д
                 </span>
-                <InfoTip
-                  side="bottom"
-                  align="left"
-                  text="Операционная прибыль за текущий день: выручка с билетов минус обслуживание транспорта, топливо/энергия, остановки и проценты по кредитам."
-                />
+                <span className="hidden md:inline-flex">
+                  <InfoTip
+                    side="bottom"
+                    align="left"
+                    text="Операционная прибыль за текущий день: выручка с билетов минус обслуживание транспорта, топливо/энергия, остановки и проценты по кредитам."
+                  />
+                </span>
               </span>
-              <span className="text-slate-700 hidden sm:inline">|</span>
+              <span className="md:hidden text-slate-600">·</span>
+              <span className="md:hidden font-mono tabular-nums text-[11px] text-slate-300">
+                Д{snapshot.day} <strong className="text-white">{snapshot.timeOfDayLabel}</strong>
+              </span>
+              <span className="text-slate-700 hidden md:inline">|</span>
               <span
-                className="hidden sm:inline-flex items-center gap-1 text-slate-200 font-mono tabular-nums"
+                className="hidden md:inline-flex items-center gap-1 text-slate-200 font-mono tabular-nums"
                 title="Перевезено пассажиров за всё время"
               >
                 <Users className="w-3.5 h-3.5 text-sky-400" />
                 {snapshot.totalPassengersCarried}
               </span>
-              <span className="hidden md:inline-flex items-center gap-1">
+              <span className="hidden lg:inline-flex items-center gap-1">
                 <Smile
                   className={`w-3.5 h-3.5 ${
                     snapshot.satisfaction >= 70 ? 'text-emerald-400' : 'text-amber-400'
@@ -369,7 +404,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 />
               </span>
               <span
-                className="hidden md:inline-flex items-center gap-0.5 text-amber-400 font-semibold"
+                className="hidden lg:inline-flex items-center gap-0.5 text-amber-400 font-semibold"
                 title="Рейтинг компании в звёздах — открывает новый транспорт и кредиты"
               >
                 <Star className="w-3.5 h-3.5 fill-amber-400" />
@@ -377,10 +412,25 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </span>
             </div>
 
-            {/* Right: Multiplayer Room Strip, Clock, Speed, Analytical Maps, Tutorial, Menu */}
+            {/* Desktop Google Maps-style Street / POI / Stop Search */}
+            <div className="hidden md:flex items-center">
+              <MapSearchBar
+                searchMap={actions.searchMap}
+                onSelectResult={actions.focusSearchResult}
+              />
+            </div>
+
+            {/* Right: Mobile Search & Speed Cycle + Desktop Clock/Speed/Overlays + Menu */}
             <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+              <div className="md:hidden">
+                <MapSearchBar
+                  compact
+                  searchMap={actions.searchMap}
+                  onSelectResult={actions.focusSearchResult}
+                />
+              </div>
               {multiplayer && (
-                <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/95 border border-emerald-500/45 text-xs shadow-lg whitespace-nowrap">
+                <div className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/95 border border-emerald-500/45 text-xs shadow-lg whitespace-nowrap">
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
                       multiplayer.connectionStatus === 'connected'
@@ -389,13 +439,6 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                           ? 'bg-amber-400 animate-pulse'
                           : 'bg-rose-500'
                     }`}
-                    title={
-                      multiplayer.connectionStatus === 'connected'
-                        ? 'Подключено к серверу'
-                        : multiplayer.connectionStatus === 'reconnecting'
-                          ? 'Переподключение…'
-                          : 'Отключено'
-                    }
                   />
                   <button
                     onClick={() => togglePanel('multiplayer')}
@@ -404,7 +447,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   >
                     {multiplayer.roomCode}
                   </button>
-                  <span className="text-slate-400 font-mono tabular-nums hidden sm:inline">
+                  <span className="text-slate-400 font-mono tabular-nums">
                     · {onlineCount} онлайн
                   </span>
                   <button
@@ -414,12 +457,27 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 transition-colors cursor-pointer"
                   >
                     <Copy className="w-3 h-3" />
-                    <span className="hidden md:inline text-[11px] font-medium">Ссылка</span>
+                    <span className="text-[11px] font-medium">Ссылка</span>
                   </button>
                 </div>
               )}
 
-              <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg">
+              {/* Mobile single-button speed cycle */}
+              <button
+                onClick={cycleMobileSpeed}
+                disabled={Boolean(multiplayer && !multiplayer.isHost)}
+                aria-label="Переключить скорость симуляции"
+                className={`md:hidden min-w-[40px] min-h-[36px] px-2 rounded-xl border text-xs font-mono font-semibold flex items-center justify-center shadow-lg cursor-pointer ${
+                  snapshot.speed === 0
+                    ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
+                    : 'bg-[#0D1628]/95 border-slate-700/75 text-sky-300'
+                }`}
+              >
+                {snapshot.speed === 0 ? <Pause className="w-3.5 h-3.5" /> : `${snapshot.speed}×`}
+              </button>
+
+              {/* Desktop Clock + Speed selector */}
+              <div className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-xs shadow-lg">
                 <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap">
                   Д{snapshot.day} ·{' '}
                   <strong className="text-white">{snapshot.timeOfDayLabel}</strong>
@@ -456,7 +514,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-0.5 p-1 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 shadow-lg">
+              {/* Desktop Overlay Layer Switcher (Potential / Coverage / Traffic / Accessibility) */}
+              <div className="hidden md:flex items-center gap-0.5 p-1 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 shadow-lg">
                 <button
                   onClick={() => toggleOverlay('potential')}
                   title="Карта потенциала (непокрытый спрос по улицам)"
@@ -482,6 +541,18 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   <Radio className="w-4 h-4" />
                 </button>
                 <button
+                  onClick={() => toggleOverlay('traffic')}
+                  title="Карта пробок и выделенных полос"
+                  aria-label="Карта пробок"
+                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                    overlayMode === 'traffic'
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-amber-300'
+                  }`}
+                >
+                  <Car className="w-4 h-4" />
+                </button>
+                <button
                   onClick={() => toggleOverlay('accessibility')}
                   title="Карта доступности всего города"
                   aria-label="Карта доступности"
@@ -495,23 +566,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 </button>
               </div>
 
-              {debugGraphVisible && (
-                <button
-                  onClick={toggleDebugGraph}
-                  title="Выключить отладку графа (G)"
-                  aria-label="Выключить отладку графа"
-                  className="flex items-center gap-1 px-2 py-2 rounded-xl bg-amber-500/20 border border-amber-400/80 text-amber-200 text-xs font-medium cursor-pointer"
-                >
-                  <GitFork className="w-4 h-4" />
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-
               <button
                 onClick={onOpenTutorial}
                 title="Обучение и справка"
                 aria-label="Обучение"
-                className="p-2 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-slate-300 hover:text-sky-300 hover:border-slate-500 shadow-lg cursor-pointer"
+                className="hidden md:flex p-2 rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-slate-300 hover:text-sky-300 hover:border-slate-500 shadow-lg cursor-pointer"
               >
                 <HelpCircle className="w-4 h-4" />
               </button>
@@ -521,7 +580,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   onClick={() => setMenuOpen((v) => !v)}
                   aria-label="Меню"
                   title="Меню и настройки"
-                  className={`p-2 rounded-xl border transition-colors cursor-pointer shadow-lg ${
+                  className={`min-w-[36px] min-h-[36px] p-2 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shadow-lg ${
                     menuOpen
                       ? 'bg-slate-800 border-sky-400 text-white'
                       : 'bg-[#0D1628]/95 border-slate-700/75 text-slate-200 hover:border-slate-500'
@@ -793,8 +852,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           )}
         </div>
 
-        {/* LEFT VERTICAL ICON RAIL + MODULAR FLOATING SIDE PANEL */}
-        <div className="absolute left-3 top-[68px] bottom-3 flex items-start gap-2.5 pointer-events-none">
+        {/* DESKTOP LEFT VERTICAL ICON RAIL + MODULAR FLOATING SIDE PANEL */}
+        <div className="hidden md:flex absolute left-3 top-[68px] bottom-3 items-start gap-2.5 pointer-events-none">
           <div className="pointer-events-auto flex flex-col items-center gap-1 p-1.5 rounded-2xl bg-[#0D1628]/95 border border-slate-700/80 shadow-2xl">
             <button
               onClick={() => {
@@ -821,7 +880,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 }
               }}
               title="Спланировать новую линию с прогнозом спроса (деньги списываются только после подтверждения)"
-              aria-label="Спланировать линию"
+              aria-label="Новая линия"
               className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
                 plan.active
                   ? 'bg-emerald-500 text-slate-950'
@@ -829,56 +888,6 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               }`}
             >
               <Waypoints className="w-4 h-4" />
-            </button>
-
-            <button
-              onClick={() => {
-                if (plan.active) actions.cancelBlueprintPlan();
-                setTool(tool === 'place_bus_stop' ? 'inspect' : 'place_bus_stop');
-              }}
-              title={`Поставить автобусную / троллейбусную остановку (${fmtEuro(STOP_BUILD_COST_CENTS)})`}
-              aria-label="Поставить автобусную остановку"
-              className={`relative w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                tool === 'place_bus_stop'
-                  ? 'bg-sky-500 text-slate-950'
-                  : 'text-sky-300 hover:bg-slate-800'
-              }`}
-            >
-              <ModeGlyph mode="bus" className="w-4 h-4" />
-              <Plus className="w-2.5 h-2.5 absolute top-1 right-1" />
-            </button>
-
-            <button
-              onClick={() => {
-                if (plan.active) actions.cancelBlueprintPlan();
-                setTool(tool === 'place_tram_stop' ? 'inspect' : 'place_tram_stop');
-              }}
-              title={`Поставить трамвайную станцию (${fmtEuro(TRAM_STOP_BUILD_COST_CENTS)})`}
-              aria-label="Поставить трамвайную станцию"
-              className={`relative w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                tool === 'place_tram_stop'
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'text-amber-300 hover:bg-slate-800'
-              }`}
-            >
-              <ModeGlyph mode="tram" className="w-4 h-4" />
-              <Plus className="w-2.5 h-2.5 absolute top-1 right-1" />
-            </button>
-
-            <button
-              onClick={() => {
-                if (plan.active) actions.cancelBlueprintPlan();
-                setTool(tool === 'edit_line' ? 'inspect' : 'edit_line');
-              }}
-              title="Добавить остановку в выбранную существующую линию"
-              aria-label="Редактировать линию"
-              className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                tool === 'edit_line'
-                  ? 'bg-sky-500 text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-              }`}
-            >
-              <GitCommitHorizontal className="w-4 h-4" />
             </button>
 
             <div className="w-6 h-px bg-slate-700/80 my-1" />
@@ -920,6 +929,28 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </button>
 
             <button
+              onClick={() => togglePanel('contracts')}
+              title="Контракты мэрии, этапы и расширение районов"
+              aria-label="Контракты и город"
+              className={`relative w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                openPanel === 'contracts'
+                  ? 'bg-slate-700 text-amber-300 ring-1 ring-amber-400/70'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+            >
+              <ClipboardCheck className="w-4 h-4" />
+              {(activeContractsCount > 0 || snapshot.crisisGrantAvailable) && (
+                <span
+                  className={`absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full text-slate-950 text-[9px] font-bold font-mono flex items-center justify-center ${
+                    snapshot.crisisGrantAvailable ? 'bg-amber-400 animate-pulse' : 'bg-amber-400'
+                  }`}
+                >
+                  {snapshot.crisisGrantAvailable ? '!' : activeContractsCount}
+                </span>
+              )}
+            </button>
+
+            <button
               onClick={() => togglePanel('finance')}
               title="Финансы, тарифы и кредиты"
               aria-label="Панель финансов"
@@ -930,19 +961,6 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               }`}
             >
               <Coins className="w-4 h-4" />
-            </button>
-
-            <button
-              onClick={() => togglePanel('upgrades')}
-              title="Цели, звёзды и расширение районов"
-              aria-label="Панель целей и районов"
-              className={`w-9 h-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
-                openPanel === 'upgrades'
-                  ? 'bg-slate-700 text-amber-300 ring-1 ring-amber-400/70'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-              }`}
-            >
-              <Award className="w-4 h-4" />
             </button>
 
             {(multiplayer || snapshot.competitors.length > 1) && (
@@ -977,9 +995,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </button>
           </div>
 
-          {/* Dedicated Modular Side Drawer */}
-          {openPanel && (
-            <div className="pointer-events-auto w-80 sm:w-[360px] max-h-[calc(100vh-145px)] flex flex-col rounded-2xl bg-[#0D1628]/96 border border-slate-700/85 shadow-2xl overflow-hidden text-xs">
+          {/* Desktop Dedicated Modular Side Drawer */}
+          {openPanel && openPanel !== 'city' && (
+            <div className="pointer-events-auto w-80 sm:w-[360px] max-h-[calc(100dvh-145px)] flex flex-col rounded-2xl bg-[#0D1628]/96 border border-slate-700/85 shadow-2xl overflow-hidden text-xs">
               <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#0A1120] border-b border-slate-800 shrink-0">
                 <div className="flex items-center gap-2 font-semibold text-white text-sm">
                   {openPanel === 'lines' && (
@@ -1000,10 +1018,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       <span>Финансы и тарифы</span>
                     </>
                   )}
-                  {openPanel === 'upgrades' && (
+                  {openPanel === 'contracts' && (
                     <>
                       <Award className="w-4 h-4 text-amber-400" />
-                      <span>Цели и районы</span>
+                      <span>Контракты и город</span>
                     </>
                   )}
                   {openPanel === 'multiplayer' && (
@@ -1040,6 +1058,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               <div className="p-3 overflow-y-auto space-y-3">
                 {openPanel === 'lines' && (
                   <LinesPanel
+                    cashCents={snapshot.cashCents}
                     myLines={myLines}
                     competitorLines={competitorLines}
                     selectedLine={selectedLine}
@@ -1063,6 +1082,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     onOpenLineStats={actions.openLineStats}
                     onSetLineLoadMap={actions.setLineLoadMap}
                     onToggleHeadwayHold={actions.toggleHeadwayHold}
+                    onBuildBusLane={actions.buildBusLane}
                     onDeleteLine={actions.deleteLine}
                     onOpenShop={() => setShopOpen(true)}
                   />
@@ -1088,10 +1108,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   />
                 )}
 
-                {openPanel === 'upgrades' && (
-                  <UpgradesPanel
+                {openPanel === 'contracts' && (
+                  <ContractsPanel
                     snapshot={snapshot}
                     onFocusPoint={actions.focusPoint}
+                    onClaimCrisisGrant={actions.claimCrisisGrant}
                     onUnlockTile={actions.unlockTile}
                   />
                 )}
@@ -1109,8 +1130,276 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           )}
         </div>
 
-        {/* BOTTOM-RIGHT COMPACT CAMERA CONTROLS */}
-        <div className="pointer-events-auto absolute right-3 bottom-3 flex flex-col gap-1 p-1 rounded-xl bg-[#0D1628]/95 border border-slate-700/80 shadow-xl">
+        {/* MOBILE 4-BUTTON BOTTOM THUMB DOCK (iOS Safe Area) */}
+        {!plan.active && (
+          <div className="md:hidden pointer-events-auto fixed inset-x-0 bottom-0 z-20 px-2.5 pt-1.5 pb-safe bg-[#0D1628]/96 border-t border-slate-700/80 shadow-2xl">
+            <div className="grid grid-cols-4 gap-1.5">
+              <button
+                onClick={() => {
+                  setOpenPanel(null);
+                  actions.startBlueprintPlan(selectedLine?.mode ?? 'bus');
+                }}
+                className="min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 bg-emerald-500/20 border border-emerald-500/50 text-emerald-300 active:bg-emerald-500/35 cursor-pointer"
+              >
+                <Waypoints className="w-4 h-4" />
+                <span className="text-[11px] font-semibold">+ Линия</span>
+              </button>
+
+              <button
+                onClick={() => togglePanel('lines')}
+                className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 border cursor-pointer ${
+                  openPanel === 'lines'
+                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-300'
+                }`}
+              >
+                <Route className="w-4 h-4" />
+                <span className="text-[11px] font-medium">Линии ({myLines.length})</span>
+              </button>
+
+              <button
+                onClick={() => togglePanel('fleet')}
+                className={`min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 border cursor-pointer ${
+                  openPanel === 'fleet'
+                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-300'
+                }`}
+              >
+                <Bus className="w-4 h-4" />
+                <span className="text-[11px] font-medium">Парк ({myBuses.length})</span>
+              </button>
+
+              <button
+                onClick={() => togglePanel('city')}
+                className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 border cursor-pointer ${
+                  openPanel === 'city'
+                    ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-300'
+                }`}
+              >
+                <Building2 className="w-4 h-4" />
+                <span className="text-[11px] font-medium">Город</span>
+                {snapshot.crisisGrantAvailable && (
+                  <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* MOBILE UNIFIED BOTTOM SHEET */}
+        <MobileBottomSheet
+          open={openPanel !== null}
+          onClose={() => setOpenPanel(null)}
+          title={
+            openPanel === 'lines' ? (
+              <>
+                <Route className="w-4 h-4 text-sky-400" />
+                <span>Линии и маршруты ({myLines.length})</span>
+              </>
+            ) : openPanel === 'fleet' ? (
+              <>
+                <Bus className="w-4 h-4 text-sky-400" />
+                <span>Транспортный парк ({myBuses.length})</span>
+              </>
+            ) : (
+              <>
+                <Building2 className="w-4 h-4 text-amber-400" />
+                <span>Управление городом</span>
+              </>
+            )
+          }
+        >
+          {openPanel === 'lines' && (
+            <LinesPanel
+              cashCents={snapshot.cashCents}
+              myLines={myLines}
+              competitorLines={competitorLines}
+              selectedLine={selectedLine}
+              isSelectedLineMine={isSelectedLineMine}
+              editingLine={editingLine}
+              editingLineId={editingLineId}
+              editInsertIndex={editInsertIndex}
+              editDemandOverlay={editDemandOverlay}
+              stopsById={stopsById}
+              lineLoadMapLineId={lineLoadMapLineId}
+              tool={tool}
+              selectLine={selectLine}
+              onStartBlueprintPlan={(mode) => {
+                setOpenPanel(null);
+                actions.startBlueprintPlan(mode);
+              }}
+              onOpenLineEditor={actions.openLineEditor}
+              onCloseLineEditor={actions.closeLineEditor}
+              onArmLineInsertAt={actions.armLineInsertAt}
+              onSetLineStops={actions.setLineStops}
+              onToggleLineLoop={actions.toggleLineLoop}
+              onFocusPoint={(x, y, dist) => {
+                setOpenPanel(null);
+                actions.focusPoint(x, y, dist);
+              }}
+              onSetLineFare={actions.setLineFare}
+              onOpenLineStats={(id) => {
+                setOpenPanel(null);
+                actions.openLineStats(id);
+              }}
+              onSetLineLoadMap={(id) => {
+                setOpenPanel(null);
+                actions.setLineLoadMap(id);
+              }}
+              onToggleHeadwayHold={actions.toggleHeadwayHold}
+              onBuildBusLane={actions.buildBusLane}
+              onDeleteLine={actions.deleteLine}
+              onOpenShop={() => {
+                setOpenPanel(null);
+                setShopOpen(true);
+              }}
+            />
+          )}
+
+          {openPanel === 'fleet' && (
+            <div className="space-y-3">
+              <button
+                onClick={() => {
+                  setOpenPanel(null);
+                  setShopOpen(true);
+                }}
+                className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
+              >
+                <ShoppingBag className="w-4 h-4" />
+                <span>Открыть автосалон и депо</span>
+              </button>
+              <FleetPanel
+                myBuses={myBuses}
+                selectedBusId={selectedBusId}
+                onSelectBus={(id, follow) => {
+                  setOpenPanel(null);
+                  actions.selectBus(id, follow);
+                }}
+                onSellBus={actions.sellBus}
+              />
+            </div>
+          )}
+
+          {(openPanel === 'city' ||
+            openPanel === 'contracts' ||
+            openPanel === 'finance' ||
+            openPanel === 'multiplayer') && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-900 border border-slate-800">
+                {(
+                  [
+                    { id: 'contracts', label: 'Контракты' },
+                    { id: 'finance', label: 'Финансы' },
+                    { id: 'layers', label: 'Слои карты' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setMobileCityTab(tab.id)}
+                    className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      mobileCityTab === tab.id
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {mobileCityTab === 'contracts' && (
+                <ContractsPanel
+                  snapshot={snapshot}
+                  onFocusPoint={(x, y, dist) => {
+                    setOpenPanel(null);
+                    actions.focusPoint(x, y, dist);
+                  }}
+                  onClaimCrisisGrant={actions.claimCrisisGrant}
+                  onUnlockTile={actions.unlockTile}
+                />
+              )}
+
+              {mobileCityTab === 'finance' && (
+                <FinancePanel
+                  snapshot={snapshot}
+                  globalFareDraft={globalFareDraft}
+                  setGlobalFareDraft={setGlobalFareDraft}
+                  onSetAllFares={actions.setAllFares}
+                  onTakeLoan={actions.takeLoan}
+                  onRepayLoan={actions.repayLoan}
+                />
+              )}
+
+              {mobileCityTab === 'layers' && (
+                <div className="space-y-2">
+                  {(
+                    [
+                      { id: 'none', label: 'Выключить слои', desc: 'Чистая 3D-карта города' },
+                      {
+                        id: 'potential',
+                        label: 'Потенциал спроса',
+                        desc: 'Где пассажирам не хватает маршрутов',
+                      },
+                      {
+                        id: 'coverage',
+                        label: 'Покрытие сетью',
+                        desc: 'Зоны пешей доступности 280 м',
+                      },
+                      {
+                        id: 'traffic',
+                        label: 'Пробки и выделенки',
+                        desc: 'Загруженность дорог и выделенные полосы',
+                      },
+                      {
+                        id: 'accessibility',
+                        label: 'Доступность города',
+                        desc: 'Охват точек притяжения с пересадками',
+                      },
+                    ] as const
+                  ).map((layer) => (
+                    <button
+                      key={layer.id}
+                      onClick={() => {
+                        setOverlayMode(layer.id);
+                        setOpenPanel(null);
+                      }}
+                      className={`w-full min-h-[48px] flex items-center justify-between px-3 py-2 rounded-xl border text-left cursor-pointer ${
+                        overlayMode === layer.id
+                          ? 'bg-sky-500/20 border-sky-400 text-white'
+                          : 'bg-slate-900/80 border-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <div>
+                        <div className="font-semibold text-xs">{layer.label}</div>
+                        <div className="text-[11px] text-slate-400">{layer.desc}</div>
+                      </div>
+                      {overlayMode === layer.id && (
+                        <span className="px-2 py-0.5 rounded bg-sky-500 text-slate-950 text-[10px] font-bold">
+                          ВКЛ
+                        </span>
+                      )}
+                    </button>
+                  ))}
+
+                  {(multiplayer || snapshot.competitors.length > 1) && (
+                    <div className="pt-2 border-t border-slate-800">
+                      <MultiplayerPanel
+                        snapshot={snapshot}
+                        multiplayer={multiplayer}
+                        onlineCount={onlineCount}
+                        onCopyInviteLink={actions.copyInviteLink}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </MobileBottomSheet>
+
+        {/* DESKTOP BOTTOM-RIGHT COMPACT CAMERA CONTROLS */}
+        <div className="hidden md:flex pointer-events-auto absolute right-3 bottom-3 flex-col gap-1 p-1 rounded-xl bg-[#0D1628]/95 border border-slate-700/80 shadow-xl">
           <button
             onClick={actions.zoomIn}
             title="Приблизить"

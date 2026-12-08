@@ -17,12 +17,18 @@ import {
 import type { Vec2 } from '../types/map';
 import {
   AVG_DAILY_TIME_CURVE,
+  computeModeSplitBreakdown,
   computePurposeAffinity,
   computeTransitModeShare,
   STOP_CATCHMENT_RADIUS_M,
   type StopCatchmentProfile,
 } from './demand';
 import type { TransitRouter } from './transitGraph';
+import {
+  computeLegTrafficDelaySec,
+  computeLineBusLaneUpgrade,
+  evaluateLegTraffic,
+} from './traffic';
 
 const START_OF_DAY1_SEC = 7 * 3600 + 30 * 60;
 const TRANSFER_WALK_RADIUS_M = 150;
@@ -281,8 +287,8 @@ function estimateLineLegModelPaxPerHour(
       Math.pow(effectiveDestSum / (effectiveDestSum + cityScale), 0.72)
     );
 
-    // Synchronized with stepPassengers: 0.63 avg daily curve * 0.00064 rateScale * 3600 sec/h = 1.45
-    const hourlyBase = effOrig * reachFactor * Math.max(0.55, line.utilization) * 1.45;
+    // Synchronized with stepPassengers: 0.63 avg daily curve * 0.00120 rateScale * 3600 sec/h = 2.72
+    const hourlyBase = effOrig * reachFactor * Math.max(0.55, line.utilization) * 2.72;
     for (const c of destCandidates) {
       const modeQualityFactor = 0.55 + c.modeShare * 0.85;
       const pairHourly = hourlyBase * (c.effectiveWeight / effectiveDestSum) * modeQualityFactor;
@@ -383,12 +389,28 @@ export function computeLineDetailedAnalytics(
   );
 
   let peakLegPaxPerHour = 0;
+  let bottleneckLegIndex: number | null = null;
+  let maxLoadScore = -1;
+  let trafficBottleneckLegIndex: number | null = null;
+  let maxTrafficDelayMin = 0.25;
+
   const legs: LineLegAnalytics[] = combinedLegs.map((item, idx) => {
     const { leg, direction } = item;
     const fromStop = state.stops[leg.fromStopId];
     const toStop = state.stops[leg.toStopId];
 
-    const moveSimSec = leg.lengthMeters / Math.max(2, avgCruiseMps * BUS_PHYSICAL_TIME_SCALE);
+    const legTraffic = evaluateLegTraffic(state.roadGraph, leg, line.mode, state.simTimeSec);
+    const delaySimSec = computeLegTrafficDelaySec(
+      state.roadGraph,
+      leg,
+      line.mode,
+      avgCruiseMps * BUS_PHYSICAL_TIME_SCALE,
+      state.simTimeSec
+    );
+    const trafficDelayMin = Math.round((delaySimSec / 60) * 10) / 10;
+
+    const moveSimSec =
+      leg.lengthMeters / Math.max(1.2, avgCruiseMps * BUS_PHYSICAL_TIME_SCALE * legTraffic.speedMultiplier);
     const travelTimeMin = Math.max(0.2, Math.round(((moveSimSec + 8) / 60) * 10) / 10);
 
     const observedPaxPerHour =
@@ -410,6 +432,16 @@ export function computeLineDetailedAnalytics(
         ? Math.min(100, Math.round((paxPerHour / Math.max(12, hourlySeatSupply)) * 100))
         : Math.min(100, Math.round((paxPerHour / 60) * 100));
 
+    const loadScore = loadFactorPct * 1000 + paxPerHour;
+    if (loadScore > maxLoadScore) {
+      maxLoadScore = loadScore;
+      bottleneckLegIndex = idx;
+    }
+    if (trafficDelayMin > maxTrafficDelayMin) {
+      maxTrafficDelayMin = trafficDelayMin;
+      trafficBottleneckLegIndex = idx;
+    }
+
     return {
       legIndex: idx,
       direction,
@@ -419,11 +451,42 @@ export function computeLineDetailedAnalytics(
       toStopName: toStop?.name ?? leg.toStopId,
       lengthMeters: Math.round(leg.lengthMeters),
       travelTimeMin,
+      trafficDelayMin,
+      avgCongestion: Math.round(legTraffic.avgCongestion * 100) / 100,
+      hasBusLane: legTraffic.hasBusLane,
       paxPerHour,
       loadFactorPct,
       polyline: leg.polyline,
     };
   });
+
+  const busLaneUpgrade = computeLineBusLaneUpgrade(state.roadGraph, line);
+  const hasBusLaneCoveragePct =
+    line.mode === 'tram'
+      ? 100
+      : busLaneUpgrade.totalLineEdgeMeters > 0
+      ? Math.round(
+          (busLaneUpgrade.coveredBusLaneMeters / busLaneUpgrade.totalLineEdgeMeters) * 100
+        )
+      : 0;
+
+  let bottleneckTip: string | null = null;
+  if (busCount === 0) {
+    bottleneckTip = 'На линии нет транспорта — выпустите хотя бы 1 машину в разделе «Парк».';
+  } else if (trafficBottleneckLegIndex !== null && line.mode !== 'tram') {
+    const tLeg = legs[trafficBottleneckLegIndex];
+    bottleneckTip =
+      busLaneUpgrade.costCents > 0
+        ? `Перегон «${tLeg.fromStopName} → ${tLeg.toStopName}» теряет +${tLeg.trafficDelayMin.toFixed(1)} мин в пробке — постройте выделенную полосу или трамвай.`
+        : `Выделенка уже снижает задержку на «${tLeg.fromStopName} → ${tLeg.toStopName}». Для полной независимости от пробок нужен трамвай.`;
+  } else if (bottleneckLegIndex !== null && legs[bottleneckLegIndex].loadFactorPct >= 78) {
+    const bLeg = legs[bottleneckLegIndex];
+    bottleneckTip = `Пиковая загрузка ${bLeg.loadFactorPct}% на перегоне «${bLeg.fromStopName} → ${bLeg.toStopName}» — добавьте транспорт или замените на более вместительный.`;
+  } else if (headwayMin > 14) {
+    bottleneckTip = `Интервал ${headwayMin.toFixed(1)} мин — часть пассажиров уходит на авто. Добавьте ещё машину на линию.`;
+  } else {
+    bottleneckTip = 'Линия работает ровно: пропускной способности и скорости хватает.';
+  }
 
   // Per-stop stats in exact route order
   const stops: LineStopAnalytics[] = line.stopIds.map((sid, orderIndex) => {
@@ -651,6 +714,12 @@ export function computeLineDetailedAnalytics(
     peakLegPaxPerHour,
     legs,
     stops,
+    bottleneckLegIndex,
+    trafficBottleneckLegIndex,
+    bottleneckTip,
+    busLaneCostCents: busLaneUpgrade.costCents,
+    busLaneUpgradeMeters: busLaneUpgrade.lengthMeters,
+    hasBusLaneCoveragePct,
     directAccessPct,
     transferAccessPct,
     totalAccessPct,
@@ -797,6 +866,70 @@ export function computeStopDetailedAnalytics(
   const paxPerHour = Math.round((stop.todayBoardings + stop.todayAlightings) / elapsedHours);
   const catchmentStats = computeStopCatchmentStats(state, stop.x, stop.y);
 
+  // Explainable Logit X-Ray: compare typical 950m urban trip from this stop on active serving lines vs car & walk
+  const activeServing = servingLines.filter((sl) => sl.busCount > 0);
+  let modeSplit = computeModeSplitBreakdown(950, 1800, 0, 180, 0);
+  let modeSplitDiagnosis = 'Нет активного маршрута с транспортом — жители выбирают авто или идут пешком.';
+
+  if (activeServing.length > 0) {
+    let bestHeadwayMin = Infinity;
+    let avgFare = 0;
+    let avgTrafficDelaySec = 0;
+    let bestSpeedMps = 3.1;
+
+    for (const sl of activeServing) {
+      const lineObj = state.lines[sl.lineId];
+      if (!lineObj) continue;
+      avgFare += lineObj.fareCents;
+      const effHeadway = sl.headwayMin > 0 ? sl.headwayMin : Math.max(4, (lineObj.totalLengthMeters * 2) / (3.1 * 60 * Math.max(1, sl.busCount)));
+      if (effHeadway < bestHeadwayMin) bestHeadwayMin = effHeadway;
+      const modeMult = lineObj.mode === 'tram' ? 1.12 : lineObj.mode === 'trolleybus' ? 1.04 : 1.0;
+      bestSpeedMps = Math.max(bestSpeedMps, 9.2 * modeMult * BUS_PHYSICAL_TIME_SCALE);
+
+      // Measure congestion on legs touching this stop
+      let legDelaySum = 0;
+      let legDelayCount = 0;
+      for (const l of lineObj.legs) {
+        if (l.fromStopId === stop.id || l.toStopId === stop.id) {
+          legDelaySum += computeLegTrafficDelaySec(
+            state.roadGraph,
+            l,
+            lineObj.mode,
+            bestSpeedMps,
+            state.simTimeSec
+          );
+          legDelayCount += 1;
+        }
+      }
+      if (legDelayCount > 0) avgTrafficDelaySec += legDelaySum / legDelayCount;
+    }
+
+    avgFare = Math.round(avgFare / activeServing.length);
+    avgTrafficDelaySec = avgTrafficDelaySec / activeServing.length;
+    const waitSec = Math.min(1800, bestHeadwayMin * 60 * 0.45);
+    const rideSec = 950 / bestSpeedMps + 20;
+    modeSplit = computeModeSplitBreakdown(950, waitSec + rideSec, 0, avgFare, avgTrafficDelaySec);
+
+    if (modeSplit.primaryLossReason === 'none') {
+      modeSplitDiagnosis = `Отличный сервис: ${modeSplit.transitPct}% жителей района выбирают ваш транспорт.`;
+    } else if (modeSplit.primaryLossReason === 'congestion') {
+      modeSplitDiagnosis = `Пробки отнимают до +${(avgTrafficDelaySec / 60).toFixed(1)} мин — выделенная полоса или трамвай переманят водителей авто.`;
+    } else if (modeSplit.primaryLossReason === 'high_fare') {
+      modeSplitDiagnosis = `Тариф €${(avgFare / 100).toFixed(2)} выше комфортного — часть пассажиров предпочитает авто или прогулку.`;
+    } else if (modeSplit.primaryLossReason === 'slow_wait') {
+      modeSplitDiagnosis = `Долгое ожидание (~${bestHeadwayMin.toFixed(1)} мин) отдаёт ${modeSplit.carPct}% поездок личному авто — добавьте транспорт.`;
+    } else {
+      modeSplitDiagnosis = `Короткие поездки в центре многие проходят пешком (${modeSplit.walkPct}%).`;
+    }
+  } else {
+    modeSplit = {
+      transitPct: 0,
+      carPct: 74,
+      walkPct: 26,
+      primaryLossReason: 'slow_wait',
+    };
+  }
+
   return {
     stopId: stop.id,
     name: stop.name,
@@ -819,5 +952,7 @@ export function computeStopDetailedAnalytics(
     servingLines,
     nearbyTransfers,
     nearbyPois,
+    modeSplit,
+    modeSplitDiagnosis,
   };
 }

@@ -71,7 +71,7 @@ export default function App() {
   }, [phase]);
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#0B1221]">
+    <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#0B1221]">
       {/* Full-bleed WebGL 3D City Viewport */}
       <div ref={canvasHostRef} className="w-full h-full" />
 
@@ -135,11 +135,13 @@ export default function App() {
       <LineAnalyticsModal
         open={lineStatsModalLineId !== null}
         analytics={lineAnalytics}
+        cashCents={snapshot?.cashCents ?? 0}
         isLoadMapActive={
           lineStatsModalLineId !== null && lineLoadMapLineId === lineStatsModalLineId
         }
         onClose={() => actions.openLineStats(null)}
         onToggleLoadMap={(lineId) => actions.setLineLoadMap(lineId)}
+        onBuildBusLane={(lineId) => actions.buildBusLane(lineId)}
         onSelectStop={(stopId) => {
           selectStop(stopId);
           actions.openStopStats(stopId);

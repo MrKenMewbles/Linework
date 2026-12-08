@@ -1,6 +1,8 @@
 import type { CommandResult, GameCommand } from '../../commands';
 import {
   BUS_MODELS,
+  CRISIS_GRANT_CENTS,
+  LOAN_OFFERS,
   TRANSIT_MODE_LABELS,
   type CompanyState,
 } from '../../state';
@@ -189,4 +191,40 @@ export function handleRepayLoan(
   cmd: Extract<GameCommand, { type: 'REPAY_LOAN' }>
 ): CommandResult {
   return repayCompanyLoanEarly(company, cmd.loanId, ctx.finance);
+}
+
+/**
+ * Checks whether the one-time municipal crisis bailout (€2,500) is unlocked:
+ * cash < €1,000, negative operating surplus, and no further loans can be taken.
+ */
+export function isCrisisGrantAvailable(company: CompanyState): boolean {
+  if (company.crisisGrantUsed) return false;
+  if (company.cashCents >= 100_000) return false;
+  if (company.operatingSurplusCents >= 0) return false;
+  const canTakeAnyLoan =
+    company.loans.length < 3 &&
+    Object.values(LOAN_OFFERS).some(
+      (offer) =>
+        company.starRating >= offer.minStars &&
+        company.operatingSurplusCents >= offer.minOperatingSurplusCents
+    );
+  return !canTakeAnyLoan;
+}
+
+export function handleClaimCrisisGrant(
+  ctx: CommandContext,
+  company: CompanyState
+): CommandResult {
+  if (company.crisisGrantUsed) {
+    return { ok: false, reason: 'Антикризисный грант уже был получен ранее' };
+  }
+  if (!isCrisisGrantAvailable(company)) {
+    return {
+      ok: false,
+      reason: 'Грант доступен только при дефиците (< €1 000), убытке и исчерпанных кредитах',
+    };
+  }
+  company.crisisGrantUsed = true;
+  ctx.finance.recordTransaction(company, 'eventBonus', CRISIS_GRANT_CENTS);
+  return { ok: true };
 }

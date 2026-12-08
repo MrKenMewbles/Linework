@@ -118,6 +118,9 @@ interface BusRenderEntry {
   y: number;
   z: number;
   angle: number;
+  speedMps: number;
+  roll: number;
+  pitch: number;
 }
 
 /**
@@ -168,6 +171,12 @@ export class SceneManager {
 
   private hoverGhostGroup: THREE.Group;
   private ghostBayMat: THREE.MeshBasicMaterial;
+  private searchPinGroup: THREE.Group;
+  private searchPinRing: THREE.Mesh;
+  private searchPinRingMat: THREE.MeshBasicMaterial;
+  private searchPinCoreMat: THREE.MeshBasicMaterial;
+  private searchPinStemMat: THREE.MeshBasicMaterial;
+  private searchPinRemainingSec = 0;
   private ghostArrowMat: THREE.MeshBasicMaterial;
   private groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private raycaster = new THREE.Raycaster();
@@ -179,9 +188,20 @@ export class SceneManager {
   private hoveredStopId: string | null = null;
   private lastHoverDesireKey: string | null = null;
   private overlayMode: OverlayMapMode = 'none';
+  private lastSimTimeSec = 27_000;
+  private isMobile = false;
 
+  private activePointers = new Map<
+    number,
+    { x: number; y: number; startX: number; startY: number; pointerType: string }
+  >();
+  private primaryPointerId: number | null = null;
   private isPointerDown = false;
   private isRotating = false;
+  private hadMultiTouch = false;
+  private prevPinchDist = 0;
+  private prevPinchAngle = 0;
+  private prevPinchMidY = 0;
   private lastPointerPos = { x: 0, y: 0 };
   private draggedDistance = 0;
 
@@ -202,11 +222,18 @@ export class SceneManager {
     this.getLiveBusPoses = getLiveBusPoses;
     this.callbacks = callbacks;
 
+    this.isMobile =
+      typeof navigator !== 'undefined' &&
+      (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+        (typeof window !== 'undefined' && window.innerWidth < 768));
+
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !this.isMobile,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2)
+    );
     this.renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -216,7 +243,8 @@ export class SceneManager {
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     const gpuStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : '';
     const isSoftware = /SwiftShader|llvmpipe|Software/i.test(gpuStr);
-    this.renderer.shadowMap.enabled = !isSoftware;
+    const enableShadows = !isSoftware && !this.isMobile;
+    this.renderer.shadowMap.enabled = enableShadows;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     container.appendChild(this.renderer.domElement);
@@ -234,7 +262,9 @@ export class SceneManager {
     this.scene.environment = this.envRenderTarget.texture;
     this.scene.environmentIntensity = 0.55;
 
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    const maxAniso = this.isMobile
+      ? Math.min(4, this.renderer.capabilities.getMaxAnisotropy())
+      : this.renderer.capabilities.getMaxAnisotropy();
     this.materials = createSceneMaterialLibrary(maxAniso);
     this.busPool = createBusGeometryPool();
 
@@ -246,7 +276,7 @@ export class SceneManager {
     this.voidGeo.rotateX(-Math.PI / 2);
     const voidMesh = new THREE.Mesh(this.voidGeo, this.materials.baseVoid);
     voidMesh.position.y = -0.14;
-    voidMesh.receiveShadow = true;
+    voidMesh.receiveShadow = enableShadows;
     this.scene.add(voidMesh);
 
     const hemi = new THREE.HemisphereLight(0xcbe3ff, 0x162238, 0.85);
@@ -254,7 +284,7 @@ export class SceneManager {
 
     const sun = new THREE.DirectionalLight(0xfff5e4, 1.55);
     sun.position.set(420, 680, 320);
-    if (!isSoftware) {
+    if (enableShadows) {
       sun.castShadow = true;
       sun.shadow.mapSize.set(2048, 2048);
       sun.shadow.camera.near = 60;
@@ -309,6 +339,49 @@ export class SceneManager {
     this.hoverGhostGroup.visible = false;
     this.scene.add(this.hoverGhostGroup);
 
+    // Temporary pulsing beacon pin for Google Maps-style street/POI search results
+    this.searchPinGroup = new THREE.Group();
+    this.searchPinRingMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const pinRingGeo = new THREE.RingGeometry(8.5, 12.5, 36);
+    pinRingGeo.rotateX(-Math.PI / 2);
+    this.searchPinRing = new THREE.Mesh(pinRingGeo, this.searchPinRingMat);
+    this.searchPinRing.position.y = 0.45;
+    this.searchPinRing.renderOrder = 26;
+    this.searchPinGroup.add(this.searchPinRing);
+
+    this.searchPinStemMat = new THREE.MeshBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    const pinStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.9, 0.35, 22, 12),
+      this.searchPinStemMat
+    );
+    pinStem.position.y = 11.5;
+    pinStem.renderOrder = 26;
+    this.searchPinGroup.add(pinStem);
+
+    this.searchPinCoreMat = new THREE.MeshBasicMaterial({
+      color: 0x0ea5e9,
+      transparent: true,
+      opacity: 0.96,
+      depthWrite: false,
+    });
+    const pinHead = new THREE.Mesh(new THREE.SphereGeometry(4.2, 16, 12), this.searchPinCoreMat);
+    pinHead.position.y = 24.0;
+    pinHead.renderOrder = 27;
+    this.searchPinGroup.add(pinHead);
+
+    this.searchPinGroup.visible = false;
+
     this.debugGraphRoot.visible = false;
     this.debugProbeRoot.visible = false;
 
@@ -324,6 +397,7 @@ export class SceneManager {
       this.overlaysLayer.desireLinesRoot,
       this.stopsRoot,
       this.busesRoot,
+      this.searchPinGroup,
       this.popupLayer.root,
       this.debugGraphRoot,
       this.debugProbeRoot
@@ -339,11 +413,17 @@ export class SceneManager {
     const handle = buildTileGroup(
       tile,
       this.materials,
-      this.renderer.capabilities.getMaxAnisotropy()
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.isMobile
     );
     this.tileHandles.set(tile.tileKey, handle);
     this.tilesRoot.add(handle.group);
-    handle.updateLOD(this.cameraRig.getDistance(), this.cameraRig.target.x, this.cameraRig.target.z);
+    handle.updateLOD(
+      this.cameraRig.getDistance(),
+      this.cameraRig.target.x,
+      this.cameraRig.target.z,
+      this.cameraRig.getYaw()
+    );
   }
 
   syncWorld(
@@ -355,14 +435,17 @@ export class SceneManager {
   ): void {
     this.currentRoadGraph = roadGraph;
     this.currentLines = lines;
+    this.lastSimTimeSec = snapshot.simTimeSec ?? this.lastSimTimeSec;
     this.overlaysLayer.rebuildStopCandidates(roadGraph);
-    if (this.overlayMode !== 'none' && overlayAnalytics) {
+    if (this.overlayMode !== 'none' && (overlayAnalytics || this.overlayMode === 'traffic')) {
       this.overlaysLayer.rebuildOverlayMap(
-        overlayAnalytics,
+        overlayAnalytics ?? [],
         this.overlayMode,
         roadGraph,
         this.renderer.capabilities.getMaxAnisotropy(),
-        !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay
+        !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay,
+        this.lastSimTimeSec,
+        this.isMobile
       );
     }
     this.rebuildDebugGraphIfNeeded(roadGraph);
@@ -372,17 +455,24 @@ export class SceneManager {
     this.overlaysLayer.syncActiveEvents(snapshot.activeEvents);
   }
 
-  setOverlayMode(mode: OverlayMapMode, analytics?: DemandCellAnalytics[]): void {
+  setOverlayMode(
+    mode: OverlayMapMode,
+    analytics?: DemandCellAnalytics[],
+    simTimeSec?: number
+  ): void {
     this.overlayMode = mode;
+    if (simTimeSec !== undefined) this.lastSimTimeSec = simTimeSec;
     const visible = mode !== 'none' && !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay;
     this.overlaysLayer.setHeatmapVisible(visible);
-    if (mode !== 'none' && analytics) {
+    if (mode !== 'none' && (analytics || mode === 'traffic')) {
       this.overlaysLayer.rebuildOverlayMap(
-        analytics,
+        analytics ?? [],
         mode,
         this.currentRoadGraph,
         this.renderer.capabilities.getMaxAnisotropy(),
-        visible
+        visible,
+        this.lastSimTimeSec,
+        this.isMobile
       );
     }
   }
@@ -409,7 +499,8 @@ export class SceneManager {
         forecast,
         mode,
         this.currentRoadGraph,
-        this.renderer.capabilities.getMaxAnisotropy()
+        this.renderer.capabilities.getMaxAnisotropy(),
+        this.isMobile
       );
       this.blueprintRoot.add(this.blueprintHandle.group);
     }
@@ -432,7 +523,8 @@ export class SceneManager {
       this.blueprintHandle = buildLineEditDemandGroup(
         overlay,
         this.currentRoadGraph,
-        this.renderer.capabilities.getMaxAnisotropy()
+        this.renderer.capabilities.getMaxAnisotropy(),
+        this.isMobile
       );
       this.blueprintRoot.add(this.blueprintHandle.group);
     }
@@ -532,6 +624,12 @@ export class SceneManager {
 
   focusPoint(x: number, y: number, dist?: number): void {
     this.cameraRig.focusPoint(x, y, dist);
+  }
+
+  showSearchPin(x: number, y: number, durationSec = 5.5): void {
+    this.searchPinGroup.position.set(x, 0, y);
+    this.searchPinGroup.visible = true;
+    this.searchPinRemainingSec = durationSec;
   }
 
   resetCamera(): void {
@@ -689,6 +787,8 @@ export class SceneManager {
         selectionRing.renderOrder = 22;
         built.group.add(selectionRing);
 
+        built.bodyGroup.rotation.order = 'YXZ';
+
         const initialY = p.layer && p.layer > 0 ? 0.35 + p.layer * 0.4 : 0.45;
         entry = {
           id: p.id,
@@ -712,6 +812,9 @@ export class SceneManager {
           y: initialY,
           z: p.y,
           angle: p.angle,
+          speedMps: p.speedMps ?? 0,
+          roll: 0,
+          pitch: 0,
         };
         this.busModels.set(p.id, entry);
         this.busesRoot.add(entry.group);
@@ -727,10 +830,34 @@ export class SceneManager {
       let dAngle = p.angle - entry.angle;
       while (dAngle > Math.PI) dAngle -= Math.PI * 2;
       while (dAngle < -Math.PI) dAngle += Math.PI * 2;
-      entry.angle += dAngle * smooth;
+      const angleSmooth = 1 - Math.exp(-11 * dt);
+      const stepAngle = dAngle * angleSmooth;
+      entry.angle += stepAngle;
+
+      // Subtle physical suspension roll (outward lean in turns) & pitch (nose-up on launch, nose-dip on braking)
+      const safeDt = Math.max(0.008, dt);
+      const liveSpeed = p.speedMps ?? entry.speedMps;
+      const accelMps2 = (liveSpeed - entry.speedMps) / safeDt;
+      entry.speedMps += (liveSpeed - entry.speedMps) * (1 - Math.exp(-10 * dt));
+
+      const yawRate = stepAngle / safeDt;
+      const isRail = p.mode === 'tram';
+      const targetRoll = isRail
+        ? 0
+        : THREE.MathUtils.clamp(-yawRate * entry.speedMps * 0.0065, -0.055, 0.055);
+      const targetPitch = THREE.MathUtils.clamp(
+        accelMps2 * (isRail ? 0.0022 : 0.0055),
+        -0.032,
+        0.028
+      );
+      const suspSmooth = 1 - Math.exp(-8 * dt);
+      entry.roll += (targetRoll - entry.roll) * suspSmooth;
+      entry.pitch += (targetPitch - entry.pitch) * suspSmooth;
 
       entry.group.position.set(entry.x, entry.y, entry.z);
       entry.bodyGroup.rotation.y = -entry.angle;
+      entry.bodyGroup.rotation.x = entry.roll;
+      entry.bodyGroup.rotation.z = entry.pitch;
       entry.bodyGroup.scale.setScalar(bodyScale);
 
       const isSelected = this.selectedBusId === p.id;
@@ -775,26 +902,54 @@ export class SceneManager {
     return this.raycaster.ray.intersectPlane(this.groundPlane, out);
   }
 
-  private pickBusAtPointer(): string | null {
+  private pickBusAtPointer(groundPt?: THREE.Vector3 | null, isTouch = false): string | null {
     const targets: THREE.Object3D[] = [];
     for (const entry of this.busModels.values()) {
       targets.push(entry.hitProxy, entry.badgeSprite);
     }
     if (targets.length === 0) return null;
     const hits = this.raycaster.intersectObjects(targets, false);
-    return hits.length > 0 && hits[0].object.userData?.busId
-      ? (hits[0].object.userData.busId as string)
-      : null;
+    if (hits.length > 0 && hits[0].object.userData?.busId) {
+      return hits[0].object.userData.busId as string;
+    }
+    if (isTouch && groundPt) {
+      const hitRadius = THREE.MathUtils.clamp(this.cameraRig.getDistance() * 0.036, 11, 28);
+      let bestId: string | null = null;
+      let bestDist = hitRadius;
+      for (const entry of this.busModels.values()) {
+        const d = Math.hypot(entry.x - groundPt.x, entry.z - groundPt.z);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = entry.id;
+        }
+      }
+      return bestId;
+    }
+    return null;
   }
 
-  private pickStopAtPointer(): string | null {
+  private pickStopAtPointer(groundPt?: THREE.Vector3 | null, isTouch = false): string | null {
     const proxies: THREE.Object3D[] = [];
     for (const h of this.stopModels.values()) proxies.push(h.hitProxy);
     if (proxies.length === 0) return null;
     const hits = this.raycaster.intersectObjects(proxies, false);
-    return hits.length > 0 && hits[0].object.userData?.stopId
-      ? (hits[0].object.userData.stopId as string)
-      : null;
+    if (hits.length > 0 && hits[0].object.userData?.stopId) {
+      return hits[0].object.userData.stopId as string;
+    }
+    if (isTouch && groundPt) {
+      const hitRadius = THREE.MathUtils.clamp(this.cameraRig.getDistance() * 0.038, 12, 30);
+      let bestId: string | null = null;
+      let bestDist = hitRadius;
+      for (const stop of this.latestStops.values()) {
+        const d = Math.hypot(stop.x - groundPt.x, stop.y - groundPt.z);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = stop.id;
+        }
+      }
+      return bestId;
+    }
+    return null;
   }
 
   private buildPlacementTarget(
@@ -832,33 +987,108 @@ export class SceneManager {
     };
   }
 
+  private getTwoPointerMetrics(): { dist: number; angle: number; midY: number } | null {
+    if (this.activePointers.size < 2) return null;
+    const iter = this.activePointers.values();
+    const a = iter.next().value;
+    const b = iter.next().value;
+    if (!a || !b) return null;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    return {
+      dist: Math.max(12, Math.hypot(dx, dy)),
+      angle: Math.atan2(dy, dx),
+      midY: (a.y + b.y) * 0.5,
+    };
+  }
+
   private onPointerDown = (e: PointerEvent) => {
-    this.isPointerDown = true;
-    this.isRotating = e.button === 2 || e.shiftKey;
-    this.lastPointerPos = { x: e.clientX, y: e.clientY };
-    this.draggedDistance = 0;
+    this.activePointers.set(e.pointerId, {
+      x: e.clientX,
+      y: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerType: e.pointerType,
+    });
+
+    if (this.activePointers.size === 1) {
+      this.primaryPointerId = e.pointerId;
+      this.isPointerDown = true;
+      this.isRotating = e.button === 2 || e.button === 1 || e.shiftKey;
+      this.hadMultiTouch = false;
+      this.lastPointerPos = { x: e.clientX, y: e.clientY };
+      this.draggedDistance = 0;
+    } else if (this.activePointers.size >= 2) {
+      this.hadMultiTouch = true;
+      this.isPointerDown = true;
+      this.cameraRig.cancelFollowIfActive(this.callbacks.onFollowCanceled);
+      const metrics = this.getTwoPointerMetrics();
+      if (metrics) {
+        this.prevPinchDist = metrics.dist;
+        this.prevPinchAngle = metrics.angle;
+        this.prevPinchMidY = metrics.midY;
+      }
+    }
   };
 
   private onPointerMove = (e: PointerEvent) => {
-    const dx = e.clientX - this.lastPointerPos.x;
-    const dy = e.clientY - this.lastPointerPos.y;
-    this.lastPointerPos = { x: e.clientX, y: e.clientY };
+    const tracked = this.activePointers.get(e.pointerId);
+    if (tracked) {
+      const dx = e.clientX - tracked.x;
+      const dy = e.clientY - tracked.y;
+      tracked.x = e.clientX;
+      tracked.y = e.clientY;
 
-    if (this.isPointerDown) {
-      this.draggedDistance += Math.hypot(dx, dy);
-      if (this.isRotating) {
-        this.cameraRig.applyDragRotate(dx, dy);
-      } else {
-        if (this.draggedDistance > 8) {
-          this.cameraRig.cancelFollowIfActive(this.callbacks.onFollowCanceled);
+      if (this.activePointers.size >= 2) {
+        const metrics = this.getTwoPointerMetrics();
+        if (metrics && this.prevPinchDist > 0) {
+          const ratio = this.prevPinchDist / metrics.dist;
+          this.cameraRig.applyPinchZoom(ratio);
+
+          let dAngle = metrics.angle - this.prevPinchAngle;
+          while (dAngle > Math.PI) dAngle -= Math.PI * 2;
+          while (dAngle < -Math.PI) dAngle += Math.PI * 2;
+          if (Math.abs(dAngle) > 0.002) {
+            this.cameraRig.applyTwistRotate(dAngle);
+          }
+
+          const dMidY = metrics.midY - this.prevPinchMidY;
+          if (Math.abs(dMidY) > 0.5) {
+            this.cameraRig.applyTwoFingerTilt(dMidY);
+          }
+
+          this.prevPinchDist = metrics.dist;
+          this.prevPinchAngle = metrics.angle;
+          this.prevPinchMidY = metrics.midY;
         }
-        this.cameraRig.applyDragPan(dx, dy);
+        return;
       }
-      return;
+
+      if (this.isPointerDown && this.primaryPointerId === e.pointerId) {
+        this.draggedDistance += Math.hypot(dx, dy);
+        if (this.isRotating) {
+          this.cameraRig.applyDragRotate(dx, dy);
+        } else {
+          if (this.draggedDistance > 8) {
+            this.cameraRig.cancelFollowIfActive(this.callbacks.onFollowCanceled);
+          }
+          this.cameraRig.applyDragPan(dx, dy);
+        }
+        return;
+      }
     }
 
+    // Touch devices do not have passive mouse hover
+    if (e.pointerType === 'touch') return;
+
+    const dx = e.clientX - this.lastPointerPos.x;
+    const dy = e.clientY - this.lastPointerPos.y;
+    void dx;
+    void dy;
+    this.lastPointerPos = { x: e.clientX, y: e.clientY };
+
     const groundPt = this.screenToGround(e.clientX, e.clientY);
-    this.hoveredStopId = this.pickStopAtPointer();
+    this.hoveredStopId = this.pickStopAtPointer(groundPt, false);
 
     const isPlacingStop =
       this.tool === 'place_bus_stop' ||
@@ -961,10 +1191,10 @@ export class SceneManager {
       }
 
       if (this.tool === 'inspect') {
-        const hitBus = this.pickBusAtPointer();
+        const hitBus = this.pickBusAtPointer(groundPt, false);
         const nextHoveredLine =
           !hitBus && !this.hoveredStopId && groundPt
-            ? this.lineLayer.pickLineAt(groundPt.x, groundPt.z, this.cameraRig.getDistance())
+            ? this.lineLayer.pickLineAt(groundPt.x, groundPt.z, this.cameraRig.getDistance(), 1)
             : null;
         this.lineLayer.setHoveredLineId(nextHoveredLine);
         this.renderer.domElement.style.cursor =
@@ -987,16 +1217,48 @@ export class SceneManager {
     }
   };
 
+  private onPointerCancel = (e: PointerEvent) => {
+    this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size === 0) {
+      this.isPointerDown = false;
+      this.isRotating = false;
+      this.primaryPointerId = null;
+      this.hadMultiTouch = false;
+    }
+  };
+
   private onPointerUp = (e: PointerEvent) => {
-    const wasClick = this.isPointerDown && !this.isRotating && this.draggedDistance < 7;
-    this.isPointerDown = false;
-    this.isRotating = false;
+    const tracked = this.activePointers.get(e.pointerId);
+    this.activePointers.delete(e.pointerId);
+
+    const isTouch = e.pointerType === 'touch' || tracked?.pointerType === 'touch';
+    const tapThreshold = isTouch ? 12 : 7;
+    const wasClick =
+      this.isPointerDown &&
+      !this.isRotating &&
+      !this.hadMultiTouch &&
+      this.activePointers.size === 0 &&
+      this.draggedDistance < tapThreshold;
+
+    if (this.activePointers.size === 0) {
+      this.isPointerDown = false;
+      this.isRotating = false;
+      this.primaryPointerId = null;
+      this.hadMultiTouch = false;
+    } else if (this.activePointers.size === 1) {
+      const remainingEntry = this.activePointers.entries().next().value;
+      if (remainingEntry) {
+        this.primaryPointerId = remainingEntry[0];
+      }
+      this.prevPinchDist = 0;
+    }
 
     if (!wasClick) return;
     const groundPt = this.screenToGround(e.clientX, e.clientY);
+    const hitRadiusMult = isTouch ? 1.6 : 1.0;
 
     if (this.debugGraphVisible && this.tool === 'inspect' && groundPt && this.currentRoadGraph) {
-      const nodeId = this.findNearestRoadNode(groundPt.x, groundPt.z, 40);
+      const nodeId = this.findNearestRoadNode(groundPt.x, groundPt.z, 40 * hitRadiusMult);
       if (nodeId) {
         if (!this.debugProbeStartNodeId || this.debugProbeStartNodeId === nodeId) {
           this.debugProbeStartNodeId = nodeId;
@@ -1038,7 +1300,7 @@ export class SceneManager {
     }
 
     if (this.tool === 'plan_line' || this.tool === 'edit_line') {
-      const hitStop = this.pickStopAtPointer();
+      const hitStop = this.pickStopAtPointer(groundPt, isTouch);
       if (hitStop) {
         if (this.tool === 'edit_line') {
           this.callbacks.onEditLinePickExistingStop?.(hitStop);
@@ -1064,14 +1326,14 @@ export class SceneManager {
     const isPlacingStop = this.tool === 'place_bus_stop' || this.tool === 'place_tram_stop';
 
     if (this.tool === 'inspect') {
-      const hitBus = this.pickBusAtPointer();
+      const hitBus = this.pickBusAtPointer(groundPt, isTouch);
       if (hitBus) {
         this.callbacks.onClickBus?.(hitBus);
         return;
       }
     }
 
-    const hitStop = this.pickStopAtPointer();
+    const hitStop = this.pickStopAtPointer(groundPt, isTouch);
     if (hitStop && !isPlacingStop) {
       this.callbacks.onClickStop(hitStop);
       return;
@@ -1091,7 +1353,8 @@ export class SceneManager {
         const hitLine = this.lineLayer.pickLineAt(
           groundPt.x,
           groundPt.z,
-          this.cameraRig.getDistance()
+          this.cameraRig.getDistance(),
+          hitRadiusMult
         );
         if (hitLine) {
           this.callbacks.onClickLine?.(hitLine);
@@ -1134,6 +1397,7 @@ export class SceneManager {
     el.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerCancel);
     el.addEventListener('wheel', this.onWheel, { passive: false });
     el.addEventListener('contextmenu', this.onContextMenu);
     window.addEventListener('keydown', this.onKeyDown);
@@ -1160,11 +1424,27 @@ export class SceneManager {
     );
 
     const camDist = this.cameraRig.getDistance();
+    const camYaw = this.cameraRig.getYaw();
     for (const tile of this.tileHandles.values()) {
-      tile.updateLOD(camDist, this.cameraRig.target.x, this.cameraRig.target.z);
+      tile.updateLOD(camDist, this.cameraRig.target.x, this.cameraRig.target.z, camYaw);
     }
     if (zoomBandChanged) {
       this.lineLayer.sync(this.currentRoadGraph, this.currentLines, zoomBand, true);
+    }
+
+    if (this.searchPinRemainingSec > 0) {
+      this.searchPinRemainingSec = Math.max(0, this.searchPinRemainingSec - dt);
+      const fade = Math.min(1, this.searchPinRemainingSec / 1.0);
+      const pulse = 1 + 0.32 * Math.sin(this.elapsedSec * 5.2);
+      const pinScale = THREE.MathUtils.clamp(camDist / 320, 0.72, 2.2);
+      this.searchPinGroup.scale.setScalar(pinScale);
+      this.searchPinRing.scale.setScalar(pulse);
+      this.searchPinRingMat.opacity = 0.78 * fade;
+      this.searchPinStemMat.opacity = 0.88 * fade;
+      this.searchPinCoreMat.opacity = 0.96 * fade;
+      if (this.searchPinRemainingSec === 0) {
+        this.searchPinGroup.visible = false;
+      }
     }
 
     this.updateStops60Fps();
@@ -1181,6 +1461,7 @@ export class SceneManager {
     el.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
     el.removeEventListener('wheel', this.onWheel);
     el.removeEventListener('contextmenu', this.onContextMenu);
     window.removeEventListener('keydown', this.onKeyDown);
@@ -1201,6 +1482,12 @@ export class SceneManager {
     this.voidGeo.dispose();
 
     this.hoverGhostGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        (obj.material as THREE.Material).dispose();
+      }
+    });
+    this.searchPinGroup.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();
         (obj.material as THREE.Material).dispose();

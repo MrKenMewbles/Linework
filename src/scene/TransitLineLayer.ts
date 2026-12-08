@@ -78,9 +78,14 @@ export class TransitLineLayer {
     return this.linePickEntries.find((l) => l.lineId === lineId);
   }
 
-  pickLineAt(gx: number, gz: number, cameraDistance: number): string | null {
+  pickLineAt(
+    gx: number,
+    gz: number,
+    cameraDistance: number,
+    hitRadiusMultiplier = 1
+  ): string | null {
     if (this.linePickEntries.length === 0) return null;
-    const hitRadius = THREE.MathUtils.clamp(cameraDistance * 0.022, 6.5, 24);
+    const hitRadius = THREE.MathUtils.clamp(cameraDistance * 0.022, 6.5, 24) * hitRadiusMultiplier;
     const maxDistSq = hitRadius * hitRadius;
     let bestLineId: string | null = null;
     let bestDistSq = maxDistSq;

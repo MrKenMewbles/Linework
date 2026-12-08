@@ -8,9 +8,11 @@ import {
   BarChart3,
   Clock,
   Compass,
+  Gauge,
   MapPin,
   Repeat,
   Route,
+  ShieldCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -19,14 +21,16 @@ import {
   type LineDetailedAnalytics,
 } from '../../core';
 import { InfoTip, ModeGlyph } from './InfoTip';
-import { fmtDist, fmtEuroExact, POI_KIND_LABELS } from '../utils/format';
+import { fmtDist, fmtEuro, fmtEuroExact, POI_KIND_LABELS } from '../utils/format';
 
 interface LineAnalyticsModalProps {
   open: boolean;
   analytics: LineDetailedAnalytics | null;
+  cashCents?: number;
   isLoadMapActive: boolean;
   onClose: () => void;
   onToggleLoadMap: (lineId: string) => void;
+  onBuildBusLane?: (lineId: string) => void;
   onSelectStop: (stopId: string) => void;
 }
 
@@ -47,15 +51,23 @@ function loadTextColor(pct: number): string {
 export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
   open,
   analytics,
+  cashCents = 0,
   isLoadMapActive,
   onClose,
   onToggleLoadMap,
+  onBuildBusLane,
   onSelectStop,
 }) => {
   if (!open || !analytics) return null;
 
   const netCents = analytics.todayRevenueCents - analytics.todayCostCents;
   const modeMeta = TRANSIT_MODE_LABELS[analytics.mode];
+  const peakLeg =
+    analytics.bottleneckLegIndex !== null ? analytics.legs[analytics.bottleneckLegIndex] : null;
+  const trafficLeg =
+    analytics.trafficBottleneckLegIndex !== null
+      ? analytics.legs[analytics.trafficBottleneckLegIndex]
+      : null;
 
   return (
     <div
@@ -198,6 +210,57 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
             </div>
           </div>
 
+          {/* Bottleneck & Traffic Diagnosis Card */}
+          {(analytics.bottleneckTip ||
+            (analytics.mode !== 'tram' && analytics.busLaneCostCents > 0) ||
+            analytics.hasBusLaneCoveragePct > 0) && (
+            <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-white">
+                  <Gauge className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Узкое горлышко линии</span>
+                  {analytics.mode === 'tram' ? (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-medium">
+                      Иммунитет к пробкам
+                    </span>
+                  ) : analytics.hasBusLaneCoveragePct > 0 ? (
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-mono">
+                      Выделенка {analytics.hasBusLaneCoveragePct}%
+                    </span>
+                  ) : null}
+                </div>
+                {analytics.bottleneckTip && (
+                  <p className="text-xs text-slate-300 leading-snug">{analytics.bottleneckTip}</p>
+                )}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400 font-mono tabular-nums">
+                  {peakLeg && (
+                    <span>
+                      Пик: {peakLeg.fromStopName} → {peakLeg.toStopName} ({peakLeg.loadFactorPct}%)
+                    </span>
+                  )}
+                  {trafficLeg && trafficLeg.trafficDelayMin >= 0.3 && (
+                    <span className="text-amber-300">
+                      Пробки: +{trafficLeg.trafficDelayMin.toFixed(1)} мин на {trafficLeg.fromStopName} →{' '}
+                      {trafficLeg.toStopName}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {onBuildBusLane && analytics.mode !== 'tram' && analytics.busLaneCostCents > 0 && (
+                <button
+                  onClick={() => onBuildBusLane(analytics.lineId)}
+                  disabled={cashCents < analytics.busLaneCostCents}
+                  className="shrink-0 flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-semibold text-xs transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  title={`Оснастить ${analytics.busLaneUpgradeMeters} м маршрута выделенной полосой (-80% потерь в пробках)`}
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Построить выделенку ({fmtEuro(analytics.busLaneCostCents)})</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Main 2-column content */}
           <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
             {/* Left 3 columns: Route legs & stops */}
@@ -276,10 +339,22 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                               style={{ width: `${Math.min(100, Math.max(4, leg.loadFactorPct))}%` }}
                             />
                           </div>
-                          <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
-                            {leg.travelTimeMin.toFixed(1)} мин · {fmtDist(leg.lengthMeters)} ·{' '}
-                            {leg.loadFactorPct}%
-                          </span>
+                          <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                            {leg.hasBusLane && analytics.mode !== 'tram' && (
+                              <span className="px-1 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[10px]">
+                                ВП
+                              </span>
+                            )}
+                            {leg.trafficDelayMin >= 0.3 && (
+                              <span className="px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">
+                                +{leg.trafficDelayMin.toFixed(1)}м
+                              </span>
+                            )}
+                            <span>
+                              {leg.travelTimeMin.toFixed(1)} мин · {fmtDist(leg.lengthMeters)} ·{' '}
+                              {leg.loadFactorPct}%
+                            </span>
+                          </div>
                         </div>
                       </div>
                     ))}

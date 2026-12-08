@@ -1,6 +1,8 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   STOP_CATCHMENT_RADIUS_M,
+  getEdgeCongestion,
   type BlueprintLineForecast,
   type DemandCellAnalytics,
   type LineDetailedAnalytics,
@@ -274,9 +276,10 @@ function createOverlayPlane(
  */
 export function buildOrganicOverlayHeatmap(
   analytics: DemandCellAnalytics[],
-  mode: Exclude<OverlayMapMode, 'none'>,
+  mode: Exclude<OverlayMapMode, 'none' | 'traffic'>,
   roadGraph: RoadGraph | null,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isMobile = false
 ): OverlayMeshHandle {
   const group = new THREE.Group();
   const disposables: Array<() => void> = [];
@@ -286,7 +289,7 @@ export function buildOrganicOverlayHeatmap(
   }
 
   const bounds = computeCellsBounds(analytics, 240);
-  const res = 224;
+  const res = isMobile ? 128 : 224;
   const grid = createGaussianGrid(bounds, res, mode === 'coverage' ? 115 : 138, 2.15);
 
   const valGrid = new Float32Array(res * res);
@@ -325,7 +328,7 @@ export function buildOrganicOverlayHeatmap(
     }
   });
 
-  const outSize = 512;
+  const outSize = isMobile ? 256 : 512;
   const { outCanvas, ctx } = rasterizeAndUpscaleField(res, outSize, (i, data, o) => {
     const w = grid.wtGrid[i];
     if (w < 0.04) return;
@@ -383,7 +386,8 @@ export function buildBlueprintPreviewGroup(
   forecast: BlueprintLineForecast | null,
   mode: TransitMode,
   roadGraph: RoadGraph | null,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isMobile = false
 ): OverlayMeshHandle {
   const group = new THREE.Group();
   const disposables: Array<() => void> = [];
@@ -398,7 +402,7 @@ export function buildBlueprintPreviewGroup(
   // 1. Smooth organic cumulative destination-demand heatmap from the planned stops
   if (forecast && forecast.cells.length > 0) {
     const bounds = computeCellsBounds(forecast.cells, 220);
-    const res = 200;
+    const res = isMobile ? 128 : 200;
     const grid = createGaussianGrid(bounds, res, 132, 2.1);
     const desireGrid = new Float32Array(res * res);
     const coverGrid = new Float32Array(res * res);
@@ -411,7 +415,7 @@ export function buildBlueprintPreviewGroup(
       }
     });
 
-    const outSize = 512;
+    const outSize = isMobile ? 256 : 512;
     const { outCanvas, ctx } = rasterizeAndUpscaleField(res, outSize, (i, data, o) => {
       const w = grid.wtGrid[i];
       if (w < 0.05) return;
@@ -976,7 +980,8 @@ export function buildLineLoadOverlayGroup(
 export function buildLineEditDemandGroup(
   overlay: LineEditDemandOverlay,
   roadGraph: RoadGraph | null,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isMobile = false
 ): OverlayMeshHandle {
   const group = new THREE.Group();
   const disposables: Array<() => void> = [];
@@ -986,7 +991,7 @@ export function buildLineEditDemandGroup(
   }
 
   const bounds = computeCellsBounds(overlay.cells, 220);
-  const res = 200;
+  const res = isMobile ? 128 : 200;
   const grid = createGaussianGrid(bounds, res, 130, 2.1);
   const desireGrid = new Float32Array(res * res);
   const directGrid = new Float32Array(res * res);
@@ -1003,7 +1008,7 @@ export function buildLineEditDemandGroup(
     }
   });
 
-  const outSize = 512;
+  const outSize = isMobile ? 256 : 512;
   const { outCanvas, ctx } = rasterizeAndUpscaleField(res, outSize, (i, data, o) => {
     const w = grid.wtGrid[i];
     if (w < 0.05) return;
@@ -1041,6 +1046,97 @@ export function buildLineEditDemandGroup(
   });
 
   createOverlayPlane(outCanvas, bounds, 0.29, 0.78, 4, maxAnisotropy, group, disposables);
+
+  return {
+    group,
+    dispose: () => {
+      for (const d of disposables) d();
+    },
+  };
+}
+
+/**
+ * Renders live 3D road-level traffic congestion ribbons across the city street network:
+ *  - Dedicated bus lanes & tram corridors -> bright emerald / cyan (free-flow)
+ *  - Moderate rush-hour congestion (0.22..0.48) -> amber
+ *  - Heavy congestion (>= 0.48) -> bright crimson
+ * Merged into <= 4 draw calls for 60 FPS mobile WebKit performance.
+ */
+export function buildTrafficOverlayGroup(
+  roadGraph: RoadGraph | null,
+  simTimeSec: number
+): OverlayMeshHandle {
+  const group = new THREE.Group();
+  const disposables: Array<() => void> = [];
+
+  if (!roadGraph) {
+    return { group, dispose: () => {} };
+  }
+
+  const busLaneGeos: THREE.BufferGeometry[] = [];
+  const freeGeos: THREE.BufferGeometry[] = [];
+  const moderateGeos: THREE.BufferGeometry[] = [];
+  const heavyGeos: THREE.BufferGeometry[] = [];
+
+  for (const edge of Object.values(roadGraph.edges)) {
+    if (edge.points.length < 2) continue;
+    const yPos = edge.layer > 0 ? 0.34 + edge.layer * 0.4 : 0.38;
+    const width = Math.max(2.6, Math.min(7.5, edge.widthMeters * 0.62));
+
+    if (edge.busLane) {
+      const g = buildFlatTransitRibbonGeometry(edge.points, width + 0.8, yPos + 0.04, 0);
+      if (g) busLaneGeos.push(g);
+      continue;
+    }
+
+    if (edge.roadClass === 'tram') {
+      const g = buildFlatTransitRibbonGeometry(edge.points, width * 0.75, yPos + 0.02, 0);
+      if (g) freeGeos.push(g);
+      continue;
+    }
+
+    const congestion = getEdgeCongestion(edge, simTimeSec);
+    if (congestion >= 0.46) {
+      const g = buildFlatTransitRibbonGeometry(edge.points, width, yPos + 0.03, 0);
+      if (g) heavyGeos.push(g);
+    } else if (congestion >= 0.22) {
+      const g = buildFlatTransitRibbonGeometry(edge.points, width * 0.9, yPos + 0.02, 0);
+      if (g) moderateGeos.push(g);
+    } else if (edge.roadClass === 'primary' || edge.roadClass === 'secondary') {
+      const g = buildFlatTransitRibbonGeometry(edge.points, width * 0.72, yPos + 0.01, 0);
+      if (g) freeGeos.push(g);
+    }
+  }
+
+  const addLayer = (
+    geos: THREE.BufferGeometry[],
+    color: number,
+    opacity: number,
+    renderOrder: number
+  ) => {
+    if (geos.length === 0) return;
+    const merged = mergeGeometries(geos, false);
+    for (const g of geos) g.dispose();
+    if (!merged) return;
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.renderOrder = renderOrder;
+    group.add(mesh);
+    disposables.push(() => {
+      merged.dispose();
+      mat.dispose();
+    });
+  };
+
+  addLayer(freeGeos, 0x10b981, 0.42, 4);
+  addLayer(moderateGeos, 0xf59e0b, 0.68, 5);
+  addLayer(heavyGeos, 0xf43f5e, 0.84, 6);
+  addLayer(busLaneGeos, 0x22d3ee, 0.9, 7);
 
   return {
     group,

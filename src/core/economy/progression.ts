@@ -125,8 +125,11 @@ export function evaluateCompanyMilestones(
   }
 
   if (mutate) {
-    // Base 1 star + up to 4 stars earned from milestones (clamped 1..5)
-    company.starRating = Math.min(5, 1 + company.completedMilestones.length);
+    // Base 1 star + stars earned from milestones and live city contracts (clamped 1..5)
+    company.starRating = Math.min(
+      5,
+      1 + company.completedMilestones.length + (company.contractBonusStars ?? 0)
+    );
   }
 
   return { milestones, newlyCompleted };

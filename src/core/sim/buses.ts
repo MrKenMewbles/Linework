@@ -9,10 +9,38 @@ import {
   type VisualEvent,
   type WorldState,
 } from '../state';
-import { samplePolyline } from '../map/roadGraph';
+import type { BusModelId } from '../commands';
+import {
+  samplePolyline,
+  samplePolylineChassisPose,
+  sampleUpcomingTurnSeverity,
+} from '../map/roadGraph';
 import type { FinanceManager } from '../economy/finance';
 import type { TransitRouter } from './transitGraph';
 import { STOP_MAX_QUEUE } from './passengers';
+import {
+  evaluateLegTraffic,
+  findRoadEdgeAtLegDistance,
+  getVehicleTrafficSpeedMultiplier,
+} from './traffic';
+
+interface VehicleDynamicsProfile {
+  accelMps2: number;
+  brakeMps2: number;
+  cornerGripFactor: number;
+  wheelbaseMeters: number;
+}
+
+const VEHICLE_DYNAMICS: Record<BusModelId, VehicleDynamicsProfile> = {
+  minibus: { accelMps2: 2.35, brakeMps2: 3.4, cornerGripFactor: 1.12, wheelbaseMeters: 4.5 },
+  diesel: { accelMps2: 1.65, brakeMps2: 2.95, cornerGripFactor: 1.0, wheelbaseMeters: 6.8 },
+  articulated: { accelMps2: 1.32, brakeMps2: 2.65, cornerGripFactor: 0.9, wheelbaseMeters: 9.2 },
+  electric: { accelMps2: 2.05, brakeMps2: 3.15, cornerGripFactor: 1.05, wheelbaseMeters: 7.0 },
+  trolleybus: { accelMps2: 1.95, brakeMps2: 3.05, cornerGripFactor: 1.0, wheelbaseMeters: 6.9 },
+  trolleybus_artic: { accelMps2: 1.45, brakeMps2: 2.7, cornerGripFactor: 0.92, wheelbaseMeters: 9.4 },
+  tram_classic: { accelMps2: 1.45, brakeMps2: 2.55, cornerGripFactor: 0.95, wheelbaseMeters: 8.6 },
+  tram_modern: { accelMps2: 1.58, brakeMps2: 2.65, cornerGripFactor: 0.96, wheelbaseMeters: 10.4 },
+};
 
 function getActiveLegs(line: TransitLineState, direction: 1 | -1): LineLeg[] {
   if (direction === 1 || line.isLoop || line.returnLegs.length === 0) {
@@ -51,7 +79,8 @@ function getEventBonusFareAt(state: WorldState, stopId: string): number {
 }
 
 /**
- * Advances all buses along smoothed road polylines, handles realistic passenger boarding/alighting/transfers,
+ * Advances all buses along smoothed road polylines with realistic acceleration, curvature-based cornering
+ * deceleration, smooth stop braking, two-axle cornering paths, passenger boarding/alighting/transfers,
  * per-km fuel costs, headway recording, and optional anti-bunching spacing hold.
  */
 export function stepBuses(
@@ -79,6 +108,7 @@ export function stepBuses(
     }
     const company = state.companies[bus.companyId];
     const spec = BUS_MODELS[bus.modelId];
+    const dyn = VEHICLE_DYNAMICS[bus.modelId] ?? VEHICLE_DYNAMICS.diesel;
 
     // Currently dwelling or holding at a stop
     if (bus.dwellRemainingSec > 0) {
@@ -133,9 +163,57 @@ export function stepBuses(
     const leg = legs[bus.legIndex];
 
     const speedMult = getBusSpeedMultiplierAt(state, bus.x, bus.y);
-    const cruiseMps = (spec.maxSpeedKmh / 3.6) * 0.72 * speedMult;
-    bus.speedMps = cruiseMps;
-    const stepDist = cruiseMps * dtMoveSec;
+    const currentEdge = findRoadEdgeAtLegDistance(state.roadGraph, leg, bus.distanceOnLeg);
+    const trafficMult = getVehicleTrafficSpeedMultiplier(spec.mode, currentEdge, state.simTimeSec);
+    const roadSpeedCapKmh = currentEdge ? Math.max(26, currentEdge.speedKmh * 1.04) : spec.maxSpeedKmh;
+    const straightCruiseMps =
+      (Math.min(spec.maxSpeedKmh, roadSpeedCapKmh) / 3.6) * 0.92 * speedMult * trafficMult;
+
+    // 1. Curvature-dependent cornering speed limit (gentle bend vs 90-degree intersection vs hairpin)
+    const prevSpeed = Number.isFinite(bus.speedMps) ? Math.max(0, bus.speedMps) : 0;
+    const lookaheadMeters = Math.max(22, prevSpeed * 2.5 + 10);
+    const turnInfo = sampleUpcomingTurnSeverity(leg.polyline, bus.distanceOnLeg, lookaheadMeters);
+    let cornerApproachMps = Infinity;
+    if (turnInfo.maxTurnRad > 0.16) {
+      const clampedTurn = Math.min(Math.PI, turnInfo.maxTurnRad);
+      const cornerApexMps =
+        (2.4 + 8.6 * Math.exp(-1.24 * (clampedTurn - 0.16))) * dyn.cornerGripFactor * speedMult;
+      if (turnInfo.distToTurnMeters <= 4.5) {
+        cornerApproachMps = cornerApexMps;
+      } else {
+        const brakeMarginDist = Math.max(0, turnInfo.distToTurnMeters - 4.5);
+        cornerApproachMps = Math.sqrt(
+          cornerApexMps * cornerApexMps + 2 * (dyn.brakeMps2 * 0.72) * brakeMarginDist
+        );
+      }
+    }
+
+    // 2. Smooth deceleration approaching the next stop
+    const distToStop = Math.max(0, leg.lengthMeters - bus.distanceOnLeg);
+    const stopApproachMps =
+      distToStop < 38
+        ? Math.sqrt(Math.max(2.6, 2 * (dyn.brakeMps2 * 0.65) * distToStop))
+        : Infinity;
+
+    const targetSpeedMps = Math.max(
+      1.5,
+      Math.min(straightCruiseMps, cornerApproachMps, stopApproachMps)
+    );
+
+    // 3. Integrate velocity smoothly with responsive real-time vehicle launch torque & braking
+    const dtVelSec = dtSimSec * 0.88;
+    let nextSpeed = prevSpeed;
+    if (targetSpeedMps > prevSpeed) {
+      const speedRatio = Math.min(1, prevSpeed / Math.max(4, straightCruiseMps));
+      const torqueFactor = 1.2 - 0.38 * speedRatio;
+      nextSpeed = Math.min(targetSpeedMps, prevSpeed + dyn.accelMps2 * torqueFactor * dtVelSec);
+    } else {
+      nextSpeed = Math.max(targetSpeedMps, prevSpeed - dyn.brakeMps2 * dtVelSec);
+    }
+
+    const avgSpeed = (prevSpeed + nextSpeed) * 0.5;
+    bus.speedMps = nextSpeed;
+    const stepDist = avgSpeed * dtMoveSec;
     bus.distanceOnLeg += stepDist;
     bus.odometerMeters += stepDist;
 
@@ -148,11 +226,12 @@ export function stepBuses(
       }
     }
 
-    if (bus.distanceOnLeg >= leg.lengthMeters) {
+    if (bus.distanceOnLeg >= leg.lengthMeters - 0.35) {
       // Record how many passengers this bus carried across the completed segment
       leg.todayRidersCarried = (leg.todayRidersCarried ?? 0) + bus.passengers.length;
       // Arrived at leg.toStopId
       const arrivedStopId = leg.toStopId;
+      bus.speedMps = 0;
       handleBusStopArrival(
         state,
         bus,
@@ -187,7 +266,7 @@ export function stepBuses(
         bus.angle = pose.angle;
       }
     } else {
-      const pose = samplePolyline(leg.polyline, bus.distanceOnLeg);
+      const pose = samplePolylineChassisPose(leg.polyline, bus.distanceOnLeg, dyn.wheelbaseMeters);
       const laneOffset = line.mode === 'tram' ? 0 : 1.05;
       const rx = -Math.sin(pose.angle);
       const ry = Math.cos(pose.angle);
@@ -276,12 +355,13 @@ function handleBusStopArrival(
 
   if (line.isLoop) {
     const n = line.legs.length;
-    let accDist = 0;
+    let accRideSec = 0;
     for (let step = 0; step < n; step++) {
       const uLeg = line.legs[(bus.legIndex + 1 + step) % n];
       if (uLeg.toStopId === stopId) break;
-      accDist += uLeg.lengthMeters;
-      const rideSec = accDist / effectiveSpeedMps + step * 10;
+      const legTraffic = evaluateLegTraffic(state.roadGraph, uLeg, line.mode, state.simTimeSec);
+      accRideSec += uLeg.lengthMeters / Math.max(1.2, effectiveSpeedMps * legTraffic.speedMultiplier);
+      const rideSec = accRideSec + step * 10;
       const prev = upcomingRideSecByStop.get(uLeg.toStopId);
       if (prev === undefined || rideSec < prev) {
         upcomingRideSecByStop.set(uLeg.toStopId, rideSec);
@@ -299,15 +379,16 @@ function handleBusStopArrival(
     if (line.returnLegs.length > 0) {
       upcomingToStopIds = new Set<string>();
     }
-    let accDist = 0;
+    let accRideSec = 0;
     for (let step = 0; step < upcomingLegs.length; step++) {
       const uLeg = upcomingLegs[step];
       if (upcomingToStopIds) {
         upcomingToStopIds.add(uLeg.toStopId);
       }
       if (uLeg.toStopId === stopId) break;
-      accDist += uLeg.lengthMeters;
-      const rideSec = accDist / effectiveSpeedMps + step * 10;
+      const legTraffic = evaluateLegTraffic(state.roadGraph, uLeg, line.mode, state.simTimeSec);
+      accRideSec += uLeg.lengthMeters / Math.max(1.2, effectiveSpeedMps * legTraffic.speedMultiplier);
+      const rideSec = accRideSec + step * 10;
       const prev = upcomingRideSecByStop.get(uLeg.toStopId);
       if (prev === undefined || rideSec < prev) {
         upcomingRideSecByStop.set(uLeg.toStopId, rideSec);
@@ -419,7 +500,12 @@ function handleBusStopArrival(
     if (company) {
       company.totalPassengersCarried += boardedCount;
       company.todayLedger.passengersCarried += boardedCount;
-      company.satisfaction = Math.min(100, company.satisfaction + boardedCount * 0.14);
+      // Quiet electric trolleybuses earn +15% rider comfort / satisfaction gain
+      const satisfactionGainMult = spec.mode === 'trolleybus' ? 1.15 : 1.0;
+      company.satisfaction = Math.min(
+        100,
+        company.satisfaction + boardedCount * 0.14 * satisfactionGainMult
+      );
       if (fareSumCents > 0) {
         finance.recordTransaction(company, 'fareRevenue', fareSumCents, line.id);
       }

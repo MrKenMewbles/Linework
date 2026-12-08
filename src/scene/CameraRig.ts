@@ -35,6 +35,10 @@ export class CameraRig {
     return this.distance;
   }
 
+  getYaw(): number {
+    return this.yaw;
+  }
+
   getZoomBand(): number {
     return this.currentZoomBand;
   }
@@ -94,6 +98,22 @@ export class CameraRig {
     const sinY = Math.sin(this.yaw);
     this.targetGoal.x += (-dx * cosY - dy * sinY) * panScale;
     this.targetGoal.z += (dx * sinY - dy * cosY) * panScale;
+  }
+
+  applyPinchZoom(ratio: number): void {
+    if (!Number.isFinite(ratio) || ratio <= 0) return;
+    const clampedRatio = THREE.MathUtils.clamp(ratio, 0.75, 1.35);
+    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * clampedRatio, 110, 1750);
+  }
+
+  applyTwistRotate(deltaRad: number): void {
+    if (!Number.isFinite(deltaRad)) return;
+    this.yawGoal -= THREE.MathUtils.clamp(deltaRad, -0.35, 0.35);
+  }
+
+  applyTwoFingerTilt(dy: number): void {
+    if (!Number.isFinite(dy)) return;
+    this.pitchGoal = THREE.MathUtils.clamp(this.pitchGoal + dy * 0.0045, 0.36, 1.38);
   }
 
   onKeyDown(code: string): void {

@@ -39,6 +39,13 @@ import { STOP_MAX_QUEUE } from './passengers';
 import type { SeededRng } from './prng';
 import type { TransitRouter } from './transitGraph';
 import { recomputeLineGeometry } from './lineGeometry';
+import {
+  computeLegTrafficDelaySec,
+  computeLineBusLaneUpgrade,
+  computeRoadGraphTrafficLoads,
+  rushHourTrafficCurve,
+} from './traffic';
+import { isCrisisGrantAvailable } from './handlers/fleetCommands';
 
 export function getUnlockableNeighbors(
   state: WorldState,
@@ -134,6 +141,7 @@ export function getLiveBusPoses(state: WorldState): LiveBusPose[] {
       angle: bus.angle,
       occupancy: bus.passengers.length,
       capacity: spec.capacity,
+      speedMps: bus.speedMps,
       dwelling: bus.dwellRemainingSec > 0,
       holding: bus.holdingForHeadway,
       layer: layer !== 0 ? layer : undefined,
@@ -191,6 +199,7 @@ export function applyLiveRuntimeSync(
     myCompany.totalPassengersCarried = snapshot.totalPassengersCarried;
     myCompany.todayLedger = { ...snapshot.todayLedger };
     myCompany.ledgerHistory = snapshot.ledgerHistory.map((d) => ({ ...d }));
+    myCompany.contracts = (snapshot.contracts ?? []).map((c) => ({ ...c }));
   }
 
   for (const sHud of snapshot.stops) {
@@ -371,6 +380,19 @@ export function buildHudSnapshot(
   const lines = Object.values(state.lines).map((l) => {
     const owner = state.companies[l.companyId];
     const perf = owner?.linePerformance[l.id] ?? createEmptyLinePerformance(l.id);
+    const busLaneUpgrade = computeLineBusLaneUpgrade(state.roadGraph, l);
+    let totalDelaySec = 0;
+    const baseEffSpeed = (l.mode === 'tram' ? 9.6 : 9.1) * 0.34;
+    for (const leg of l.legs) {
+      totalDelaySec += computeLegTrafficDelaySec(
+        state.roadGraph,
+        leg,
+        l.mode,
+        baseEffSpeed,
+        state.simTimeSec
+      );
+    }
+    const avgTrafficDelayMin = Math.round((totalDelaySec / 60) * 10) / 10;
     return {
       id: l.id,
       companyId: l.companyId,
@@ -393,6 +415,8 @@ export function buildHudSnapshot(
       },
       issues: l.issues.map((iss) => ({ ...iss })),
       isBroken: l.isBroken,
+      busLaneCostCents: busLaneUpgrade.costCents,
+      avgTrafficDelayMin,
     };
   });
 
@@ -425,8 +449,10 @@ export function buildHudSnapshot(
     buildingCount,
     sourceLabel: mvtCount > 0 ? 'MVT OSM' : 'Генерация',
     day: state.day,
+    simTimeSec: state.simTimeSec,
     timeOfDayLabel: `${hh}:${mm}`,
     demandMultiplier: Math.round(demandCurve.total * 100) / 100,
+    rushHourLevel: Math.round(rushHourTrafficCurve(state.simTimeSec) * 100) / 100,
     speed: state.speed,
     companyId: company.id,
     companyName: company.name,
@@ -446,6 +472,8 @@ export function buildHudSnapshot(
     todayLedger: { ...company.todayLedger },
     ledgerHistory: company.ledgerHistory.map((d) => ({ ...d })),
     milestones,
+    contracts: (company.contracts ?? []).map((c) => ({ ...c })),
+    crisisGrantAvailable: isCrisisGrantAvailable(company),
     activeEvents: state.activeEvents.map((e) => ({ ...e })),
     unlockableNeighbors,
     unlockedTileKeys: [...company.unlockedTileKeys],
@@ -485,7 +513,16 @@ export function serializeWorld(
       operatingSurplusCents: c.operatingSurplusCents,
       operatingPerHourCents: c.operatingPerHourCents,
       linePerformance,
+      contracts: (c.contracts ?? []).map((ct) => ({ ...ct })),
+      completedContractCount: c.completedContractCount ?? 0,
+      contractBonusStars: c.contractBonusStars ?? 0,
+      crisisGrantUsed: Boolean(c.crisisGrantUsed),
     };
+  }
+
+  const busLaneEdgeIds: string[] = [];
+  for (const edge of Object.values(state.roadGraph.edges)) {
+    if (edge.busLane) busLaneEdgeIds.push(edge.id);
   }
 
   return {
@@ -498,6 +535,7 @@ export function serializeWorld(
     rngState: rng.getState(),
     nextSeq: state.nextSeq,
     unlockedTileKeys: Object.keys(state.tiles) as TileKey[],
+    busLaneEdgeIds,
     companies,
     stops: Object.values(state.stops).map((s) => ({
       id: s.id,
@@ -563,6 +601,13 @@ export function loadSerializedWorld(
 
   const roadGraph = buildStitchedRoadGraph(loadedTiles);
   const demandCells = buildDemandCells(loadedTiles);
+  computeRoadGraphTrafficLoads(roadGraph, demandCells);
+  if (Array.isArray(save.busLaneEdgeIds)) {
+    for (const eid of save.busLaneEdgeIds) {
+      const e = roadGraph.edges[eid];
+      if (e) e.busLane = true;
+    }
+  }
   rng.setState(save.rngState);
 
   const companies: Record<string, CompanyState> = {};
@@ -576,6 +621,10 @@ export function loadSerializedWorld(
     companies[cid] = {
       ...c,
       linePerformance: restoredPerf,
+      contracts: Array.isArray(c.contracts) ? c.contracts.map((ct) => ({ ...ct })) : [],
+      completedContractCount: c.completedContractCount ?? 0,
+      contractBonusStars: c.contractBonusStars ?? 0,
+      crisisGrantUsed: Boolean(c.crisisGrantUsed),
     };
   }
 
@@ -615,6 +664,14 @@ export function loadSerializedWorld(
       totalAbandoned: st.totalAbandoned,
       lastDepartureByLine: {},
     };
+  }
+
+  // Re-apply saved busLaneEdgeIds after stop-induced edge splits so split IDs (e.g. e_12_a) also restore
+  if (Array.isArray(save.busLaneEdgeIds)) {
+    for (const eid of save.busLaneEdgeIds) {
+      const e = roadGraph.edges[eid];
+      if (e) e.busLane = true;
+    }
   }
 
   const state: WorldState = {

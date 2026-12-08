@@ -749,7 +749,7 @@ export function parseMvtTile(
 
   const tile = new VectorTile(new PbfReader(pbfData));
 
-  // 1. Transportation Name layer -> collect named street labels & spatial name hints
+  // 1. Transportation Name layer -> collect named street labels with exact road tangent angle
   const nameLayer = tile.layers.transportation_name;
   const namedSamples: Array<{ name: string; roadClass: RoadClass; x: number; y: number }> = [];
   if (nameLayer) {
@@ -763,10 +763,58 @@ export function parseMvtTile(
       const geom = f.loadGeometry();
       for (const line of geom) {
         if (line.length === 0) continue;
-        const midPt = line[Math.floor(line.length / 2)];
-        const m = tilePixelToLocalMeters(midPt.x, midPt.y, ext, tileId, originLat, originLon);
-        namedSamples.push({ name: rawName, roadClass: cls, x: m.x, y: m.y });
-        streetLabels.push({ name: rawName, roadClass: cls, x: m.x, y: m.y });
+        const pts: Vec2[] = line.map((pt) =>
+          tilePixelToLocalMeters(pt.x, pt.y, ext, tileId, originLat, originLon)
+        );
+        if (pts.length === 1) {
+          namedSamples.push({ name: rawName, roadClass: cls, x: pts[0].x, y: pts[0].y });
+          streetLabels.push({ name: rawName, roadClass: cls, x: pts[0].x, y: pts[0].y });
+          continue;
+        }
+        // Compute cumulative distances along polyline so we sample true geometric midpoints + tangent angle
+        const cumDist: number[] = [0];
+        let totalLen = 0;
+        for (let k = 1; k < pts.length; k++) {
+          totalLen += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y);
+          cumDist.push(totalLen);
+        }
+        const sampleAt = (targetDist: number) => {
+          for (let k = 1; k < pts.length; k++) {
+            if (cumDist[k] >= targetDist || k === pts.length - 1) {
+              const a = pts[k - 1];
+              const b = pts[k];
+              const segLen = Math.max(0.001, cumDist[k] - cumDist[k - 1]);
+              const t = Math.min(1, Math.max(0, (targetDist - cumDist[k - 1]) / segLen));
+              return {
+                x: a.x + (b.x - a.x) * t,
+                y: a.y + (b.y - a.y) * t,
+                angleRad: Math.atan2(b.y - a.y, b.x - a.x),
+              };
+            }
+          }
+          return { x: pts[0].x, y: pts[0].y, angleRad: 0 };
+        };
+
+        // Add spatial samples along the line so unnamed road segments inherit street names accurately
+        const sampleCount = Math.max(1, Math.min(4, Math.ceil(totalLen / 160)));
+        for (let s = 0; s < sampleCount; s++) {
+          const frac = (s + 0.5) / sampleCount;
+          const sp = sampleAt(totalLen * frac);
+          namedSamples.push({ name: rawName, roadClass: cls, x: sp.x, y: sp.y });
+        }
+
+        // Emit 1 or 2 road-aligned label anchors for long streets
+        const labelFracs = totalLen > 280 ? [0.3, 0.7] : [0.5];
+        for (const frac of labelFracs) {
+          const sp = sampleAt(totalLen * frac);
+          streetLabels.push({
+            name: rawName,
+            roadClass: cls,
+            x: sp.x,
+            y: sp.y,
+            angleRad: sp.angleRad,
+          });
+        }
       }
     }
   }

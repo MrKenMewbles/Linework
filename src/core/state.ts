@@ -46,8 +46,8 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     shortName: 'Мини',
     capacity: 22,
     purchaseCostCents: 110_000,
-    dailyUpkeepCents: 28_000,
-    perKmCostCents: 95,
+    dailyUpkeepCents: 9_500,
+    perKmCostCents: 35,
     maxSpeedKmh: 52,
     lengthMeters: 7.4,
     unlockStars: 1,
@@ -60,8 +60,8 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     shortName: 'Автобус',
     capacity: 55,
     purchaseCostCents: 220_000,
-    dailyUpkeepCents: 48_000,
-    perKmCostCents: 155,
+    dailyUpkeepCents: 16_000,
+    perKmCostCents: 55,
     maxSpeedKmh: 46,
     lengthMeters: 12.0,
     unlockStars: 1,
@@ -74,8 +74,8 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     shortName: 'Гармошка',
     capacity: 100,
     purchaseCostCents: 420_000,
-    dailyUpkeepCents: 74_000,
-    perKmCostCents: 210,
+    dailyUpkeepCents: 25_000,
+    perKmCostCents: 75,
     maxSpeedKmh: 40,
     lengthMeters: 18.0,
     unlockStars: 2,
@@ -88,8 +88,8 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     shortName: 'Электро',
     capacity: 68,
     purchaseCostCents: 380_000,
-    dailyUpkeepCents: 52_000,
-    perKmCostCents: 65,
+    dailyUpkeepCents: 18_500,
+    perKmCostCents: 22,
     maxSpeedKmh: 48,
     lengthMeters: 12.6,
     unlockStars: 3,
@@ -101,9 +101,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Городской троллейбус',
     shortName: 'Троллейбус',
     capacity: 74,
-    purchaseCostCents: 295_000,
-    dailyUpkeepCents: 54_000,
-    perKmCostCents: 60,
+    purchaseCostCents: 265_000,
+    dailyUpkeepCents: 16_000,
+    perKmCostCents: 20,
     maxSpeedKmh: 45,
     lengthMeters: 12.2,
     unlockStars: 1,
@@ -115,9 +115,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Троллейбус-гармошка',
     shortName: 'Тб-18',
     capacity: 124,
-    purchaseCostCents: 490_000,
-    dailyUpkeepCents: 78_000,
-    perKmCostCents: 82,
+    purchaseCostCents: 440_000,
+    dailyUpkeepCents: 24_000,
+    perKmCostCents: 26,
     maxSpeedKmh: 42,
     lengthMeters: 18.2,
     unlockStars: 2,
@@ -129,9 +129,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Классический трамвай T3',
     shortName: 'Трамвай T3',
     capacity: 135,
-    purchaseCostCents: 540_000,
-    dailyUpkeepCents: 86_000,
-    perKmCostCents: 75,
+    purchaseCostCents: 460_000,
+    dailyUpkeepCents: 23_500,
+    perKmCostCents: 22,
     maxSpeedKmh: 44,
     lengthMeters: 15.8,
     unlockStars: 1,
@@ -143,9 +143,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: 'Низкопольный трамвай 15T',
     shortName: 'Трамвай 15T',
     capacity: 215,
-    purchaseCostCents: 860_000,
-    dailyUpkeepCents: 122_000,
-    perKmCostCents: 95,
+    purchaseCostCents: 740_000,
+    dailyUpkeepCents: 34_000,
+    perKmCostCents: 28,
     maxSpeedKmh: 50,
     lengthMeters: 23.5,
     unlockStars: 2,
@@ -199,6 +199,10 @@ export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
 
 export const STOP_BUILD_COST_CENTS = 45_000;
 export const TRAM_STOP_BUILD_COST_CENTS = 65_000;
+/** 50% refund when dismantling a stop so players never softlock from misclicks */
+export const STOP_REFUND_RATIO = 0.5;
+/** One-time municipal crisis bailout (€2,500) if cash < €1,000, negative surplus, and no loans left */
+export const CRISIS_GRANT_CENTS = 250_000;
 /** Cost to lay new tram rails on street segments without existing OSM tram tracks (cents per 100m) */
 export const TRAM_TRACK_COST_PER_100M_CENTS = 28_000;
 export const DEFAULT_FARE_CENTS = 180; // €1.80 realistic single city ticket
@@ -242,7 +246,14 @@ export const COMPANY_PALETTE = [
   '#fb923c',
 ];
 
-export type OverlayMapMode = 'none' | 'potential' | 'coverage' | 'accessibility';
+export type OverlayMapMode = 'none' | 'potential' | 'coverage' | 'traffic' | 'accessibility';
+
+export interface ModeSplitBreakdown {
+  transitPct: number;
+  carPct: number;
+  walkPct: number;
+  primaryLossReason: 'none' | 'slow_wait' | 'congestion' | 'transfers' | 'high_fare' | 'short_walk';
+}
 
 export interface DemandCellAnalytics {
   cellId: string;
@@ -355,6 +366,12 @@ export interface LineLegAnalytics {
   toStopName: string;
   lengthMeters: number;
   travelTimeMin: number;
+  /** Extra minutes lost to car traffic congestion on this segment right now */
+  trafficDelayMin: number;
+  /** Average congestion ratio 0..1 on this leg */
+  avgCongestion: number;
+  /** True if >= 50% of this leg already has a dedicated bus lane */
+  hasBusLane: boolean;
   /** Estimated/live passengers per hour carried across this specific segment */
   paxPerHour: number;
   /** 0..100% load relative to hourly seat supply on this line */
@@ -400,6 +417,16 @@ export interface LineDetailedAnalytics {
   peakLegPaxPerHour: number;
   legs: LineLegAnalytics[];
   stops: LineStopAnalytics[];
+  /** Index into `legs` of the highest-load leg (if any) */
+  bottleneckLegIndex: number | null;
+  /** Index into `legs` of the leg losing the most time in traffic (if delay >= 0.3 min) */
+  trafficBottleneckLegIndex: number | null;
+  /** 1-line actionable diagnosis explaining what to fix on this line */
+  bottleneckTip: string | null;
+  /** Remaining CAPEX to equip non-bus-lane segments of this bus/trolleybus line with bus lanes */
+  busLaneCostCents: number;
+  busLaneUpgradeMeters: number;
+  hasBusLaneCoveragePct: number;
   /** % of city demand within 280m walking distance of this line's stops */
   directAccessPct: number;
   /** Additional % of city demand reachable via 1+ transfers on other lines */
@@ -468,6 +495,9 @@ export interface StopDetailedAnalytics {
   servingLines: StopServingLineInfo[];
   nearbyTransfers: StopTransferInfo[];
   nearbyPois: StopNearbyPoi[];
+  /** Explainable Logit X-Ray: transit vs car vs walk share around this stop */
+  modeSplit: ModeSplitBreakdown;
+  modeSplitDiagnosis: string;
 }
 
 export type LedgerCategory =
@@ -680,6 +710,33 @@ export interface MilestoneProgress {
   rewardStars: number;
 }
 
+export type CityContractType = 'poi_link' | 'rush_hour' | 'beat_traffic' | 'expansion';
+
+export interface CityContract {
+  id: string;
+  type: CityContractType;
+  title: string;
+  description: string;
+  rewardCashCents: number;
+  rewardStars: number;
+  progressCurrent: number;
+  progressTarget: number;
+  unitLabel: string;
+  createdDay: number;
+  expiresDay: number;
+  focusX: number;
+  focusY: number;
+  /** Optional secondary focus point (e.g. destination POI for poi_link) */
+  targetX?: number;
+  targetY?: number;
+  poiAName?: string;
+  poiBName?: string;
+  minSatisfaction?: number;
+  targetCoveragePct?: number;
+  baselinePassengers?: number;
+  baselineTiles?: number;
+}
+
 export interface CompanyState {
   id: string;
   name: string;
@@ -691,6 +748,13 @@ export interface CompanyState {
   todayLedger: DailyLedger;
   linePerformance: Record<string, LinePerformance>;
   completedMilestones: string[];
+  /** Active live municipal contracts generated from real OSM POIs (up to 3) */
+  contracts: CityContract[];
+  completedContractCount: number;
+  /** Cumulative star bonuses earned from completed contracts */
+  contractBonusStars: number;
+  /** One-time municipal crisis grant used flag (anti-softlock safeguard) */
+  crisisGrantUsed: boolean;
   starRating: number;
   satisfaction: number;
   totalPassengersCarried: number;
@@ -744,6 +808,7 @@ export interface LiveBusPose {
   angle: number;
   occupancy: number;
   capacity: number;
+  speedMps?: number;
   dwelling: boolean;
   holding: boolean;
   layer?: number;
@@ -751,7 +816,7 @@ export interface LiveBusPose {
 
 export interface VisualEvent {
   id: string;
-  kind: 'boarding' | 'fare' | 'tile_unlocked' | 'milestone' | 'city_event' | 'alert';
+  kind: 'boarding' | 'fare' | 'tile_unlocked' | 'milestone' | 'city_event' | 'contract' | 'alert';
   text: string;
   companyId?: string;
   x?: number;
@@ -815,6 +880,8 @@ export interface LineHudInfo {
   performance: LinePerformance;
   issues: LineValidationIssue[];
   isBroken: boolean;
+  busLaneCostCents: number;
+  avgTrafficDelayMin: number;
 }
 
 export interface BusHudInfo {
@@ -859,8 +926,11 @@ export interface GameHudSnapshot {
   buildingCount: number;
   sourceLabel: string;
   day: number;
+  simTimeSec: number;
   timeOfDayLabel: string;
   demandMultiplier: number;
+  /** Live rush-hour traffic level (0..1) */
+  rushHourLevel: number;
   speed: SimSpeed;
   companyId: string;
   companyName: string;
@@ -880,6 +950,8 @@ export interface GameHudSnapshot {
   todayLedger: DailyLedger;
   ledgerHistory: DailyLedger[];
   milestones: MilestoneProgress[];
+  contracts: CityContract[];
+  crisisGrantAvailable: boolean;
   activeEvents: ActiveCityEvent[];
   unlockableNeighbors: UnlockableNeighborTile[];
   unlockedTileKeys: TileKey[];
@@ -896,6 +968,8 @@ export interface SerializedSaveData {
   rngState: number;
   nextSeq: number;
   unlockedTileKeys: TileKey[];
+  /** Edge IDs equipped with dedicated bus lanes */
+  busLaneEdgeIds?: string[];
   companies: Record<
     string,
     Pick<
@@ -917,6 +991,10 @@ export interface SerializedSaveData {
       | 'operatingPerHourCents'
     > & {
       linePerformance?: Record<string, LinePerformance>;
+      contracts?: CityContract[];
+      completedContractCount?: number;
+      contractBonusStars?: number;
+      crisisGrantUsed?: boolean;
     }
   >;
   stops: Array<{
