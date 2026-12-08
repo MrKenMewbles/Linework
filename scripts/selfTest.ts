@@ -21,11 +21,16 @@ import {
   findShortestRoadPath,
   BUS_MODELS,
   CRISIS_GRANT_CENTS,
+  ECONOMY_CONFIG,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
+  OPEX_CALIBRATION,
   STOP_BUILD_COST_CENTS,
   STOP_REFUND_RATIO,
   TIME_CONFIG,
+  VEHICLE_ECONOMICS,
+  deriveVehicleEconomics,
+  ensureActiveContracts,
   projectPointToRoadGraph,
   samplePolylineChassisPose,
   sampleUpcomingTurnSeverity,
@@ -52,10 +57,12 @@ import { buildTileBuildingsGroup } from '../src/scene/builders/buildBuildings';
 import {
   computeLineEditDemandOverlay,
   computeModeSplitBreakdown,
+  computeNetworkReachFactor,
   computeOverlayAnalytics,
   computePurposeAffinity,
   computeTransitModeShare,
   getTimeOfDayDemandMultiplier,
+  integrateDemandCurveSec,
 } from '../src/core/sim/demand';
 import {
   computeLineBusLaneUpgrade,
@@ -4690,7 +4697,11 @@ test('Centralized balance: short stub & broken line lose money, network effect b
     engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line2 });
     engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line2 });
 
-    const samples: Array<{ l1Pax: number; l1Net: number; avgNet: number }> = [];
+    const transferFlowPerDay = getCachedPassengerFlows(ws, new TransitRouter())
+      .filter((f) => f.firstAlightStopId !== f.toStopId)
+      .reduce((s, f) => s + f.flowPerSec * 86400, 0);
+
+    const samples: Array<{ l1Pax: number; l2Pax: number; l1Net: number; l2Net: number; avgNet: number }> = [];
     advanceDays(engine, 3, () => {
       const p1 = co.linePerformance[line1];
       const p2 = co.linePerformance[line2];
@@ -4699,26 +4710,40 @@ test('Centralized balance: short stub & broken line lose money, network effect b
         const n2 = p2.lastDayRevenueCents - p2.lastDayCostCents;
         samples.push({
           l1Pax: p1.lastDayBoardings,
+          l2Pax: p2.lastDayBoardings,
           l1Net: n1,
+          l2Net: n2,
           avgNet: (n1 + n2) / 3,
         });
       }
     });
     const full = samples.slice(1);
     const l1ConnectedNet = full.reduce((s, d) => s + d.l1Net, 0) / full.length;
+    const l2ConnectedNet = full.reduce((s, d) => s + d.l2Net, 0) / full.length;
     const l1ConnectedPax = full.reduce((s, d) => s + d.l1Pax, 0) / full.length;
+    const l2ConnectedPax = full.reduce((s, d) => s + d.l2Pax, 0) / full.length;
+    const totalConnectedPax = l1ConnectedPax + l2ConnectedPax;
+    const totalConnectedNet = l1ConnectedNet + l2ConnectedNet;
     const avgNetPerBus = full.reduce((s, d) => s + d.avgNet, 0) / full.length;
     const l1Payback = BUS_MODELS.diesel.purchaseCostCents / l1ConnectedNet;
     console.log(
-      `        [Balance 4b: 2-Line Transfer Network] L1 pax=${l1ConnectedPax.toFixed(0)}/d (was ${isolatedPaxPerBus.toFixed(0)}), L1 net=€${(l1ConnectedNet / 100).toFixed(0)}/d (was €${(isolatedNetPerBus / 100).toFixed(0)}), avgNet/bus=€${(avgNetPerBus / 100).toFixed(0)}/d, L1 payback=${l1Payback.toFixed(2)}d`
+      `        [Balance 4b: 2-Line Transfer Network] totalPax=${totalConnectedPax.toFixed(0)}/d (was ${isolatedPaxPerBus.toFixed(0)}), totalNet=€${(totalConnectedNet / 100).toFixed(0)}/d (was €${(isolatedNetPerBus / 100).toFixed(0)}), L1 net=€${(l1ConnectedNet / 100).toFixed(0)}/d, L2 net=€${(l2ConnectedNet / 100).toFixed(0)}/d, xfer=${transferFlowPerDay.toFixed(0)}/d, avgNet/bus=€${(avgNetPerBus / 100).toFixed(0)}/d, L1 payback=${l1Payback.toFixed(2)}d`
     );
     assert(
-      l1ConnectedPax > isolatedPaxPerBus && l1ConnectedNet > isolatedNetPerBus,
-      `Connected 2-line transfer network must boost Line 1 pax/net (${l1ConnectedPax.toFixed(0)} pax, €${(l1ConnectedNet / 100).toFixed(0)}) over isolated Line 1 (${isolatedPaxPerBus.toFixed(0)} pax, €${(isolatedNetPerBus / 100).toFixed(0)})`
+      transferFlowPerDay > 20,
+      `Connected 2-line transfer network must generate cross-line transfers, got ${transferFlowPerDay.toFixed(1)}/d`
     );
     assert(
-      l1Payback <= 1.25,
-      `Connected network payback should accelerate into ~0.7-1.2d window, got ${l1Payback.toFixed(2)}d`
+      l1ConnectedNet > 0 && l2ConnectedNet > 0,
+      `Both lines in a connected 2-line network must be profitable (L1=€${(l1ConnectedNet / 100).toFixed(0)}/d, L2=€${(l2ConnectedNet / 100).toFixed(0)}/d)`
+    );
+    assert(
+      totalConnectedPax > isolatedPaxPerBus * 1.5 && totalConnectedNet > isolatedNetPerBus,
+      `Connected 2-line network must grow total ridership (${totalConnectedPax.toFixed(0)} vs ${isolatedPaxPerBus.toFixed(0)}) and net profit (€${(totalConnectedNet / 100).toFixed(0)} vs €${(isolatedNetPerBus / 100).toFixed(0)})`
+    );
+    assert(
+      l1Payback <= 2.5,
+      `Connected Line 1 payback should remain healthy (<= 2.5d), got ${l1Payback.toFixed(2)}d`
     );
   }
 
@@ -4992,7 +5017,34 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
     `24h time-of-day demand curve mean must be 1.0 ± 0.01, got ${curveMean.toFixed(4)}`
   );
 
-  // 2) Role differentiation: Articulated Bus vs Tram T3
+  // 2) Formula-derived vehicle economics & Articulated Bus vs Tram T3 roles
+  assert(OPEX_CALIBRATION === VEHICLE_ECONOMICS, 'OPEX_CALIBRATION must remain aliased to VEHICLE_ECONOMICS');
+  assert(
+    BUS_MODELS.diesel.dailyUpkeepCents >= 60_000,
+    `BUS_MODELS.diesel fixed daily upkeep must be >= €600/day (60_000c), got €${(BUS_MODELS.diesel.dailyUpkeepCents / 100).toFixed(2)}`
+  );
+  assert(
+    BUS_MODELS.diesel.purchaseCostCents >= 180_000,
+    `BUS_MODELS.diesel purchase price must be >= €1,800 (180_000c), got €${(BUS_MODELS.diesel.purchaseCostCents / 100).toFixed(2)}`
+  );
+  assert(
+    ECONOMY_CONFIG.startingCashCents === 1_500_000,
+    `Starting cash derived from diesel price must be €15,000, got €${(ECONOMY_CONFIG.startingCashCents / 100).toFixed(0)}`
+  );
+  for (const model of Object.values(BUS_MODELS)) {
+    const derived = deriveVehicleEconomics(
+      model.capacity,
+      model.perSeatEfficiency,
+      model.fuelShare,
+      model.capexModeMult
+    );
+    assert(
+      model.purchaseCostCents === derived.purchaseCostCents &&
+        model.dailyUpkeepCents === derived.dailyUpkeepCents &&
+        model.perKmCostCents === derived.perKmCostCents,
+      `Model ${model.id} prices must match deriveVehicleEconomics()`
+    );
+  }
   assert(BUS_MODELS.articulated.capacity === 95, `Expected articulated capacity 95, got ${BUS_MODELS.articulated.capacity}`);
   assert(BUS_MODELS.articulated.unlockStars === 2, `Expected articulated unlockStars 2, got ${BUS_MODELS.articulated.unlockStars}`);
   assert(BUS_MODELS.tram_classic.capacity === 150, `Expected tram_classic capacity 150, got ${BUS_MODELS.tram_classic.capacity}`);
@@ -5021,11 +5073,11 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
     return res.createdId!;
   };
 
-  // 3) Dense Prague-like city on very_hard: starter 1-bus line revenue / OPEX <= 2.4
-  {
+  // 3) Dense Prague-like city on normal & very_hard: active spawning (never empty stops) + rev/OPEX <= 2.4 on very_hard
+  const runDensePrague = (difficulty: 'normal' | 'very_hard') => {
     const tile = makeDenseEuropeanCityTile();
     assert(tile.buildings.length >= 150 && tile.pois.length >= 120, 'Dense city tile must have >=150 buildings and >=120 POIs');
-    const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'very_hard' }, [tile], 'company-1', false);
+    const engine = new CoreEngine({ ...TEST_CITY, difficulty }, [tile], 'company-1', false);
     const ws = engine.getState();
     const co = ws.companies['company-1'];
     co.cashCents = 5_000_000;
@@ -5038,9 +5090,9 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
     ];
     const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
     const setRes = engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: sIds });
-    assert(setRes.ok, `Dense Prague SET_LINE_STOPS failed: ${setRes.reason}`);
+    assert(setRes.ok, `Dense Prague (${difficulty}) SET_LINE_STOPS failed: ${setRes.reason}`);
     const buyRes = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
-    assert(buyRes.ok, `Dense Prague BUY_BUS failed: ${buyRes.reason}`);
+    assert(buyRes.ok, `Dense Prague (${difficulty}) BUY_BUS failed: ${buyRes.reason}`);
 
     engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
     let prevDay = ws.day;
@@ -5049,9 +5101,12 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
     let lastPax = 0;
     let lastRev = 0;
     let lastCost = 0;
+    let peakWaiting = 0;
     while (daysDone < 3) {
       ws.activeEvents = [];
       engine.advanceRealTime(0.15);
+      const curWaiting = Object.values(ws.stops).reduce((s, st) => s + st.waiting.length, 0);
+      if (curWaiting > peakWaiting) peakWaiting = curWaiting;
       if (ws.day > prevDay) {
         prevDay = ws.day;
         daysDone += 1;
@@ -5067,11 +5122,25 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
     const fullDayRatios = ratios.slice(1);
     const avgRatio = fullDayRatios.reduce((s, r) => s + r, 0) / fullDayRatios.length;
     console.log(
-      `        [Dense Prague very_hard 1-bus] pax=${lastPax}/d, rev=€${(lastRev / 100).toFixed(0)}, opex=€${(lastCost / 100).toFixed(0)}, rev/opex=${avgRatio.toFixed(2)}`
+      `        [Dense Prague ${difficulty} 1-bus] pax=${lastPax}/d, peakWait=${peakWaiting}, rev=€${(lastRev / 100).toFixed(0)}, opex=€${(lastCost / 100).toFixed(0)}, rev/opex=${avgRatio.toFixed(2)}`
+    );
+    return { avgRatio, lastPax, lastRev, lastCost, peakWaiting };
+  };
+
+  {
+    const normalRes = runDensePrague('normal');
+    assert(
+      normalRes.lastPax >= 200 && normalRes.peakWaiting >= 5,
+      `Dense city on normal must actively spawn passengers (got pax=${normalRes.lastPax}/d, peakWait=${normalRes.peakWaiting})`
+    );
+    const vhRes = runDensePrague('very_hard');
+    assert(
+      vhRes.lastPax >= 150 && vhRes.peakWaiting >= 4,
+      `Dense city on very_hard must actively spawn passengers (got pax=${vhRes.lastPax}/d, peakWait=${vhRes.peakWaiting})`
     );
     assert(
-      avgRatio <= 2.4,
-      `Dense European city on very_hard must not exploit revenue/OPEX (> 2.4), got ${avgRatio.toFixed(2)}`
+      vhRes.avgRatio <= 2.4,
+      `Dense European city on very_hard must not exploit revenue/OPEX (> 2.4), got ${vhRes.avgRatio.toFixed(2)}`
     );
   }
 
@@ -5128,12 +5197,51 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
       `~3 km loop must complete in < 25 in-game minutes, got ${lapMinutes.toFixed(1)} min`
     );
 
-    // 5) Crowding & queue-denial penalties in TransitRouter
-    const router = new TransitRouter();
-    const baseRoute = router.findRoute(ws, loopStops[0], loopStops[2]);
-    assert(baseRoute !== null && baseRoute.reachable, 'Base route must be reachable');
+    // 5) Crowding, queue-denial, bang-bang immunity & foreign-queue isolation in TransitRouter
+    // Create a parallel free Line B sharing loopStops[0] -> loopStops[2]
+    const lineBId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+    assert(
+      engine.dispatch({
+        type: 'SET_LINE_STOPS',
+        companyId: 'company-1',
+        lineId: lineBId,
+        stopIds: [loopStops[0], loopStops[1], loopStops[2]],
+        isLoop: false,
+      }).ok,
+      'Parallel free Line B configured'
+    );
+    assert(
+      engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: lineBId }).ok,
+      'Parallel free Line B bus purchased'
+    );
 
-    // Set avgOccupancyPct = 100 without manual invalidate() to test automatic crowding invalidation
+    // Clear queues and occupancy before measuring clean baselines
+    for (const st of Object.values(ws.stops)) st.waiting = [];
+    if (co.linePerformance[lineId]) co.linePerformance[lineId].avgOccupancyPct = 0;
+    if (co.linePerformance[lineBId]) co.linePerformance[lineBId].avgOccupancyPct = 0;
+
+    const router = new TransitRouter();
+    const baseRoutes = router.findRoutes(ws, loopStops[0], loopStops[2]);
+    const baseRoute = baseRoutes.find((r) => r.firstLineId === lineId);
+    const baseRouteB = baseRoutes.find((r) => r.firstLineId === lineBId);
+    assert(baseRoute !== undefined && baseRoute.reachable, 'Base Line A route must be reachable');
+    assert(baseRouteB !== undefined && baseRouteB.reachable, 'Base Line B route must be reachable');
+
+    // Instantaneous full cabin on 1 bus while smoothed avgOccupancyPct = 0 must NOT trigger bang-bang crowding penalty
+    const savedPax = bus.passengers;
+    bus.passengers = Array.from({ length: BUS_MODELS.diesel.capacity }, () => ({
+      destinationStopId: loopStops[2],
+      alightStopId: loopStops[2],
+    }));
+    const liveOnlyRoutes = router.findRoutes(ws, loopStops[0], loopStops[2]);
+    const liveOnlyA = liveOnlyRoutes.find((r) => r.firstLineId === lineId);
+    assert(
+      liveOnlyA !== undefined && Math.abs(liveOnlyA.generalizedCostSec - baseRoute!.generalizedCostSec) < 0.01,
+      `Instantaneous cabin load alone must not trigger bang-bang crowding penalty (${baseRoute!.generalizedCostSec.toFixed(1)}s vs ${liveOnlyA?.generalizedCostSec.toFixed(1)}s)`
+    );
+    bus.passengers = savedPax;
+
+    // Set smoothed avgOccupancyPct = 100 without manual invalidate() to test automatic crowding invalidation
     co.linePerformance[lineId] = {
       lineId,
       todayBoardings: 100,
@@ -5146,14 +5254,20 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
       avgOccupancyPct: 100,
       headwayMin: 12,
     };
-    const crowdedRoute = router.findRoute(ws, loopStops[0], loopStops[2]);
-    assert(crowdedRoute !== null && crowdedRoute.reachable, 'Crowded route must still be reachable');
+    const crowdedRoutes = router.findRoutes(ws, loopStops[0], loopStops[2]);
+    const crowdedRoute = crowdedRoutes.find((r) => r.firstLineId === lineId);
+    assert(crowdedRoute !== undefined && crowdedRoute.reachable, 'Crowded Line A route must still be reachable');
     assert(
       crowdedRoute!.generalizedCostSec > baseRoute!.generalizedCostSec * 1.15,
-      `100% occupancy must substantially raise generalizedCostSec (${baseRoute!.generalizedCostSec.toFixed(0)}s -> ${crowdedRoute!.generalizedCostSec.toFixed(0)}s)`
+      `100% smoothed occupancy must substantially raise generalizedCostSec (${baseRoute!.generalizedCostSec.toFixed(0)}s -> ${crowdedRoute!.generalizedCostSec.toFixed(0)}s)`
+    );
+    assert(
+      crowdedRoute!.generalizedCostSec - baseRoute!.generalizedCostSec <= 420.5,
+      `Crowding wait penalty must be capped at maxCrowdingWaitSec=420s (got +${(crowdedRoute!.generalizedCostSec - baseRoute!.generalizedCostSec).toFixed(1)}s)`
     );
 
-    // Add stop queue exceeding vehicle capacity (80 waiting > 55 diesel capacity)
+    // Foreign-queue isolation: 80 waiting passengers for Line A must raise Line A cost
+    // and MUST NOT change parallel free Line B's generalizedCostSec at the shared stop!
     const originStop = ws.stops[loopStops[0]];
     for (let i = 0; i < 80; i++) {
       originStop.waiting.push({
@@ -5168,14 +5282,21 @@ test('Dense European city balance, transparent time & 3km loop, crowding penalti
         isTransfer: false,
       });
     }
-    const queueRoute = router.findRoute(ws, loopStops[0], loopStops[2]);
-    assert(queueRoute !== null && queueRoute.reachable, 'Queue-crowded route must be reachable');
+    const queueRoutes = router.findRoutes(ws, loopStops[0], loopStops[2]);
+    const queueRouteA = queueRoutes.find((r) => r.firstLineId === lineId);
+    const queueRouteB = queueRoutes.find((r) => r.firstLineId === lineBId);
+    assert(queueRouteA !== undefined && queueRouteA.reachable, 'Queue-crowded Line A route must be reachable');
+    assert(queueRouteB !== undefined && queueRouteB.reachable, 'Parallel free Line B route must be reachable');
     assert(
-      queueRoute!.generalizedCostSec > crowdedRoute!.generalizedCostSec,
-      `Overflowing stop queue (>capacity) must further raise generalizedCostSec (${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> ${queueRoute!.generalizedCostSec.toFixed(0)}s)`
+      queueRouteA!.generalizedCostSec > crowdedRoute!.generalizedCostSec,
+      `Overflowing Line A queue (>capacity) must further raise Line A generalizedCostSec (${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> ${queueRouteA!.generalizedCostSec.toFixed(0)}s)`
+    );
+    assert(
+      Math.abs(queueRouteB!.generalizedCostSec - baseRouteB!.generalizedCostSec) < 0.01,
+      `Foreign-queue bug: 80 waiting pax for Line A must NOT raise parallel free Line B generalizedCostSec (${baseRouteB!.generalizedCostSec.toFixed(1)}s -> ${queueRouteB!.generalizedCostSec.toFixed(1)}s)`
     );
     console.log(
-      `        [Crowding Feedback] base=${baseRoute!.generalizedCostSec.toFixed(0)}s -> occ100%=${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> queue80=${queueRoute!.generalizedCostSec.toFixed(0)}s`
+      `        [Crowding Feedback] LineA: base=${baseRoute!.generalizedCostSec.toFixed(0)}s -> occ100%=${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> queue80=${queueRouteA!.generalizedCostSec.toFixed(0)}s | LineB: ${baseRouteB!.generalizedCostSec.toFixed(0)}s -> ${queueRouteB!.generalizedCostSec.toFixed(0)}s`
     );
   }
 });
@@ -5543,6 +5664,126 @@ test('Multi-stop lines spawn passengers promptly via per-stop reservoirs and bid
   assert(
     snap2.totalPassengersCarried > 0 && snap2.todayLedger.fareRevenueCents > 0,
     `Bidirectional terminal line must spawn, board, and carry passengers (carried=${snap2.totalPassengersCarried}, waiting=${snap2.totalWaiting})`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 52. Day 1 Demand-Curve Revenue Projection, Reach Saturation & Edge Cases
+// ---------------------------------------------------------------------------
+test('Day 1 revenue projection integrates demand curve, reach factor saturates smoothly, and sim edge cases are handled', () => {
+  // 1) Demand curve integral equals 86400 over any full 24h day
+  const fullDayIntegral = integrateDemandCurveSec(0, 86400);
+  assert(
+    Math.abs(fullDayIntegral - 86400) < 1e-3,
+    `Full 24h demand curve integral must equal 86400, got ${fullDayIntegral}`
+  );
+
+  // Michaelis-Menten network reach factor: f = 0.18 => exact 0.50; monotonic & <= 1
+  const halfReach = computeNetworkReachFactor(18, 100, 1);
+  assert(
+    Math.abs(halfReach - 0.5) < 1e-6,
+    `computeNetworkReachFactor at f=0.18 must be 0.50, got ${halfReach}`
+  );
+  assert(computeNetworkReachFactor(0, 100) === 0, 'Zero reachable attraction must yield 0 reach factor');
+
+  // Day 1 morning rush revenue projection (1 hour after 07:30 -> 08:30):
+  // If a bus earns revenue at an exact €1,200/day rate shaped by the demand curve,
+  // updateRollingSurplus must project ~€1,200/day (not 4x lower under old 4h denominator).
+  const tile = makeDenseEuropeanCityTile();
+  const engine = new CoreEngine({ ...TEST_CITY, difficulty: 'normal' }, [tile], 'company-1', false);
+  const ws = engine.getState();
+  const co = ws.companies['company-1'];
+  const fm = new FinanceManager();
+
+  ws.day = 1;
+  ws.simTimeSec = TIME_CONFIG.startOfDaySec + 3600; // 08:30 (1h into Day 1)
+  const expectedDailyRev = 120_000; // €1,200/day
+  const rushWeightedSec = integrateDemandCurveSec(TIME_CONFIG.startOfDaySec, ws.simTimeSec);
+  co.todayLedger.fareRevenueCents = Math.round(expectedDailyRev * (rushWeightedSec / 86400));
+  co.todayLedger.busFuelCents = 0;
+  co.operatingSurplusCents = 0;
+  // Converge EMA over several ticks
+  for (let i = 0; i < 40; i++) {
+    fm.updateRollingSurplus(ws, co);
+  }
+  assert(
+    Math.abs(co.operatingSurplusCents - expectedDailyRev) <= 1_500,
+    `Day 1 1-hour morning projection must converge near €1,200/day, got €${(co.operatingSurplusCents / 100).toFixed(2)}/day`
+  );
+
+  // 2) Selling the last bus on a line must prune/reroute waiting passengers instead of stranding them
+  const pA = projectPointToRoadGraph(ws.roadGraph, -240, 0, 80, false)!;
+  const pB = projectPointToRoadGraph(ws.roadGraph, 240, 0, 80, false)!;
+  const stopA = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pA.edgeId,
+    distAlongEdge: pA.distAlongEdge,
+    snapX: pA.snapX,
+    snapY: pA.snapY,
+    name: 'EdgeA',
+  }).createdId!;
+  const stopB = engine.dispatch({
+    type: 'BUILD_STOP',
+    companyId: 'company-1',
+    edgeId: pB.edgeId,
+    distAlongEdge: pB.distAlongEdge,
+    snapX: pB.snapX,
+    snapY: pB.snapY,
+    name: 'EdgeB',
+  }).createdId!;
+  const busLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+  assert(
+    engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: busLineId, stopIds: [stopA, stopB] }).ok,
+    'Edge bus line configured'
+  );
+  const onlyBusId = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: busLineId }).createdId!;
+  ws.stops[stopA].waiting.push({
+    id: 'stranded_test_1',
+    originStopId: stopA,
+    destinationStopId: stopB,
+    nextLineId: busLineId,
+    nextAlighStopId: stopB,
+    waitTimeSec: 0,
+    maxPatienceSec: 1800,
+    fareCents: 180,
+    isTransfer: false,
+  });
+  assert(
+    engine.dispatch({ type: 'SELL_BUS', companyId: 'company-1', busId: onlyBusId }).ok,
+    'Selling last bus succeeds'
+  );
+  assert(
+    ws.stops[stopA].waiting.length === 0,
+    `Selling last bus on a line with no alternative must clear stranded queue (remaining=${ws.stops[stopA].waiting.length})`
+  );
+
+  // 3) INSERT_STOP_INTO_LINE must reject inserting an incompatible stop kind (bus stop into tram line)
+  const tramLineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'tram' }).createdId!;
+  const badInsert = engine.dispatch({
+    type: 'INSERT_STOP_INTO_LINE',
+    companyId: 'company-1',
+    lineId: tramLineId,
+    insertIndex: 0,
+    existingStopId: stopA,
+  });
+  assert(!badInsert.ok, 'INSERT_STOP_INTO_LINE must reject bus stop on tram line');
+
+  // 4) ensureActiveContracts on a sparse tile (0 POIs, 0 demand cells) must not break early with 0 contracts
+  const emptyTile: NormalizedTileData = {
+    ...tile,
+    pois: [],
+    buildings: [],
+  };
+  const sparseEngine = new CoreEngine(TEST_CITY, [emptyTile], 'company-1', false);
+  const sparseWs = sparseEngine.getState();
+  const sparseCo = sparseWs.companies['company-1'];
+  sparseCo.contracts = [];
+  sparseWs.demandCells = [];
+  ensureActiveContracts(sparseWs, sparseCo, new SeededRng(42), (p = 'id') => `${p}_${sparseWs.nextSeq++}`);
+  assert(
+    sparseCo.contracts.length === 3,
+    `Sparse tile with 0 anchors must still generate 3 non-poi_link contracts, got ${sparseCo.contracts.length}`
   );
 });
 

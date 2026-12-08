@@ -13,7 +13,7 @@ import {
 } from '../../state';
 import { samplePolyline } from '../../map/roadGraph';
 import { repayCompanyLoanEarly, takeCompanyLoan } from '../../economy/loans';
-import type { CommandContext } from '../lineGeometry';
+import { pruneOrRerouteWaitingPassengers, type CommandContext } from '../lineGeometry';
 import { getUnlockableNeighbors } from '../serialization';
 
 export function handleSetSpeed(
@@ -73,10 +73,8 @@ export function handleBuyBus(
   const existingOnLine = Object.values(state.buses).filter((b) => b.lineId === line.id).length;
   const startLegIdx = existingOnLine % line.legs.length;
   const startLeg = line.legs[startLegIdx];
-  const startDist = Math.min(
-    startLeg.lengthMeters * 0.35,
-    (existingOnLine * 40) % startLeg.lengthMeters
-  );
+  const legLen = Math.max(1, startLeg.lengthMeters);
+  const startDist = Math.min(legLen * 0.35, (existingOnLine * 40) % legLen);
   const pose = samplePolyline(startLeg.polyline, startDist);
 
   const busId = nextId('bus');
@@ -125,16 +123,26 @@ export function handleAssignBus(
   if (spec.mode !== line.mode) {
     return { ok: false, reason: 'Тип транспорта не совпадает с типом линии' };
   }
+  const prevLineId = bus.lineId;
   bus.lineId = line.id;
   bus.direction = 1;
   bus.legIndex = 0;
   bus.distanceOnLeg = 0;
+  bus.speedMps = 0;
+  bus.dwellRemainingSec = 1.5;
+  bus.holdingForHeadway = false;
   bus.passengers = [];
   const pose = samplePolyline(line.legs[0].polyline, 0);
   bus.x = pose.x;
   bus.y = pose.y;
   bus.angle = pose.angle;
   router.invalidate();
+  if (
+    prevLineId !== line.id &&
+    !Object.values(state.buses).some((b) => b.lineId === prevLineId)
+  ) {
+    pruneOrRerouteWaitingPassengers(state, router, undefined, undefined, prevLineId);
+  }
   return { ok: true };
 }
 
@@ -148,17 +156,21 @@ export function handleSellBus(
   if (!bus || bus.companyId !== company.id) {
     return { ok: false, reason: 'Транспорт не найден' };
   }
+  const prevLineId = bus.lineId;
   const preset = getDifficultyPreset(state.city.difficulty);
   if (!preset.infiniteCash) {
-    const purchaseCost = scaleCapexCents(
-      BUS_MODELS[bus.modelId].purchaseCostCents,
-      state.city.difficulty
-    );
-    const refund = Math.round(purchaseCost * ECONOMY_CONFIG.busSaleRefundRatio);
-    finance.recordTransaction(company, 'busSale', refund);
+    const spec = BUS_MODELS[bus.modelId];
+    if (spec) {
+      const purchaseCost = scaleCapexCents(spec.purchaseCostCents, state.city.difficulty);
+      const refund = Math.round(purchaseCost * ECONOMY_CONFIG.busSaleRefundRatio);
+      finance.recordTransaction(company, 'busSale', refund);
+    }
   }
   delete state.buses[cmd.busId];
   router.invalidate();
+  if (!Object.values(state.buses).some((b) => b.lineId === prevLineId)) {
+    pruneOrRerouteWaitingPassengers(state, router, undefined, undefined, prevLineId);
+  }
   return { ok: true };
 }
 

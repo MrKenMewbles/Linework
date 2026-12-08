@@ -1,9 +1,9 @@
 import type { CommandResult, LoanTierId } from '../commands';
-import { LOAN_OFFERS } from '../state';
+import { ECONOMY_CONFIG, LOAN_OFFERS } from '../state';
 import type { CompanyLoan, CompanyState } from '../state';
 import type { FinanceManager } from './finance';
 
-const MAX_ACTIVE_LOANS = 3;
+const MAX_ACTIVE_LOANS = ECONOMY_CONFIG.maxActiveLoans;
 
 export function takeCompanyLoan(
   company: CompanyState,
@@ -15,7 +15,7 @@ export function takeCompanyLoan(
   if (!offer) return { ok: false, reason: 'Неизвестный тариф кредита' };
 
   if (company.loans.length >= MAX_ACTIVE_LOANS) {
-    return { ok: false, reason: 'Максимум 3 активных кредита одновременно' };
+    return { ok: false, reason: `Максимум ${MAX_ACTIVE_LOANS} активных кредита одновременно` };
   }
   if (company.starRating < offer.minStars) {
     return {

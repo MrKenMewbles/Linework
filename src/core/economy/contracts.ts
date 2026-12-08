@@ -7,7 +7,6 @@ import {
   type VisualEvent,
   type WorldState,
 } from '../state';
-import type { PoiPoint } from '../types/map';
 import type { FinanceManager } from './finance';
 import type { SeededRng } from '../sim/prng';
 import type { TransitRouter } from '../sim/transitGraph';
@@ -318,10 +317,16 @@ export function ensureActiveContracts(
     const existingTypes = new Set(company.contracts.map((c) => c.type));
     const missing = typeOrder.filter((t) => !existingTypes.has(t));
     if (missing.length === 0) break;
-    const pick = missing[0];
-    const created = generateContractOfType(pick, state, company, rng, nextId);
-    if (!created) break;
-    company.contracts.push(created);
+    let added = false;
+    for (const pick of missing) {
+      const created = generateContractOfType(pick, state, company, rng, nextId);
+      if (created) {
+        company.contracts.push(created);
+        added = true;
+        break;
+      }
+    }
+    if (!added) break;
   }
 }
 
@@ -401,5 +406,3 @@ export function evaluateCompanyContracts(
   ensureActiveContracts(state, company, rng, nextId);
   return events;
 }
-
-export type { PoiPoint };

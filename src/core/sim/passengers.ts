@@ -9,8 +9,10 @@ import {
 import type { FinanceManager } from '../economy/finance';
 import {
   computeDailyTripsFromDemographics,
+  computeNetworkReachFactor,
   computePurposeAffinity,
   computeTransitModeShare,
+  computeUsefulRideFactor,
   computeVirtualMetroAttraction,
   getTimeOfDayDemandMultiplier,
   STOP_CATCHMENT_RADIUS_M,
@@ -292,21 +294,16 @@ function recomputePassengerFlows(
           const prev = bestByLine.get(route.firstLineId);
           if (prev && prev.totalCost <= totalCost) continue;
           const distStopToStop = Math.hypot(toStop.x - ns.stop.x, toStop.y - ns.stop.y);
-          const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
-          const shortRideFactor =
-            distStopToStop >= minRideM + 30
-              ? 1.0
-              : distStopToStop <= minRideM
-                ? 0.05
-                : 0.05 + ((distStopToStop - minRideM) / 30) * 0.95;
-          const modeShare =
-            computeTransitModeShare(
-              distCellToDest,
-              route.totalTravelTimeSec,
-              route.transfers,
-              route.firstFareCents,
-              preset.fareSensitivityMult
-            ) * shortRideFactor;
+          // Stub-ride cutoff is applied once, inside computeTransitModeShare
+          const modeShare = computeTransitModeShare(
+            distCellToDest,
+            route.totalTravelTimeSec,
+            route.transfers,
+            route.firstFareCents,
+            preset.fareSensitivityMult,
+            distStopToStop
+          );
+          if (modeShare <= 0) continue;
           bestByLine.set(route.firstLineId, {
             fromStopId: ns.stop.id,
             route,
@@ -370,21 +367,16 @@ function recomputePassengerFlows(
         candidates: chosenCandidates,
       });
       effectiveReachableDestWeight += destEffectiveWeight;
-      // Spatial network reach depends on connected destinations (not bus spam headway)
-      const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
+      // Spatial network reach depends on connected destinations (not bus spam headway);
+      // stub rides never inflate reach.
       const bestFromStop = state.stops[chosenCandidates[0].fromStopId];
       const rideDist = bestFromStop
         ? Math.hypot(toStop.x - bestFromStop.x, toStop.y - bestFromStop.y)
         : distCellToDest;
-      const spatialShortFactor =
-        rideDist >= minRideM + 30
-          ? 1.0
-          : rideDist <= minRideM
-            ? 0.05
-            : 0.05 + ((rideDist - minRideM) / 30) * 0.95;
       const toStopAttraction = toProf.res + toProf.work + toProf.fun;
       reachableDestAttraction +=
-        (toStopAttraction * spatialShortFactor) / (1 + 0.15 * Math.max(0, minTransfers));
+        (toStopAttraction * computeUsefulRideFactor(rideDist)) /
+        (1 + 0.15 * Math.max(0, minTransfers));
     }
 
     if (reachableDests.length === 0 || effectiveReachableDestWeight <= 0) continue;
@@ -394,9 +386,10 @@ function recomputePassengerFlows(
       reachableLineIds.size + (hasTransferReach && reachableLineIds.size === 1 ? 1 : 0);
     const networkSynergy =
       1 + DEMAND_CONFIG.networkLineSynergyBonus * Math.min(3, Math.max(0, effectiveLineCount - 1));
-    const networkReachFactor = Math.min(
-      1.0,
-      (reachableDestAttraction * networkSynergy) / virtualMetroAttraction
+    const networkReachFactor = computeNetworkReachFactor(
+      reachableDestAttraction,
+      virtualMetroAttraction,
+      networkSynergy
     );
 
     for (const dest of reachableDests) {
@@ -556,6 +549,9 @@ export function stepPassengers(
       };
       fromStop.waiting.push(p);
     }
+    // Queue overflow: discard the unspawned backlog so a freed-up stop never receives a
+    // burst of stale riders (and long frames at 3x never pile up thousands of arrivals).
+    if (res.accumulator > 1.0) res.accumulator = 1.0;
   }
 
   // Advance waiting timers and handle abandonment smoothly (attributed to the line's operator in multiplayer)

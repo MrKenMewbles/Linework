@@ -106,6 +106,75 @@ class RouteMinHeap {
   }
 }
 
+interface LineFleetStats {
+  count: number;
+  speedSumMps: number;
+  capSum: number;
+}
+
+/** Fallback vehicle capacity when a bus references an unknown model id (e.g. old saves) */
+const FALLBACK_VEHICLE_CAPACITY = BUS_MODELS.diesel.capacity;
+
+function collectFleetStats(state: WorldState): Map<string, LineFleetStats> {
+  const stats = new Map<string, LineFleetStats>();
+  for (const bus of Object.values(state.buses)) {
+    const spec = BUS_MODELS[bus.modelId];
+    const cruiseMps = spec ? (spec.maxSpeedKmh / 3.6) * 0.72 : 9.2;
+    let entry = stats.get(bus.lineId);
+    if (!entry) {
+      entry = { count: 0, speedSumMps: 0, capSum: 0 };
+      stats.set(bus.lineId, entry);
+    }
+    entry.count += 1;
+    entry.speedSumMps += cruiseMps;
+    entry.capSum += spec?.capacity ?? FALLBACK_VEHICLE_CAPACITY;
+  }
+  return stats;
+}
+
+/**
+ * Waiting riders per (stop, line): only passengers whose NEXT boarding is that line count towards
+ * its queue-denial penalty, so an overloaded line A never penalises a free line B at a shared hub.
+ */
+function collectLineQueues(state: WorldState): Map<string, number> {
+  const queues = new Map<string, number>();
+  for (const stop of Object.values(state.stops)) {
+    for (const p of stop.waiting) {
+      const key = `${stop.id}|${p.nextLineId}`;
+      queues.set(key, (queues.get(key) ?? 0) + 1);
+    }
+  }
+  return queues;
+}
+
+/**
+ * Smoothed crowding wait penalty (sim-sec). Uses the rolling line average occupancy, never the
+ * instantaneous load of one bus, and is capped so ridership degrades gradually instead of
+ * collapsing to zero and bouncing back (bang-bang oscillation).
+ */
+export function computeCrowdingWaitSec(avgOccupancyPct: number, headwaySec: number): number {
+  const cfg = DEMAND_CONFIG.crowding;
+  if (!(avgOccupancyPct > cfg.occupancyThresholdPct)) return 0;
+  const overloadRatio = Math.min(
+    1.0,
+    (avgOccupancyPct - cfg.occupancyThresholdPct) / Math.max(1, 100 - cfg.occupancyThresholdPct)
+  );
+  return Math.min(cfg.maxCrowdingWaitSec, headwaySec * cfg.fullLoadExtraHeadwayMult * overloadRatio);
+}
+
+/** Missed-vehicle penalty (sim-sec) when THIS line's queue at a stop exceeds one vehicle load. */
+export function computeQueueDenialWaitSec(
+  lineQueue: number,
+  avgVehicleCapacity: number,
+  headwaySec: number
+): number {
+  const cfg = DEMAND_CONFIG.crowding;
+  const cap = Math.max(1, avgVehicleCapacity);
+  if (!(lineQueue > cap)) return 0;
+  const excessRatio = Math.min(2.0, (lineQueue - cap) / cap);
+  return Math.min(cfg.maxQueueDenialWaitSec, headwaySec * cfg.queueDenialMultiplier * excessRatio);
+}
+
 /**
  * Cached 1-to-all stop transit routing graph supporting multi-hop transfers (<= 150m walking),
  * top-K (K=3) distinct-first-line alternative routes per destination, physical-scale vehicle speeds & headways,
@@ -122,38 +191,48 @@ export class TransitRouter {
   /** 1-to-all shortest-path trees cached per (originStopId, allowInitialWalk, restrictCompanyId) */
   private treeCache = new Map<string, Map<string, TransitRouteDecision[]>>();
 
+  /**
+   * Coarse signature of every input that changes crowding penalties. Buckets are aligned with the
+   * penalty formulas so the graph (and the passenger flow cache keyed on its version) is only
+   * rebuilt when a penalty would actually change. Fast path skips stops whose total queue cannot
+   * exceed any vehicle's capacity, avoiding allocations when stops are uncrowded.
+   */
   private computeCrowdingSignature(state: WorldState): string {
     const threshold = DEMAND_CONFIG.crowding.occupancyThresholdPct;
     const parts: string[] = [];
 
-    const liveByLine = new Map<string, { pax: number; cap: number }>();
-    for (const bus of Object.values(state.buses)) {
-      const cap = BUS_MODELS[bus.modelId]?.capacity ?? 56;
-      const entry = liveByLine.get(bus.lineId) ?? { pax: 0, cap: 0 };
-      entry.pax += bus.passengers.length;
-      entry.cap += cap;
-      liveByLine.set(bus.lineId, entry);
-    }
-
     for (const line of Object.values(state.lines)) {
       if (line.isBroken) continue;
-      const perf = state.companies[line.companyId]?.linePerformance[line.id];
-      const live = liveByLine.get(line.id);
-      const liveOcc = live && live.cap > 0 ? (live.pax / live.cap) * 100 : 0;
-      const occ = Math.max(perf?.avgOccupancyPct ?? 0, liveOcc);
+      const occ = state.companies[line.companyId]?.linePerformance[line.id]?.avgOccupancyPct ?? 0;
       if (occ > threshold) {
         const bucket = Math.min(20, Math.floor((occ - threshold) / 5) + 1);
         parts.push(`L:${line.id}:${bucket}`);
       }
     }
 
+    // Only inspect per-line queues on stops that actually have enough waiting riders to exceed
+    // even the smallest vehicle (minibus), keeping the common uncrowded path allocation-free.
+    const minVehicleCap = BUS_MODELS.minibus.capacity;
+    let fleet: Map<string, LineFleetStats> | null = null;
     for (const stop of Object.values(state.stops)) {
-      const w = stop.waiting.length;
-      if (w >= 20) {
-        parts.push(`S:${stop.id}:${Math.floor(w / 8)}`);
+      if (stop.waiting.length <= minVehicleCap) continue;
+      if (!fleet) fleet = collectFleetStats(state);
+      const perLine = new Map<string, number>();
+      for (let i = 0; i < stop.waiting.length; i++) {
+        const lid = stop.waiting[i].nextLineId;
+        perLine.set(lid, (perLine.get(lid) ?? 0) + 1);
+      }
+      for (const [lineId, count] of perLine) {
+        const stats = fleet.get(lineId);
+        if (!stats || stats.count <= 0) continue;
+        const avgCap = Math.max(1, stats.capSum / stats.count);
+        if (count > avgCap) {
+          parts.push(`Q:${stop.id}|${lineId}:${Math.min(8, Math.floor((count - avgCap) / (avgCap / 4)))}`);
+        }
       }
     }
 
+    if (parts.length > 1) parts.sort();
     return parts.join('|');
   }
 
@@ -171,25 +250,8 @@ export class TransitRouter {
     this.edgesByStop.clear();
     this.treeCache.clear();
 
-    const fleetStatsByLine = new Map<
-      string,
-      { count: number; speedSumMps: number; capSum: number; paxSum: number }
-    >();
-    for (const bus of Object.values(state.buses)) {
-      const spec = BUS_MODELS[bus.modelId];
-      const cruiseMps = spec ? (spec.maxSpeedKmh / 3.6) * 0.72 : 9.2;
-      const entry = fleetStatsByLine.get(bus.lineId) ?? {
-        count: 0,
-        speedSumMps: 0,
-        capSum: 0,
-        paxSum: 0,
-      };
-      entry.count += 1;
-      entry.speedSumMps += cruiseMps;
-      entry.capSum += spec?.capacity ?? 56;
-      entry.paxSum += bus.passengers.length;
-      fleetStatsByLine.set(bus.lineId, entry);
-    }
+    const fleetStatsByLine = collectFleetStats(state);
+    const lineQueues = collectLineQueues(state);
 
     const addEdge = (from: string, edge: TransitGraphEdge) => {
       let arr = this.edgesByStop.get(from);
@@ -257,21 +319,11 @@ export class TransitRouter {
       );
       const pureWaitSec = estHeadwaySec * routingCfg.waitHeadwayFraction;
 
-      // Crowding feedback: overloaded lines (>80% occupancy) and overflowing stop queues add real wait time
-      const crowdingCfg = DEMAND_CONFIG.crowding;
+      // Crowding feedback (smoothed rolling occupancy + per-line queue overflow add real wait time)
       const avgCap = Math.max(1, fleet.capSum / fleet.count);
-      const perf = state.companies[line.companyId]?.linePerformance[line.id];
-      const liveOccupancyPct = fleet.capSum > 0 ? (fleet.paxSum / fleet.capSum) * 100 : 0;
-      const effectiveOccupancyPct = Math.max(perf?.avgOccupancyPct ?? 0, liveOccupancyPct);
-      let crowdingWaitSec = 0;
-      if (effectiveOccupancyPct > crowdingCfg.occupancyThresholdPct) {
-        const overloadRatio = Math.min(
-          1.0,
-          (effectiveOccupancyPct - crowdingCfg.occupancyThresholdPct) /
-            Math.max(1, 100 - crowdingCfg.occupancyThresholdPct)
-        );
-        crowdingWaitSec = estHeadwaySec * crowdingCfg.fullLoadExtraHeadwayMult * overloadRatio;
-      }
+      const smoothedOccupancyPct =
+        state.companies[line.companyId]?.linePerformance[line.id]?.avgOccupancyPct ?? 0;
+      const crowdingWaitSec = computeCrowdingWaitSec(smoothedOccupancyPct, estHeadwaySec);
 
       // Symmetric fare utility for line-vs-line competition (excluded from pure totalTravelTimeSec)
       const fareUtilitySec =
@@ -283,12 +335,12 @@ export class TransitRouter {
         for (let i = 0; i < n; i++) {
           let accRideSec = 0;
           const fromStopId = legs[i].fromStopId;
-          const waitingAtStop = state.stops[fromStopId]?.waiting.length ?? 0;
-          let queueDenialWaitSec = 0;
-          if (waitingAtStop > avgCap) {
-            const queueExcessRatio = Math.min(2.0, (waitingAtStop - avgCap) / avgCap);
-            queueDenialWaitSec = estHeadwaySec * crowdingCfg.queueDenialMultiplier * queueExcessRatio;
-          }
+          const queueForThisLine = lineQueues.get(`${fromStopId}|${line.id}`) ?? 0;
+          const queueDenialWaitSec = computeQueueDenialWaitSec(
+            queueForThisLine,
+            avgCap,
+            estHeadwaySec
+          );
           const effectiveWaitSec = pureWaitSec + crowdingWaitSec + queueDenialWaitSec;
           const maxSteps = wrapAround ? n : n - i;
           for (let step = 0; step < maxSteps; step++) {

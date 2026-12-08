@@ -642,11 +642,30 @@ export function handleInsertStopIntoLine(
   if (cmd.existingStopId) {
     const ex = state.stops[cmd.existingStopId];
     if (!ex) return { ok: false, reason: 'Остановка не найдена' };
+    if (ex.stopKind !== expectedStopKind) {
+      return {
+        ok: false,
+        reason:
+          expectedStopKind === 'tram'
+            ? `Остановка «${ex.name}» автобусная — для трамвая нужна трамвайная`
+            : `Станция «${ex.name}» трамвайная — выберите автобусную`,
+      };
+    }
     insertedStopId = ex.id;
   } else if (cmd.roadDraft) {
     const draft = cmd.roadDraft;
     if (draft.existingStopId && state.stops[draft.existingStopId]) {
-      insertedStopId = draft.existingStopId;
+      const ex = state.stops[draft.existingStopId];
+      if (ex.stopKind !== expectedStopKind) {
+        return {
+          ok: false,
+          reason:
+            expectedStopKind === 'tram'
+              ? `Остановка «${ex.name}» автобусная — для трамвая нужна трамвайная`
+              : `Станция «${ex.name}» трамвайная — выберите автобусную`,
+        };
+      }
+      insertedStopId = ex.id;
     } else {
       const proj = projectPointToRoadGraph(
         state.roadGraph,

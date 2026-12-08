@@ -248,7 +248,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                         </span>
                       ) : (
                         <>
-                          Загр. {line.performance.avgOccupancyPct}% ·{' '}
+                          Загр. {Math.round(line.performance.avgOccupancyPct)}% ·{' '}
                           {line.performance.todayBoardings} пас/д
                           {line.avgTrafficDelayMin !== undefined && line.avgTrafficDelayMin >= 0.3 && (
                             <span className="text-amber-300">
@@ -431,7 +431,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                   />
                 </div>
                 <div className="font-mono tabular-nums text-sm font-semibold text-sky-300">
-                  {selectedLine.performance.avgOccupancyPct}%
+                  {Math.round(selectedLine.performance.avgOccupancyPct)}%
                 </div>
               </div>
               <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800/80">

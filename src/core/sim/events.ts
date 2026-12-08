@@ -1,9 +1,9 @@
-import type { ActiveCityEvent, VisualEvent, WorldState } from '../state';
+import { TIME_CONFIG, type ActiveCityEvent, type VisualEvent, type WorldState } from '../state';
 import type { SeededRng } from './prng';
 
 const EVENT_COOLDOWN_SIM_SEC = 18_000; // ~5 in-game hours between city events
-const START_OF_DAY_SEC = 7 * 3600 + 30 * 60; // Game starts at 07:30 (27,000 sim-sec)
-const STARTUP_GRACE_SIM_SEC = 3600; // Wait 1 in-game hour (6 real min at 1x) before first event
+const START_OF_DAY_SEC = TIME_CONFIG.startOfDaySec;
+const STARTUP_GRACE_SIM_SEC = 3600; // Wait 1 in-game hour before first event
 
 /**
  * Advances active dynamic city events and occasionally spawns a new event

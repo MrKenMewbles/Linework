@@ -177,8 +177,13 @@ export const DEMAND_CONFIG = {
   maxTransferWalkMeters: 150,
   /** Minimum cell-to-destination distance before boarding transit instead of walking */
   minCellToDestMeters: 120,
-  /** Minimum stop-to-stop ride distance (m) below which riders almost always walk instead of paying */
+  /**
+   * Single ultra-short ride cutoff (applied ONLY inside computeTransitModeShare): stop-to-stop rides
+   * shorter than this are pure "stubs" nobody pays for. Above it the Logit walk cost alone decides.
+   */
   minUsefulRideMeters: 180,
+  /** Linear ramp (m) above minUsefulRideMeters over which the stub cutoff fades out */
+  usefulRideRampMeters: 30,
 
   /**
    * Single source of truth for building & POI demographics (shared by demand sim & UI analytics).
@@ -206,21 +211,31 @@ export const DEMAND_CONFIG = {
   },
 
   /**
-   * Relative metropolis size denominator: 1 starter tile represents 1 / 3.0 of the baseline
-   * metropolis so unlocking tile 2 never shrinks tile 1 ridership and dense cities never saturate on 1 line.
+   * Relative metropolis size denominator: 1 starter tile represents 1 / 2.0 of the baseline
+   * metropolis, so unlocking tile 2 never shrinks tile 1 ridership (the denominator stays constant
+   * until the open network outgrows it).
    */
-  virtualMetroTileMultiplier: 3.0,
+  virtualMetroTileMultiplier: 2.0,
+  /**
+   * Michaelis–Menten half-saturation share for network reach: a cell that can reach 18% of the
+   * virtual metropolis generates 50% of its full transit trip potential.
+   */
+  reachHalfSaturationShare: 0.18,
   /** Extra spatial reach synergy per additional distinct transit line reachable from a cell (capped at +3 lines) */
   networkLineSynergyBonus: 0.28,
 
   /** Crowding & queue-denial penalties in TransitRouter so overloaded lines lose Logit share */
   crowding: {
-    /** Average line occupancy (%) above which crowding wait penalties begin */
-    occupancyThresholdPct: 80,
+    /** Smoothed average line occupancy (%) above which crowding wait penalties begin */
+    occupancyThresholdPct: 85,
     /** Extra wait added at 100% average occupancy (multiple of line headway) */
-    fullLoadExtraHeadwayMult: 1.3,
-    /** Missed-bus wait penalty multiplier when boarding stop queue exceeds vehicle capacity */
-    queueDenialMultiplier: 0.85,
+    fullLoadExtraHeadwayMult: 0.45,
+    /** Hard cap on the crowding wait penalty (sim-sec) so ridership never collapses to zero */
+    maxCrowdingWaitSec: 420,
+    /** Missed-vehicle wait penalty multiplier when THIS line's queue exceeds vehicle capacity */
+    queueDenialMultiplier: 0.35,
+    /** Hard cap on the queue-denial wait penalty (sim-sec) */
+    maxQueueDenialWaitSec: 360,
   },
 
   /** Maximum waiting queue per stop before overflow */
@@ -258,10 +273,9 @@ export const DEMAND_CONFIG = {
     fareBaseEquivSec: 175,
     fareOverBasePenaltySec: 280,
     minTransitCostSec: 160,
-    shortHopMinMeters: 90,
-    shortRampOffsetMeters: 70,
-    shortRampSpanMeters: 280,
-    shortRampFloor: 0.14,
+    /** Floor / ceiling of the transit Logit share for any useful (non-stub) trip */
+    minModeShare: 0.03,
+    maxModeShare: 0.96,
     longDecayStartMeters: 2400,
     longDecaySpanMeters: 3400,
     longDecayExponent: 1.15,
@@ -319,20 +333,32 @@ export const TRAFFIC_CONFIG = {
 
 const DEFAULT_CITY_FARE_CENTS = 180;
 
+/** Propulsion classes that share a fuel/energy share of total daily OPEX */
+export type VehiclePropulsion = 'diesel' | 'diesel_artic' | 'electric' | 'trolleybus' | 'tram';
+
 /**
- * Single source of truth tying every vehicle's daily OPEX (fixed upkeep + per-km fuel/energy)
- * directly to its physical revenue ceiling (`capacity × dailyFullLoadTurnovers × defaultFareCents`).
- * - Normal (`opexMult = 1.0`): break-even at ~40% average load factor (~2.5× margin ceiling at 100% load)
- * - Very Hard (`opexMult = 1.55`): break-even at ~62% average load factor (~1.6× margin ceiling at 100% load)
- * - Trams achieve significantly lower OPEX per seat than rubber-tire buses and articulated buses.
+ * Single source of truth for EVERY vehicle price and running cost. Nothing is hard-coded per model:
+ * purchase price, fixed daily upkeep and per-km fuel/energy cost are all derived from the physical
+ * revenue ceiling of the vehicle (`capacity × dailyFullLoadTurnovers × defaultFareCents`).
+ * - Normal (`opexMult = 1.0`): break-even at 38% average load factor
+ * - Very Hard (`opexMult = 1.55`): break-even at ~59% average load factor
+ * - Trams reach roughly half the OPEX per seat of a standard 12 m diesel bus.
  */
-export const OPEX_CALIBRATION = {
-  /** Effective full-capacity passenger turnovers per vehicle per 24h day at 100% average load */
-  dailyFullLoadTurnovers: 9.5,
-  /** Reference daily distance driven per active vehicle (km/day at busPhysicalTimeScale = 0.35) */
+export const VEHICLE_ECONOMICS = {
+  /**
+   * Realistic full-saloon passenger turnovers per vehicle per 24h day at 100% load
+   * (short urban trips on a ~15–20 min loop shaped by the daily demand curve).
+   */
+  dailyFullLoadTurnovers: 26,
+  /** Reference daily distance driven per active vehicle (km/day at busPhysicalTimeScale ≈ 0.35) */
   referenceDailyKm: 245,
-  /** Target break-even average load factor on Normal difficulty (38–45% target band; ~60.5% on Very Hard) */
-  normalBreakEvenLoadFactor: 0.39,
+  /** Average load factor at which a standard vehicle breaks even on Normal (×opexMult on harder presets) */
+  normalBreakEvenLoadFactor: 0.38,
+  /** Purchase price = this many days of the vehicle's maximum daily revenue (× capexModeMult) */
+  capexRevenueCeilingDays: 0.85,
+  /** Rounding granularity for derived prices (cents) */
+  upkeepRoundingCents: 500,
+  purchaseRoundingCents: 5_000,
   /** Share of total daily OPEX spent on per-km fuel / electricity by propulsion class */
   fuelShareByPropulsion: {
     diesel: 0.26,
@@ -340,206 +366,216 @@ export const OPEX_CALIBRATION = {
     electric: 0.13,
     trolleybus: 0.13,
     tram: 0.12,
-  },
-  /** Relative OPEX-per-seat multiplier compared to standard 12m diesel bus (lower = cheaper per seat) */
-  perSeatEfficiency: {
-    minibus: 1.24,
-    diesel: 1.0,
-    articulated: 0.9,
-    electric: 0.84,
-    trolleybus: 0.8,
-    trolleybus_artic: 0.74,
-    tram_classic: 0.52,
-    tram_modern: 0.46,
+  } as Record<VehiclePropulsion, number>,
+  /** Purchase price premium/discount relative to revenue ceiling by vehicle class */
+  capexModeMult: {
+    bus: 1.0,
+    electric: 1.15,
+    trolleybus: 1.0,
+    tram: 0.9,
   },
 } as const;
 
-function deriveCapacityBoundOpex(
-  capacity: number,
-  perSeatEfficiencyMult: number,
-  fuelShare: number
-): { dailyUpkeepCents: number; perKmCostCents: number } {
-  const dailyRevenueCeilingCents =
-    capacity * OPEX_CALIBRATION.dailyFullLoadTurnovers * DEFAULT_CITY_FARE_CENTS;
-  const targetDailyOpexCents =
-    dailyRevenueCeilingCents * OPEX_CALIBRATION.normalBreakEvenLoadFactor * perSeatEfficiencyMult;
-  const dailyUpkeepCents = Math.round((targetDailyOpexCents * (1 - fuelShare)) / 500) * 500;
-  const perKmCostCents = Math.max(
-    10,
-    Math.round((targetDailyOpexCents * fuelShare) / OPEX_CALIBRATION.referenceDailyKm)
-  );
-  return { dailyUpkeepCents, perKmCostCents };
+/** @deprecated Use `VEHICLE_ECONOMICS`. Kept as an alias for backward compatibility. */
+export const OPEX_CALIBRATION = VEHICLE_ECONOMICS;
+
+export interface VehicleEconomics {
+  /** Maximum daily fare revenue at 100% load at the default city fare */
+  dailyRevenueCeilingCents: number;
+  /** Total target daily OPEX at the reference daily distance (Normal difficulty) */
+  dailyOpexCents: number;
+  dailyUpkeepCents: number;
+  perKmCostCents: number;
+  purchaseCostCents: number;
 }
 
-export interface BusModelSpec {
+/**
+ * Derives purchase price and running costs purely from capacity and the model's efficiency factors.
+ * @param capacity seats + standing places
+ * @param perSeatEfficiency OPEX-per-seat multiplier vs. a standard 12 m diesel bus (lower = cheaper)
+ * @param fuelShare share (0..1) of total OPEX that is per-km fuel/energy
+ * @param capexModeMult purchase price multiplier by vehicle class
+ */
+export function deriveVehicleEconomics(
+  capacity: number,
+  perSeatEfficiency: number,
+  fuelShare: number,
+  capexModeMult: number,
+  fareCents: number = DEFAULT_CITY_FARE_CENTS
+): VehicleEconomics {
+  const cfg = VEHICLE_ECONOMICS;
+  const seats = Math.max(0, capacity);
+  const share = Math.min(1, Math.max(0, fuelShare));
+  const dailyRevenueCeilingCents = seats * cfg.dailyFullLoadTurnovers * Math.max(0, fareCents);
+  const dailyOpexCents =
+    dailyRevenueCeilingCents * cfg.normalBreakEvenLoadFactor * Math.max(0, perSeatEfficiency);
+  const dailyUpkeepCents =
+    Math.round((dailyOpexCents * (1 - share)) / cfg.upkeepRoundingCents) * cfg.upkeepRoundingCents;
+  const perKmCostCents =
+    dailyOpexCents > 0 ? Math.max(1, Math.round((dailyOpexCents * share) / cfg.referenceDailyKm)) : 0;
+  const purchaseCostCents =
+    Math.round(
+      (dailyRevenueCeilingCents * cfg.capexRevenueCeilingDays * Math.max(0, capexModeMult)) /
+        cfg.purchaseRoundingCents
+    ) * cfg.purchaseRoundingCents;
+  return {
+    dailyRevenueCeilingCents,
+    dailyOpexCents,
+    dailyUpkeepCents,
+    perKmCostCents,
+    purchaseCostCents,
+  };
+}
+
+/** Physical parameters of a vehicle model; all prices are derived from these. */
+export interface BusModelPhysicalSpec {
   id: BusModelId;
   mode: TransitMode;
   name: string;
   shortName: string;
   capacity: number;
-  purchaseCostCents: number;
-  dailyUpkeepCents: number;
-  perKmCostCents: number;
   maxSpeedKmh: number;
   lengthMeters: number;
   unlockStars: number;
+  /** OPEX-per-seat multiplier vs. a standard 12 m diesel bus (lower = cheaper per seat) */
+  perSeatEfficiency: number;
+  /** Share of total daily OPEX spent on per-km fuel/energy */
+  fuelShare: number;
+  /** Purchase price multiplier by vehicle class */
+  capexModeMult: number;
   description: string;
 }
 
-const OPEX_MINIBUS = deriveCapacityBoundOpex(
-  22,
-  OPEX_CALIBRATION.perSeatEfficiency.minibus,
-  OPEX_CALIBRATION.fuelShareByPropulsion.diesel
-);
-const OPEX_DIESEL = deriveCapacityBoundOpex(
-  55,
-  OPEX_CALIBRATION.perSeatEfficiency.diesel,
-  OPEX_CALIBRATION.fuelShareByPropulsion.diesel
-);
-const OPEX_ARTIC = deriveCapacityBoundOpex(
-  95,
-  OPEX_CALIBRATION.perSeatEfficiency.articulated,
-  OPEX_CALIBRATION.fuelShareByPropulsion.diesel_artic
-);
-const OPEX_ELECTRIC = deriveCapacityBoundOpex(
-  68,
-  OPEX_CALIBRATION.perSeatEfficiency.electric,
-  OPEX_CALIBRATION.fuelShareByPropulsion.electric
-);
-const OPEX_TROLLEY = deriveCapacityBoundOpex(
-  74,
-  OPEX_CALIBRATION.perSeatEfficiency.trolleybus,
-  OPEX_CALIBRATION.fuelShareByPropulsion.trolleybus
-);
-const OPEX_TROLLEY_ARTIC = deriveCapacityBoundOpex(
-  120,
-  OPEX_CALIBRATION.perSeatEfficiency.trolleybus_artic,
-  OPEX_CALIBRATION.fuelShareByPropulsion.trolleybus
-);
-const OPEX_TRAM_CLASSIC = deriveCapacityBoundOpex(
-  150,
-  OPEX_CALIBRATION.perSeatEfficiency.tram_classic,
-  OPEX_CALIBRATION.fuelShareByPropulsion.tram
-);
-const OPEX_TRAM_MODERN = deriveCapacityBoundOpex(
-  215,
-  OPEX_CALIBRATION.perSeatEfficiency.tram_modern,
-  OPEX_CALIBRATION.fuelShareByPropulsion.tram
-);
+export interface BusModelSpec extends BusModelPhysicalSpec, VehicleEconomics {}
+
+function defineBusModel(spec: BusModelPhysicalSpec): BusModelSpec {
+  return {
+    ...spec,
+    ...deriveVehicleEconomics(
+      spec.capacity,
+      spec.perSeatEfficiency,
+      spec.fuelShare,
+      spec.capexModeMult
+    ),
+  };
+}
+
+const FUEL = VEHICLE_ECONOMICS.fuelShareByPropulsion;
+const CAPEX = VEHICLE_ECONOMICS.capexModeMult;
 
 export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
-  minibus: {
+  minibus: defineBusModel({
     id: 'minibus',
     mode: 'bus',
     name: 'Микроавтобус',
     shortName: 'Мини',
     capacity: 22,
-    purchaseCostCents: 32_000,
-    dailyUpkeepCents: OPEX_MINIBUS.dailyUpkeepCents,
-    perKmCostCents: OPEX_MINIBUS.perKmCostCents,
     maxSpeedKmh: 52,
     lengthMeters: 7.4,
     unlockStars: 1,
+    perSeatEfficiency: 1.24,
+    fuelShare: FUEL.diesel,
+    capexModeMult: CAPEX.bus,
     description: 'Быстрый и недорогой шаттл для подвоза и узких улиц.',
-  },
-  diesel: {
+  }),
+  diesel: defineBusModel({
     id: 'diesel',
     mode: 'bus',
     name: 'Городской автобус',
     shortName: 'Автобус',
     capacity: 55,
-    purchaseCostCents: 52_000,
-    dailyUpkeepCents: OPEX_DIESEL.dailyUpkeepCents,
-    perKmCostCents: OPEX_DIESEL.perKmCostCents,
     maxSpeedKmh: 46,
     lengthMeters: 12.0,
     unlockStars: 1,
+    perSeatEfficiency: 1.0,
+    fuelShare: FUEL.diesel,
+    capexModeMult: CAPEX.bus,
     description: 'Универсальная рабочая лошадка для любых городских улиц без рельсов.',
-  },
-  articulated: {
+  }),
+  articulated: defineBusModel({
     id: 'articulated',
     mode: 'bus',
     name: 'Сочленённая гармошка',
     shortName: 'Гармошка',
     capacity: 95,
-    purchaseCostCents: 95_000,
-    dailyUpkeepCents: OPEX_ARTIC.dailyUpkeepCents,
-    perKmCostCents: OPEX_ARTIC.perKmCostCents,
     maxSpeedKmh: 40,
     lengthMeters: 18.0,
     unlockStars: 2,
+    perSeatEfficiency: 0.9,
+    fuelShare: FUEL.diesel_artic,
+    capexModeMult: CAPEX.bus,
     description: 'Запуск на любой улице без вложений в рельсы, но стоит в пробках и дороже трамвая на место.',
-  },
-  electric: {
+  }),
+  electric: defineBusModel({
     id: 'electric',
     mode: 'bus',
     name: 'Электробус',
     shortName: 'Электро',
     capacity: 68,
-    purchaseCostCents: 85_000,
-    dailyUpkeepCents: OPEX_ELECTRIC.dailyUpkeepCents,
-    perKmCostCents: OPEX_ELECTRIC.perKmCostCents,
     maxSpeedKmh: 48,
     lengthMeters: 12.6,
     unlockStars: 3,
+    perSeatEfficiency: 0.84,
+    fuelShare: FUEL.electric,
+    capexModeMult: CAPEX.electric,
     description: 'Минимальный расход энергии на километр и тихий ход в центре без проводов.',
-  },
-  trolleybus: {
+  }),
+  trolleybus: defineBusModel({
     id: 'trolleybus',
     mode: 'trolleybus',
     name: 'Городской троллейбус',
     shortName: 'Троллейбус',
     capacity: 74,
-    purchaseCostCents: 72_000,
-    dailyUpkeepCents: OPEX_TROLLEY.dailyUpkeepCents,
-    perKmCostCents: OPEX_TROLLEY.perKmCostCents,
     maxSpeedKmh: 45,
     lengthMeters: 12.2,
     unlockStars: 1,
+    perSeatEfficiency: 0.8,
+    fuelShare: FUEL.trolleybus,
+    capexModeMult: CAPEX.trolleybus,
     description: 'Экологичный электротранспорт: дешёвый пробег и повышенный комфорт пассажиров.',
-  },
-  trolleybus_artic: {
+  }),
+  trolleybus_artic: defineBusModel({
     id: 'trolleybus_artic',
     mode: 'trolleybus',
     name: 'Троллейбус-гармошка',
     shortName: 'Тб-18',
     capacity: 120,
-    purchaseCostCents: 115_000,
-    dailyUpkeepCents: OPEX_TROLLEY_ARTIC.dailyUpkeepCents,
-    perKmCostCents: OPEX_TROLLEY_ARTIC.perKmCostCents,
     maxSpeedKmh: 42,
     lengthMeters: 18.2,
     unlockStars: 2,
+    perSeatEfficiency: 0.74,
+    fuelShare: FUEL.trolleybus,
+    capexModeMult: CAPEX.trolleybus,
     description: 'Вместительный сочленённый троллейбус с низким расходом энергии для проспектов.',
-  },
-  tram_classic: {
+  }),
+  tram_classic: defineBusModel({
     id: 'tram_classic',
     mode: 'tram',
     name: 'Классический трамвай T3',
     shortName: 'Трамвай T3',
     capacity: 150,
-    purchaseCostCents: 145_000,
-    dailyUpkeepCents: OPEX_TRAM_CLASSIC.dailyUpkeepCents,
-    perKmCostCents: OPEX_TRAM_CLASSIC.perKmCostCents,
     maxSpeedKmh: 44,
     lengthMeters: 15.8,
     unlockStars: 1,
+    perSeatEfficiency: 0.52,
+    fuelShare: FUEL.tram,
+    capexModeMult: CAPEX.tram,
     description: '100% иммунитет к пробкам и низкий OPEX на место, но требует рельсы и трамвайные станции.',
-  },
-  tram_modern: {
+  }),
+  tram_modern: defineBusModel({
     id: 'tram_modern',
     mode: 'tram',
     name: 'Низкопольный трамвай 15T',
     shortName: 'Трамвай 15T',
     capacity: 215,
-    purchaseCostCents: 220_000,
-    dailyUpkeepCents: OPEX_TRAM_MODERN.dailyUpkeepCents,
-    perKmCostCents: OPEX_TRAM_MODERN.perKmCostCents,
     maxSpeedKmh: 50,
     lengthMeters: 23.5,
     unlockStars: 2,
+    perSeatEfficiency: 0.46,
+    fuelShare: FUEL.tram,
+    capexModeMult: CAPEX.tram,
     description: 'Трёхсекционный магистральный флагман: минимальная цена места и полная защита от пробок.',
-  },
+  }),
 };
 
 export interface LoanOfferSpec {
@@ -606,9 +642,17 @@ export const CONTRACT_CONFIG = {
   expansionDurationDays: 7,
 } as const;
 
+/** Starting cash on Normal = this many standard diesel buses (rounded to €500) */
+const STARTING_CASH_BASE_BUS_MULTIPLE = 6.8;
+const STARTING_CASH_ROUNDING_CENTS = 50_000;
+
 export const ECONOMY_CONFIG = {
-  /** Base starting cash on Normal difficulty (€15,000) */
-  startingCashCents: 1_500_000,
+  /** Base starting cash on Normal difficulty, derived from the diesel bus price (≈ €15,000) */
+  startingCashCents:
+    Math.round(
+      (BUS_MODELS.diesel.purchaseCostCents * STARTING_CASH_BASE_BUS_MULTIPLE) /
+        STARTING_CASH_ROUNDING_CENTS
+    ) * STARTING_CASH_ROUNDING_CENTS,
   /** Default single city ticket (€1.80) */
   defaultFareCents: 180,
   minFareCents: 50,

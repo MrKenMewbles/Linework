@@ -978,7 +978,7 @@ export class MultiplayerRoomManager {
 
       // Security: strictly validate command schema & enforce authenticated session companyId
       const validated = validateGameCommand(msg.command, binding.companyId);
-      if (!validated.ok) {
+      if ('reason' in validated) {
         sendJson(ws, {
           type: 'cmd:result',
           reqId,

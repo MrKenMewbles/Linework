@@ -8,6 +8,7 @@ import {
   STOP_BUILD_COST_CENTS,
   TRAM_STOP_BUILD_COST_CENTS,
   TRAM_TRACK_COST_PER_100M_CENTS,
+  getDifficultyPreset,
   scaleCapexCents,
   type BlueprintDemandCell,
   type BlueprintLegForecast,
@@ -88,16 +89,22 @@ export const AVG_DAILY_TIME_CURVE = {
  * All mode speeds and travel times are calibrated to the shared BUS_PHYSICAL_TIME_SCALE,
  * evaluating pure transitTimeSec (wait + ride + walk transfer) once alongside access/egress,
  * transfer friction, and single-source fare elasticity.
+ *
+ * This is the ONLY place where short trips are penalised beyond the physical walk cost:
+ * rides shorter than `minUsefulRideMeters` (measured on the stop-to-stop ride when `rideMeters`
+ * is given, otherwise on the trip distance) are stubs with zero transit share.
  */
 export function computeTransitModeShare(
   distMeters: number,
   transitTimeSec: number,
   transfers: number,
   fareCents: number,
-  fareSensitivityMult = 1.0
+  fareSensitivityMult = 1.0,
+  rideMeters?: number
 ): number {
   const L = DEMAND_CONFIG.logit;
-  if (distMeters < L.shortHopMinMeters) return 0.03;
+  const usefulRide = computeUsefulRideFactor(Math.min(distMeters, rideMeters ?? distMeters));
+  if (usefulRide <= 0) return 0;
 
   // 1. Walking generalized cost on sim-clock time scale + steep fatigue past 600m
   const walkSpeedSimMps = L.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
@@ -131,17 +138,40 @@ export function computeTransitModeShare(
   const uCar = Math.exp(-L.beta * (costCar - minCost));
   const logitShare = uTransit / (uTransit + uWalk + uCar);
 
-  // Short-hop minimum deterrence (people rarely board a bus for <250m) + gentle long-distance gravity decay
-  const shortRamp = Math.min(
-    1.0,
-    Math.max(L.shortRampFloor, (distMeters - L.shortRampOffsetMeters) / L.shortRampSpanMeters)
-  );
+  // Gentle long-distance gravity decay (short trips are already handled by the walk cost + stub cutoff)
   const longDecay =
     distMeters <= L.longDecayStartMeters
       ? 1.0
       : 1 / (1 + Math.pow((distMeters - L.longDecayStartMeters) / L.longDecaySpanMeters, L.longDecayExponent));
 
-  return Math.max(0.03, Math.min(0.96, logitShare * shortRamp * longDecay));
+  return Math.max(L.minModeShare, Math.min(L.maxModeShare, logitShare * longDecay)) * usefulRide;
+}
+
+/**
+ * 0 for ultra-short stub rides (< minUsefulRideMeters), ramping linearly to 1 over
+ * `usefulRideRampMeters`. Used by computeTransitModeShare and by the network-reach accounting
+ * (so a 120 m stub never inflates the reachable attraction of a cell).
+ */
+export function computeUsefulRideFactor(rideMeters: number): number {
+  const minRide = DEMAND_CONFIG.minUsefulRideMeters;
+  const ramp = Math.max(1, DEMAND_CONFIG.usefulRideRampMeters);
+  if (!(rideMeters > minRide)) return 0;
+  return Math.min(1, (rideMeters - minRide) / ramp);
+}
+
+/**
+ * Single Michaelis–Menten network reach factor shared by the live passenger sim, the blueprint
+ * forecast and line analytics: the share of a cell's trip potential that the open transit network
+ * can capture, given the attraction it reaches relative to the virtual metropolis.
+ */
+export function computeNetworkReachFactor(
+  reachableAttraction: number,
+  virtualMetroAttraction: number,
+  synergy = 1
+): number {
+  const f = Math.max(0, (reachableAttraction * synergy) / Math.max(1, virtualMetroAttraction));
+  if (!Number.isFinite(f)) return 0;
+  return Math.min(1.0, f / (f + DEMAND_CONFIG.reachHalfSaturationShare));
 }
 
 /**
@@ -813,14 +843,46 @@ function rawTimeOfDayDemandTotal(hourFloat: number): number {
 }
 
 /** Exact 24-hour mean of the raw curve so normalized `total` has strictly 1.0000 daily average */
+const TIME_CURVE_SAMPLES = 288;
+const TIME_CURVE_STEP_SEC = 86400 / TIME_CURVE_SAMPLES;
 const TIME_CURVE_24H_MEAN = (() => {
-  const samples = 288;
   let sum = 0;
-  for (let i = 0; i < samples; i++) {
-    sum += rawTimeOfDayDemandTotal(((i + 0.5) / samples) * 24);
+  for (let i = 0; i < TIME_CURVE_SAMPLES; i++) {
+    sum += rawTimeOfDayDemandTotal(((i + 0.5) / TIME_CURVE_SAMPLES) * 24);
   }
-  return sum / samples;
+  return sum / TIME_CURVE_SAMPLES;
 })();
+
+/** Cumulative normalized demand (demand-weighted seconds) at each 5-minute boundary; last = 86400 */
+const TIME_CURVE_CUMULATIVE_SEC = (() => {
+  const cum = new Float64Array(TIME_CURVE_SAMPLES + 1);
+  for (let i = 0; i < TIME_CURVE_SAMPLES; i++) {
+    const mid = rawTimeOfDayDemandTotal(((i + 0.5) / TIME_CURVE_SAMPLES) * 24);
+    cum[i + 1] = cum[i] + (mid / TIME_CURVE_24H_MEAN) * TIME_CURVE_STEP_SEC;
+  }
+  return cum;
+})();
+
+function cumulativeDemandWeightedSec(simTimeSec: number): number {
+  const dayIndex = Math.floor(simTimeSec / 86400);
+  const daySec = simTimeSec - dayIndex * 86400;
+  const bin = Math.min(TIME_CURVE_SAMPLES - 1, Math.floor(daySec / TIME_CURVE_STEP_SEC));
+  const frac = (daySec - bin * TIME_CURVE_STEP_SEC) / TIME_CURVE_STEP_SEC;
+  const inDay =
+    TIME_CURVE_CUMULATIVE_SEC[bin] +
+    (TIME_CURVE_CUMULATIVE_SEC[bin + 1] - TIME_CURVE_CUMULATIVE_SEC[bin]) * frac;
+  return dayIndex * 86400 + inDay;
+}
+
+/**
+ * Integral of the normalized 24h demand curve over [fromSimSec, toSimSec] in "demand-weighted
+ * seconds". A full day integrates to exactly 86400, so `revenue / integral * 86400` projects an
+ * honest daily total from any partial window (e.g. the morning rush of Day 1).
+ */
+export function integrateDemandCurveSec(fromSimSec: number, toSimSec: number): number {
+  if (!(toSimSec > fromSimSec)) return 0;
+  return cumulativeDemandWeightedSec(toSimSec) - cumulativeDemandWeightedSec(fromSimSec);
+}
 
 /**
  * Smooth 24-hour urban transit demand curve (morning peak 07:30-09:30, evening peak 17:00-19:30, quiet night),
@@ -856,10 +918,11 @@ export function updateLineDemandRampUp(state: WorldState, dtSimSec: number): voi
 
   for (const line of Object.values(state.lines)) {
     const hasService = line.stopIds.length >= 2 && (activeBusCounts.get(line.id) ?? 0) > 0;
+    const step = dtSimSec / Math.max(1, DEMAND_CONFIG.lineRampUpSimSec);
     if (hasService) {
-      line.utilization = Math.min(1.0, line.utilization + dtSimSec / 600);
+      line.utilization = Math.min(1.0, line.utilization + step);
     } else {
-      line.utilization = Math.max(0.55, line.utilization - dtSimSec / 600);
+      line.utilization = Math.max(DEMAND_CONFIG.lineMinUtilization, line.utilization - step);
     }
   }
 }
@@ -1122,6 +1185,8 @@ export function computeBlueprintForecast(
   });
 
   const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
+  const preset = getDifficultyPreset(state.city.difficulty);
+  const fareSensitivityMult = preset.fareSensitivityMult;
   const routingCfg = DEMAND_CONFIG.routing;
   const modeReliabilityBonus =
     mode === 'tram'
@@ -1189,34 +1254,32 @@ export function computeBlueprintForecast(
           }
         }
 
-        const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
-        const shortRideFactor =
-          straightDist >= minRideM + 30
-            ? 1.0
-            : straightDist <= minRideM
-              ? 0.05
-              : 0.05 + ((straightDist - minRideM) / 30) * 0.95;
-
         const rideSec = rideDist / effectiveSpeedMps + Math.max(0, segIndices.length - 1) * 10;
         const transitTimeSec = estWaitSec + rideSec;
         const purposePull = computePurposeAffinity(profA, profB, AVG_DAILY_TIME_CURVE) / normOrig;
-        const modeShare =
-          computeTransitModeShare(straightDist, transitTimeSec, 0, DEFAULT_FARE_CENTS) *
-          shortRideFactor;
+        // Stub cutoff lives inside computeTransitModeShare (no second short-ride multiplier here)
+        const modeShare = computeTransitModeShare(
+          straightDist,
+          transitTimeSec,
+          0,
+          DEFAULT_FARE_CENTS,
+          fareSensitivityMult
+        );
         const effectiveWeight = purposePull * modeShare;
         if (effectiveWeight <= 0.01) continue;
 
         weightedDests.push({ b, effectiveWeight, modeShare, segIndices });
         effectiveDestSum += effectiveWeight;
-        reachableDestAttraction += (profB.res + profB.work + profB.fun) * shortRideFactor;
+        reachableDestAttraction +=
+          (profB.res + profB.work + profB.fun) * computeUsefulRideFactor(straightDist);
       }
 
       if (effectiveDestSum <= 0) continue;
-      const reachFactor = Math.min(1.0, reachableDestAttraction / virtualMetroAttraction);
+      const reachFactor = computeNetworkReachFactor(reachableDestAttraction, virtualMetroAttraction);
 
       for (const dest of weightedDests) {
         const share = dest.effectiveWeight / effectiveDestSum;
-        const dailyAB = origDailyTrips * reachFactor * share * dest.modeShare;
+        const dailyAB = origDailyTrips * preset.demandMult * reachFactor * share * dest.modeShare;
         totalDailyFromMatrix += dailyAB;
 
         for (const segIdx of dest.segIndices) {

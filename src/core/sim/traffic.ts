@@ -27,9 +27,7 @@ export function computeRoadGraphTrafficLoads(
   // Spatial bucket index over demand cells for fast O(E * localCells) aggregation
   const CELL_BUCKET = 240;
   const buckets = new Map<string, DemandCell[]>();
-  let maxCellWeight = 1;
   for (const c of demandCells) {
-    if (c.totalWeight > maxCellWeight) maxCellWeight = c.totalWeight;
     const bx = Math.floor(c.x / CELL_BUCKET);
     const by = Math.floor(c.y / CELL_BUCKET);
     const key = `${bx}_${by}`;

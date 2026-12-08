@@ -2,6 +2,7 @@ import {
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
   DEMAND_CONFIG,
+  TIME_CONFIG,
   getDifficultyPreset,
   type LineDetailedAnalytics,
   type LineLeg,
@@ -23,7 +24,9 @@ import {
   computeDailyTripsFromDemographics,
   computeModeSplitBreakdown,
   computePurposeAffinity,
+  computeNetworkReachFactor,
   computeTransitModeShare,
+  computeUsefulRideFactor,
   computeVirtualMetroAttraction,
   STOP_CATCHMENT_RADIUS_M,
   type StopCatchmentProfile,
@@ -35,8 +38,8 @@ import {
   evaluateLegTraffic,
 } from './traffic';
 
-const START_OF_DAY1_SEC = 7 * 3600 + 30 * 60;
-const TRANSFER_WALK_RADIUS_M = 150;
+const START_OF_DAY1_SEC = TIME_CONFIG.startOfDaySec;
+const TRANSFER_WALK_RADIUS_M = DEMAND_CONFIG.maxTransferWalkMeters;
 
 function getElapsedSimHoursToday(state: WorldState): number {
   const secToday =
@@ -190,7 +193,8 @@ function estimateLineLegModelPaxPerHour(
   }
 
   const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
-  const fareSensitivityMult = getDifficultyPreset(state.city.difficulty).fareSensitivityMult;
+  const preset = getDifficultyPreset(state.city.difficulty);
+  const fareSensitivityMult = preset.fareSensitivityMult;
   const legPaxPerHour = new Array<number>(allLegs.length).fill(0);
 
   // For every ordered pair (fromIdx -> toIdx) reachable along the directed leg sequence
@@ -241,13 +245,7 @@ function estimateLineLegModelPaxPerHour(
 
       const purposePull =
         computePurposeAffinity(origProf, targetProf, AVG_DAILY_TIME_CURVE) / normOrig;
-      const minRideM = DEMAND_CONFIG.minUsefulRideMeters;
-      const shortRideFactor =
-        straightDist >= minRideM + 30
-          ? 1.0
-          : straightDist <= minRideM
-            ? 0.05
-            : 0.05 + ((straightDist - minRideM) / 30) * 0.95;
+      // Stub-ride cutoff is applied once, inside computeTransitModeShare
       const modeShare = computeTransitModeShare(
         straightDist,
         transitTimeSec,
@@ -255,7 +253,7 @@ function estimateLineLegModelPaxPerHour(
         line.fareCents,
         fareSensitivityMult
       );
-      const effectiveWeight = purposePull * shortRideFactor * modeShare;
+      const effectiveWeight = purposePull * modeShare;
       if (effectiveWeight <= 0.01) continue;
 
       destCandidates.push({
@@ -265,12 +263,17 @@ function estimateLineLegModelPaxPerHour(
         modeShare,
       });
       effectiveDestSum += effectiveWeight;
-      reachableDestAttraction += purposePull;
+      reachableDestAttraction +=
+        (targetProf.res + targetProf.work + targetProf.fun) * computeUsefulRideFactor(straightDist);
     }
 
     if (effectiveDestSum <= 0) continue;
-    const reachFactor = Math.min(1.0, reachableDestAttraction / virtualMetroAttraction);
-    const hourlyBase = origHourlyTrips * reachFactor * Math.max(0.55, line.utilization);
+    const reachFactor = computeNetworkReachFactor(reachableDestAttraction, virtualMetroAttraction);
+    const hourlyBase =
+      origHourlyTrips *
+      preset.demandMult *
+      reachFactor *
+      Math.max(DEMAND_CONFIG.lineMinUtilization, line.utilization);
     for (const c of destCandidates) {
       const pairHourly = hourlyBase * (c.effectiveWeight / effectiveDestSum) * c.modeShare;
       for (const lIdx of c.legIndices) {
@@ -700,7 +703,7 @@ export function computeLineDetailedAnalytics(
     totalLengthMeters: Math.round(line.totalLengthMeters),
     roundTripMinutes,
     headwayMin,
-    avgOccupancyPct: perf?.avgOccupancyPct ?? 0,
+    avgOccupancyPct: Math.round(perf?.avgOccupancyPct ?? 0),
     todayBoardings,
     todayRevenueCents: perf?.todayRevenueCents ?? 0,
     todayCostCents: perf?.todayCostCents ?? 0,

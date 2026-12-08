@@ -7,6 +7,7 @@ import type {
 } from '../state';
 import { BUS_MODELS } from '../state';
 import { ECONOMY_CONFIG, TIME_CONFIG, scaleOpexCents } from '../config/balance';
+import { integrateDemandCurveSec } from '../sim/demand';
 
 export const MAX_LEDGER_DAYS = ECONOMY_CONFIG.maxLedgerDays;
 export const STOP_DAILY_UPKEEP_CENTS = ECONOMY_CONFIG.stopDailyUpkeepCents;
@@ -70,7 +71,7 @@ export class FinanceManager {
     amountCents: number,
     lineId?: string
   ): void {
-    if (amountCents <= 0) return;
+    if (!Number.isFinite(amountCents) || amountCents <= 0) return;
     const key = `${company.id}:${category}:${lineId ?? ''}`;
     const total = (this.fractionalAccum.get(key) ?? 0) + amountCents;
     const whole = Math.floor(total);
@@ -169,6 +170,7 @@ export class FinanceManager {
       for (const bus of Object.values(state.buses)) {
         if (bus.companyId !== company.id) continue;
         const spec = BUS_MODELS[bus.modelId];
+        if (!spec) continue;
         const upkeep = scaleOpexCents(spec.dailyUpkeepCents, difficulty) * dayFraction;
         bus.todayUpkeepCents += upkeep;
         this.recordFractionalTransaction(company, 'busUpkeep', upkeep, bus.lineId);
@@ -183,11 +185,9 @@ export class FinanceManager {
   updateRollingSurplus(state: WorldState, company: CompanyState): void {
     const START_OF_DAY1_SEC = TIME_CONFIG.startOfDaySec;
     const difficulty = state.city.difficulty;
-    const daySecElapsed =
-      state.day === 1
-        ? Math.max(60, state.simTimeSec - START_OF_DAY1_SEC)
-        : Math.max(60, state.simTimeSec % 86400);
-    const todaySurplus = computeLedgerOperatingSurplusCents(company.todayLedger);
+    const dayStartSec =
+      state.day === 1 ? START_OF_DAY1_SEC : Math.floor(state.simTimeSec / 86400) * 86400;
+    const daySecElapsed = Math.max(60, state.simTimeSec - dayStartSec);
 
     // Steady fixed daily OPEX baseline
     let fixedDailyOpex = 0;
@@ -198,7 +198,10 @@ export class FinanceManager {
     }
     for (const bus of Object.values(state.buses)) {
       if (bus.companyId === company.id) {
-        fixedDailyOpex += scaleOpexCents(BUS_MODELS[bus.modelId].dailyUpkeepCents, difficulty);
+        const spec = BUS_MODELS[bus.modelId];
+        if (spec) {
+          fixedDailyOpex += scaleOpexCents(spec.dailyUpkeepCents, difficulty);
+        }
       }
     }
     for (const loan of company.loans) {
@@ -207,27 +210,39 @@ export class FinanceManager {
 
     const history = company.ledgerHistory;
     let targetDailySurplus = 0;
+    const minProjectionWindowSec = 1800; // 30 in-game minutes soft minimum
 
     if (history.length > 0) {
       const recent = history.slice(-3);
       const histAvg =
         recent.reduce((sum, l) => sum + computeLedgerOperatingSurplusCents(l), 0) / recent.length;
       const todayWeight = Math.min(0.65, daySecElapsed / 86400);
-      const todayProjected =
-        daySecElapsed >= 7200
-          ? (todaySurplus / daySecElapsed) * 86400
-          : histAvg;
+      let todayProjected = histAvg;
+      if (daySecElapsed >= 7200) {
+        const demandWeightedSec = Math.max(
+          minProjectionWindowSec,
+          integrateDemandCurveSec(dayStartSec, state.simTimeSec)
+        );
+        const todayRevenue =
+          company.todayLedger.fareRevenueCents + company.todayLedger.eventBonusCents;
+        const projectedDailyRev = (todayRevenue / demandWeightedSec) * 86400;
+        const projectedDailyFuel = (company.todayLedger.busFuelCents / daySecElapsed) * 86400;
+        todayProjected = projectedDailyRev - fixedDailyOpex - projectedDailyFuel;
+      }
       targetDailySurplus = histAvg * (1 - todayWeight) + todayProjected * todayWeight;
     } else {
-      // Day 1 starts in morning rush hour (~1.55x average daily demand), so normalize rush bias
-      // and use a calm 4-hour minimum denominator so projections never spike absurdly.
-      const minWindowSec = 14400; // 4 in-game hours
-      const denom = Math.max(minWindowSec, daySecElapsed);
-      const rushNormalization = daySecElapsed < 21600 ? 0.72 : 0.88;
+      // Day 1: integrate the normalized 24h demand curve over [startOfDaySec, simTimeSec]
+      // (with a soft 30-min window floor) so revenue projections stay honest from the first hour.
+      const windowEndSec = Math.max(state.simTimeSec, dayStartSec + minProjectionWindowSec);
+      const demandWeightedSec = Math.max(
+        minProjectionWindowSec,
+        integrateDemandCurveSec(dayStartSec, windowEndSec)
+      );
+      const fuelDenomSec = Math.max(minProjectionWindowSec, daySecElapsed);
       const todayRevenue =
         company.todayLedger.fareRevenueCents + company.todayLedger.eventBonusCents;
-      const projectedDailyRev = (todayRevenue / denom) * 86400 * rushNormalization;
-      const projectedDailyFuel = (company.todayLedger.busFuelCents / denom) * 86400;
+      const projectedDailyRev = (todayRevenue / demandWeightedSec) * 86400;
+      const projectedDailyFuel = (company.todayLedger.busFuelCents / fuelDenomSec) * 86400;
       targetDailySurplus = projectedDailyRev - fixedDailyOpex - projectedDailyFuel;
     }
 

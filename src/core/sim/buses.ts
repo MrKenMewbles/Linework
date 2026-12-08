@@ -111,7 +111,18 @@ export function stepBuses(
     }
     const company = state.companies[bus.companyId];
     const spec = BUS_MODELS[bus.modelId];
+    if (!spec) continue;
     const dyn = VEHICLE_DYNAMICS[bus.modelId] ?? VEHICLE_DYNAMICS.diesel;
+
+    const legs = getActiveLegs(line, bus.direction);
+    if (legs.length === 0) {
+      bus.speedMps = 0;
+      continue;
+    }
+    if (bus.legIndex >= legs.length) {
+      bus.legIndex = 0;
+      bus.distanceOnLeg = 0;
+    }
 
     // Currently dwelling or holding at a stop
     if (bus.dwellRemainingSec > 0) {
@@ -120,7 +131,6 @@ export function stepBuses(
 
       if (bus.dwellRemainingSec === 0) {
         // Optional anti-bunching headway hold if another bus on this line just departed too recently
-        const legs = getActiveLegs(line, bus.direction);
         const leg = legs[bus.legIndex];
         const currentStop = leg ? state.stops[leg.fromStopId] : undefined;
         const lineBusCount = busesPerLine.get(line.id) ?? 1;
@@ -128,7 +138,13 @@ export function stepBuses(
           line.isLoop || line.returnLegs.length === 0 ? line.id : `${line.id}:${bus.direction}`;
 
         if (line.headwayHoldEnabled && lineBusCount >= 2 && currentStop) {
-          const cycleLength = line.isLoop ? line.totalLengthMeters : line.totalLengthMeters * 2;
+          const returnLen =
+            !line.isLoop && line.returnLegs.length > 0
+              ? line.returnLegs.reduce((sum, l) => sum + l.lengthMeters, 0)
+              : line.totalLengthMeters;
+          const cycleLength = line.isLoop
+            ? line.totalLengthMeters
+            : line.totalLengthMeters + returnLen;
           const targetHeadwaySec = Math.max(
             60,
             cycleLength / (9.2 * BUS_PHYSICAL_TIME_SCALE) / lineBusCount
@@ -160,9 +176,6 @@ export function stepBuses(
       continue;
     }
 
-    const legs = getActiveLegs(line, bus.direction);
-    if (legs.length === 0) continue;
-    if (bus.legIndex >= legs.length) bus.legIndex = 0;
     const leg = legs[bus.legIndex];
 
     const speedMult = getBusSpeedMultiplierAt(state, bus.x, bus.y);
@@ -292,9 +305,9 @@ function handleBusStopArrival(
   emitVisualEvent: (ev: VisualEvent) => void
 ): void {
   const stop = state.stops[stopId];
-  if (!stop) return;
-  const company = state.companies[bus.companyId];
   const spec = BUS_MODELS[bus.modelId];
+  if (!stop || !spec) return;
+  const company = state.companies[bus.companyId];
 
   const lineStopSet = new Set(line.stopIds);
 
@@ -543,16 +556,17 @@ function handleBusStopArrival(
     });
   }
 
-  // Record occupancy sample for line analytics
+  // Record occupancy sample for line analytics (unrounded EMA: rounding every step would freeze
+  // the average a few % away from the true value, and seeding from the first sample made one full
+  // bus at the first stop flip the whole line into "overloaded" instantly)
+  const cap = Math.max(1, spec.capacity);
   bus.occupancySamples += 1;
-  bus.occupancySum += (bus.passengers.length / spec.capacity) * 100;
-  if (company && bus.occupancySamples > 0) {
+  bus.occupancySum += (bus.passengers.length / cap) * 100;
+  if (company) {
     const perf = finance.ensureLinePerf(company, line.id);
-    const samplePct = (bus.passengers.length / spec.capacity) * 100;
-    perf.avgOccupancyPct =
-      perf.avgOccupancyPct === 0
-        ? Math.round(samplePct)
-        : Math.round(perf.avgOccupancyPct * 0.85 + samplePct * 0.15);
+    const samplePct = (bus.passengers.length / cap) * 100;
+    const next = perf.avgOccupancyPct * 0.85 + samplePct * 0.15;
+    perf.avgOccupancyPct = Math.round(next * 100) / 100;
   }
 
   // Realistic dwell time formula: 3.0 + (alighted + boarded) * 0.45 sec

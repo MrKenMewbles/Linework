@@ -11,7 +11,9 @@ import {
   OPEX_CALIBRATION,
   TIME_CONFIG,
   TRAFFIC_CONFIG,
+  VEHICLE_ECONOMICS,
   computeFareDemandFactor,
+  deriveVehicleEconomics,
   getDifficultyPreset,
   getStartingCashCents,
   isValidDifficultyId,
@@ -21,6 +23,7 @@ import {
   type DifficultyId,
   type DifficultyPreset,
   type LoanOfferSpec,
+  type VehicleEconomics,
 } from './config/balance';
 
 export {
@@ -34,7 +37,9 @@ export {
   OPEX_CALIBRATION,
   TIME_CONFIG,
   TRAFFIC_CONFIG,
+  VEHICLE_ECONOMICS,
   computeFareDemandFactor,
+  deriveVehicleEconomics,
   getDifficultyPreset,
   getStartingCashCents,
   isValidDifficultyId,
@@ -44,6 +49,7 @@ export {
   type DifficultyId,
   type DifficultyPreset,
   type LoanOfferSpec,
+  type VehicleEconomics,
 };
 
 export const TRANSIT_MODE_LABELS: Record<
