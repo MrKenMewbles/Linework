@@ -175,6 +175,7 @@ export function sanitizeCityConfig(raw: unknown): CityConfig | null {
       typeof c.seed === 'number' && Number.isFinite(c.seed)
         ? Math.floor(Math.abs(c.seed)) % 1_000_000
         : 104729,
+    ignoreOneWay: c.ignoreOneWay === true ? true : undefined,
   };
 }
 

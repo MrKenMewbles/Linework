@@ -360,6 +360,7 @@ export class TransitLineLayer {
   private lastLineSignature = '';
   private selectedLineId: string | null = null;
   private hoveredLineId: string | null = null;
+  private hiddenLineIds = new Set<string>();
 
   constructor(materials: SceneMaterialLibrary) {
     this.materials = materials;
@@ -367,6 +368,21 @@ export class TransitLineLayer {
 
   setVisible(visible: boolean): void {
     this.root.visible = visible;
+  }
+
+  setHiddenLineIds(ids: ReadonlySet<string>): void {
+    this.hiddenLineIds = new Set(ids);
+    for (const [lid, entry] of this.lineMeshEntries.entries()) {
+      const vis = !this.hiddenLineIds.has(lid);
+      entry.ribbonMesh.visible = vis;
+      if (entry.chevronMesh) {
+        entry.chevronMesh.visible = vis;
+      }
+    }
+    if (this.hoveredLineId && this.hiddenLineIds.has(this.hoveredLineId)) {
+      this.hoveredLineId = null;
+      this.updateHighlightMaterials();
+    }
   }
 
   setSelectedLineId(lineId: string | null): void {
@@ -402,6 +418,7 @@ export class TransitLineLayer {
     let bestDistSq = maxDistSq;
 
     for (const entry of this.linePickEntries) {
+      if (this.hiddenLineIds.has(entry.lineId)) continue;
       if (
         gx < entry.minX - hitRadius ||
         gx > entry.maxX + hitRadius ||
@@ -465,12 +482,13 @@ export class TransitLineLayer {
     forceRebuild = false
   ): void {
     const list = Object.values(lines);
+    const edgeCount = roadGraph ? Object.keys(roadGraph.edges).length : 0;
     const sig =
-      `${zoomBand}|` +
+      `${zoomBand}|${edgeCount}|` +
       list
         .map(
           (l) =>
-            `${l.id}:${l.mode}:${l.color}:${l.isLoop}:${l.isBroken ? 1 : 0}:${l.stopIds.join(',')}:${Math.round(l.totalLengthMeters)}`
+            `${l.id}:${l.mode}:${l.color}:${l.isLoop}:${l.isBroken ? 1 : 0}:${l.stopIds.join(',')}:${l.legs.length}:${l.returnLegs.length}:${Math.round(l.totalLengthMeters)}`
         )
         .join('|');
     if (!forceRebuild && sig === this.lastLineSignature) return;
@@ -600,6 +618,8 @@ export class TransitLineLayer {
 
     const edgeSlotLookup = new Map<string, RibbonSlot>();
     const backingEdgeMap = new Map<string, RibbonSlot>();
+    const trolleyWireEdgeMeta = new Map<string, { baseY: number; isBidir: boolean }>();
+    const tramWireEdgeMeta = new Map<string, { baseY: number }>();
 
     for (const [edgeId, bucket] of edgeDirSlots.entries()) {
       const edge = roadGraph.edges[edgeId];
@@ -684,22 +704,175 @@ export class TransitLineLayer {
           roadWidth: edge.widthMeters,
           bidirectional: false,
           poleSpacing: 40,
+          includeWires: false,
         });
         if (tramCat.polesGeo) catenaryPoleGeos.push(tramCat.polesGeo);
         if (tramCat.armsGeo) catenaryArmGeos.push(tramCat.armsGeo);
-        if (tramCat.wiresGeo) tramWireGeos.push(tramCat.wiresGeo);
+        tramWireEdgeMeta.set(edgeId, { baseY });
       }
 
       if (trolleyEdgeIds.has(edgeId)) {
+        const isTrolleyBidir = isBidir && edge.oneWay === 'both';
         const trolleyCat = buildOverheadCatenaryGeometry(edge.points, baseY, 'trolleybus', {
           roadWidth: edge.widthMeters,
-          bidirectional: isBidir && edge.oneWay === 'both',
+          bidirectional: isTrolleyBidir,
           poleSpacing: 36,
+          includeWires: false,
         });
         if (trolleyCat.polesGeo) catenaryPoleGeos.push(trolleyCat.polesGeo);
         if (trolleyCat.armsGeo) catenaryArmGeos.push(trolleyCat.armsGeo);
-        if (trolleyCat.wiresGeo) trolleyWireGeos.push(trolleyCat.wiresGeo);
+        trolleyWireEdgeMeta.set(edgeId, { baseY, isBidir: isTrolleyBidir });
       }
+    }
+
+    // Build continuous chained overhead catenary wires so wires curve smoothly around 90° corners
+    const wireWidthByBand = [0.34, 0.44, 0.58, 0.74][zoomBand] ?? 0.44;
+    const emitChainedWires = (
+      edgeIds: Iterable<string>,
+      getGroupKey: (edgeId: string) => string,
+      emitChainWires: (chain: DirectedEdgeStep[], closed: boolean, groupKey: string) => void
+    ) => {
+      const ids = Array.from(edgeIds);
+      if (ids.length === 0) return;
+      const nodeToEdges = new Map<string, string[]>();
+      const addRef = (nid: string, eid: string) => {
+        if (!nid) return;
+        const arr = nodeToEdges.get(nid) ?? [];
+        arr.push(eid);
+        nodeToEdges.set(nid, arr);
+      };
+      for (const eid of ids) {
+        const e = roadGraph.edges[eid];
+        if (!e || e.points.length < 2) continue;
+        addRef(e.from, eid);
+        addRef(e.to, eid);
+      }
+
+      const visited = new Set<string>();
+      const findNext = (anchorNode: string, groupKey: string): DirectedEdgeStep | null => {
+        const cands = nodeToEdges.get(anchorNode);
+        if (!cands) return null;
+        for (const cid of cands) {
+          if (visited.has(cid)) continue;
+          if (getGroupKey(cid) !== groupKey) continue;
+          const e = roadGraph.edges[cid];
+          if (!e) continue;
+          return { edgeId: cid, forward: e.from === anchorNode };
+        }
+        return null;
+      };
+
+      for (const seedId of ids) {
+        if (visited.has(seedId)) continue;
+        const seedEdge = roadGraph.edges[seedId];
+        if (!seedEdge || seedEdge.points.length < 2) continue;
+        const gKey = getGroupKey(seedId);
+        visited.add(seedId);
+        const chain: DirectedEdgeStep[] = [{ edgeId: seedId, forward: true }];
+
+        while (true) {
+          const tail = chain[chain.length - 1];
+          const tailEdge = roadGraph.edges[tail.edgeId];
+          if (!tailEdge) break;
+          const tailNode = tail.forward ? tailEdge.to : tailEdge.from;
+          const next = findNext(tailNode, gKey);
+          if (!next) break;
+          visited.add(next.edgeId);
+          chain.push(next);
+        }
+
+        while (true) {
+          const head = chain[0];
+          const headEdge = roadGraph.edges[head.edgeId];
+          if (!headEdge) break;
+          const headNode = head.forward ? headEdge.from : headEdge.to;
+          const prev = findNext(headNode, gKey);
+          if (!prev) break;
+          visited.add(prev.edgeId);
+          chain.unshift({ edgeId: prev.edgeId, forward: !prev.forward });
+        }
+
+        const closed =
+          chain.length >= 2 &&
+          stepsConnectSmoothly(chain[chain.length - 1], chain[0], roadGraph);
+        emitChainWires(chain, closed, gKey);
+      }
+    };
+
+    if (trolleyWireEdgeMeta.size > 0) {
+      emitChainedWires(
+        trolleyWireEdgeMeta.keys(),
+        (eid) => (trolleyWireEdgeMeta.get(eid)?.isBidir ? 'bidir' : 'unidir'),
+        (chain, closed, gKey) => {
+          const offsets =
+            gKey === 'bidir'
+              ? [-1.75 - 0.38, -1.75 + 0.38, 1.75 - 0.38, 1.75 + 0.38]
+              : [-0.38, 0.38];
+          for (const latOff of offsets) {
+            const samples = assembleChainSamples(
+              chain,
+              (step) => {
+                const meta = trolleyWireEdgeMeta.get(step.edgeId);
+                if (!meta) return undefined;
+                return {
+                  width: wireWidthByBand,
+                  offset: step.forward ? latOff : -latOff,
+                  elevY: meta.baseY + 11.8,
+                };
+              },
+              roadGraph,
+              closed
+            );
+            if (samples.length >= 2) {
+              const wireGeo = buildSmoothTransitRibbonGeometry(samples, {
+                closed,
+                startCap: false,
+                endCap: false,
+                filletCorners: true,
+              });
+              if (wireGeo) trolleyWireGeos.push(wireGeo);
+            }
+          }
+        }
+      );
+    }
+
+    if (tramWireEdgeMeta.size > 0) {
+      emitChainedWires(
+        tramWireEdgeMeta.keys(),
+        () => 'tram',
+        (chain, closed) => {
+          const layers = [
+            { dy: 11.4, w: wireWidthByBand },
+            { dy: 11.98, w: wireWidthByBand * 0.65 },
+          ];
+          for (const layer of layers) {
+            const samples = assembleChainSamples(
+              chain,
+              (step) => {
+                const meta = tramWireEdgeMeta.get(step.edgeId);
+                if (!meta) return undefined;
+                return {
+                  width: layer.w,
+                  offset: 0,
+                  elevY: meta.baseY + layer.dy,
+                };
+              },
+              roadGraph,
+              closed
+            );
+            if (samples.length >= 2) {
+              const wireGeo = buildSmoothTransitRibbonGeometry(samples, {
+                closed,
+                startCap: false,
+                endCap: false,
+                filletCorners: true,
+              });
+              if (wireGeo) tramWireGeos.push(wireGeo);
+            }
+          }
+        }
+      );
     }
 
     // Build continuous, corner-filleted, round-joined ribbons per transit line
@@ -1034,6 +1207,12 @@ export class TransitLineLayer {
         }
       }
 
+      const isVisible = !this.hiddenLineIds.has(line.id);
+      ribbonMesh.visible = isVisible;
+      if (chevronMesh) {
+        chevronMesh.visible = isVisible;
+      }
+
       this.lineMeshEntries.set(line.id, {
         ribbonMat,
         chevronMat,
@@ -1069,8 +1248,8 @@ export class TransitLineLayer {
     addMergedShared(builtTramRailGeos, this.materials.roadTramRail, 13);
     addMergedShared(catenaryPoleGeos, this.materials.catenaryPole, 14, true);
     addMergedShared(catenaryArmGeos, this.materials.catenaryArm, 14);
-    addMergedShared(trolleyWireGeos, this.materials.trolleyWire, 15);
-    addMergedShared(tramWireGeos, this.materials.tramWire, 15);
+    addMergedShared(trolleyWireGeos, this.materials.trolleyWire, 16);
+    addMergedShared(tramWireGeos, this.materials.tramWire, 16);
   }
 
   dispose(): void {

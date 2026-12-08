@@ -85,6 +85,7 @@ interface GameHUDProps {
   setOverlayMode: (mode: OverlayMapMode) => void;
   desireArcsVisible: boolean;
   toggleDesireArcs: () => void;
+  hiddenLineIds: string[];
   lineLoadMapLineId: string | null;
   openLinesPanelSeq: number;
   debugGraphVisible: boolean;
@@ -103,6 +104,7 @@ interface GameHUDProps {
     setPlanMode: (mode: TransitMode) => void;
     togglePlanLoop: () => void;
     undoPlanStop: () => void;
+    redoPlanStop: () => void;
     cancelBlueprintPlan: () => void;
     confirmBlueprintPlan: () => Promise<string | null | void>;
     toggleLineLoop: (lineId: string) => void;
@@ -137,6 +139,8 @@ interface GameHUDProps {
     closeLineEditor: () => void;
     armLineInsertAt: (index: number | null) => void;
     setLineStops: (lineId: string, stopIds: string[], isLoop?: boolean) => void;
+    toggleLineVisibility: (lineId: string) => void;
+    setLinesVisibility: (lineIds: string[], visible: boolean) => void;
   };
 }
 
@@ -203,6 +207,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   setOverlayMode,
   desireArcsVisible,
   toggleDesireArcs,
+  hiddenLineIds,
   lineLoadMapLineId,
   openLinesPanelSeq,
   debugGraphVisible,
@@ -235,6 +240,22 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (plan.active && (e.ctrlKey || e.metaKey)) {
+        if (e.code === 'KeyZ') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            actions.redoPlanStop();
+          } else {
+            actions.undoPlanStop();
+          }
+          return;
+        }
+        if (e.code === 'KeyY') {
+          e.preventDefault();
+          actions.redoPlanStop();
+          return;
+        }
+      }
       if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         setMenuOpen(false);
@@ -319,6 +340,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     setOverlayMode(overlayMode === mode ? 'none' : mode);
   };
 
+  const hiddenLineSet = new Set(hiddenLineIds);
   const visibleEvents = snapshot.activeEvents.filter((ev) => !dismissedEventIds.includes(ev.id));
   const myLines = snapshot.lines.filter((l) => l.companyId === snapshot.companyId);
   const competitorLines = snapshot.lines.filter((l) => l.companyId !== snapshot.companyId);
@@ -1108,8 +1130,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     editDemandOverlay={editDemandOverlay}
                     stopsById={stopsById}
                     lineLoadMapLineId={lineLoadMapLineId}
+                    hiddenLineIds={hiddenLineSet}
                     tool={tool}
                     selectLine={selectLine}
+                    onToggleLineVisibility={actions.toggleLineVisibility}
+                    onSetLinesVisibility={actions.setLinesVisibility}
                     onStartBlueprintPlan={actions.startBlueprintPlan}
                     onOpenLineEditor={actions.openLineEditor}
                     onCloseLineEditor={actions.closeLineEditor}
@@ -1262,8 +1287,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               editDemandOverlay={editDemandOverlay}
               stopsById={stopsById}
               lineLoadMapLineId={lineLoadMapLineId}
+              hiddenLineIds={hiddenLineSet}
               tool={tool}
               selectLine={selectLine}
+              onToggleLineVisibility={actions.toggleLineVisibility}
+              onSetLinesVisibility={actions.setLinesVisibility}
               onStartBlueprintPlan={(mode) => {
                 setOpenPanel(null);
                 actions.startBlueprintPlan(mode);
@@ -1474,16 +1502,20 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           isSelectedBusMine={isSelectedBusMine}
           followBus={followBus}
           myLines={myLines}
+          competitorLines={competitorLines}
+          hiddenLineIds={hiddenLineSet}
           editingLine={editingLine}
           editInsertIndex={editInsertIndex}
           selectedStop={selectedStop}
           isSelectedStopMine={isSelectedStopMine}
           desireArcsVisible={desireArcsVisible}
           onToggleDesireArcs={toggleDesireArcs}
+          onSetLinesVisibility={actions.setLinesVisibility}
           selectStop={selectStop}
           onSetPlanMode={actions.setPlanMode}
           onTogglePlanLoop={actions.togglePlanLoop}
           onUndoPlanStop={actions.undoPlanStop}
+          onRedoPlanStop={actions.redoPlanStop}
           onConfirmBlueprintPlan={actions.confirmBlueprintPlan}
           onCancelBlueprintPlan={actions.cancelBlueprintPlan}
           onAssignBus={actions.assignBus}

@@ -487,34 +487,35 @@ export function buildBlueprintPreviewGroup(
         acc += seg;
       }
 
+      const hourlyRiders = Math.round(leg.estimatedDailyRiders / 24);
       const canvas = document.createElement('canvas');
-      canvas.width = 256;
+      canvas.width = 304;
       canvas.height = 76;
       const ctx = canvas.getContext('2d')!;
       ctx.fillStyle = 'rgba(10, 17, 32, 0.94)';
       ctx.strokeStyle = accentCss;
       ctx.lineWidth = 4;
       ctx.beginPath();
-      ctx.roundRect(4, 4, 248, 68, 12);
+      ctx.roundRect(4, 4, 296, 68, 12);
       ctx.fill();
       ctx.stroke();
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.font = '800 24px "JetBrains Mono", monospace';
+      ctx.font = '800 22px "JetBrains Mono", monospace';
       ctx.fillStyle =
         leg.estimatedDailyRiders >= 220
           ? '#34d399'
           : leg.estimatedDailyRiders >= 100
             ? '#fbbf24'
             : '#f8fafc';
-      ctx.fillText(`~${leg.estimatedDailyRiders} пас/д`, 128, 28);
+      ctx.fillText(`~${hourlyRiders} пас/ч · ~${leg.estimatedDailyRiders}/д`, 152, 28);
 
       ctx.font = '600 17px "Inter", system-ui, sans-serif';
       ctx.fillStyle = '#94a3b8';
       ctx.fillText(
         `${(leg.lengthMeters / 1000).toFixed(2)} км · ~${leg.estimatedRidersPerTrip}/рейс`,
-        128,
+        152,
         54
       );
 
@@ -528,7 +529,7 @@ export function buildBlueprintPreviewGroup(
       });
       const sp = new THREE.Sprite(spMat);
       sp.position.set(midX, 24, midY);
-      sp.scale.set(42, 12.5, 1);
+      sp.scale.set(48, 12.5, 1);
       sp.renderOrder = 27;
       group.add(sp);
       disposables.push(() => {

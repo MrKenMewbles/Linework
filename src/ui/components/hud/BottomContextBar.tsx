@@ -6,6 +6,7 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Redo2,
   Repeat,
   Trash2,
   Undo2,
@@ -32,16 +33,20 @@ interface BottomContextBarProps {
   isSelectedBusMine: boolean;
   followBus: boolean;
   myLines: GameHudSnapshot['lines'];
+  competitorLines: GameHudSnapshot['lines'];
+  hiddenLineIds: ReadonlySet<string>;
   editingLine: GameHudSnapshot['lines'][number] | null;
   editInsertIndex: number | null;
   selectedStop: GameHudSnapshot['stops'][number] | null;
   isSelectedStopMine: boolean;
   desireArcsVisible: boolean;
   onToggleDesireArcs: () => void;
+  onSetLinesVisibility: (lineIds: string[], visible: boolean) => void;
   selectStop: (id: string | null) => void;
   onSetPlanMode: (mode: TransitMode) => void;
   onTogglePlanLoop: () => void;
   onUndoPlanStop: () => void;
+  onRedoPlanStop: () => void;
   onConfirmBlueprintPlan: () => Promise<string | null | void>;
   onCancelBlueprintPlan: () => void;
   onAssignBus: (busId: string, lineId: string) => void;
@@ -62,16 +67,20 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   isSelectedBusMine,
   followBus,
   myLines,
+  competitorLines,
+  hiddenLineIds,
   editingLine,
   editInsertIndex,
   selectedStop,
   isSelectedStopMine,
   desireArcsVisible,
   onToggleDesireArcs,
+  onSetLinesVisibility,
   selectStop,
   onSetPlanMode,
   onTogglePlanLoop,
   onUndoPlanStop,
+  onRedoPlanStop,
   onConfirmBlueprintPlan,
   onCancelBlueprintPlan,
   onAssignBus,
@@ -82,6 +91,11 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   onOpenStopStats,
   onRemoveStop,
 }) => {
+  const myLineIds = myLines.map((l) => l.id);
+  const compLineIds = competitorLines.map((l) => l.id);
+  const anyMyVisible = myLines.some((l) => !hiddenLineIds.has(l.id));
+  const anyCompVisible = competitorLines.some((l) => !hiddenLineIds.has(l.id));
+
   return (
     <div className="absolute bottom-[74px] md:bottom-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 w-[calc(100vw-20px)] md:w-auto max-w-[calc(100vw-20px)] md:max-w-[calc(100vw-140px)]">
       {hoverHint && (
@@ -177,9 +191,17 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
                   <InfoTip text="Суммарный прогноз поездок между спланированными остановками без дублирования пассажиров из пересекающихся зон. На каждом участке на карте указан его личный поток." />
                 </div>
                 <div className="font-mono tabular-nums font-semibold text-sky-300">
-                  {plan.forecast && plan.stops.length >= 2
-                    ? `~${plan.forecast.totalEstimatedDailyRiders} пас/д`
-                    : '—'}
+                  {plan.forecast && plan.stops.length >= 2 ? (
+                    <>
+                      ~{plan.forecast.totalEstimatedDailyRiders} пас/д
+                      <span className="text-slate-400 font-normal">
+                        {' '}
+                        (~{Math.round(plan.forecast.totalEstimatedDailyRiders / 24)} пас/ч)
+                      </span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </div>
               </div>
 
@@ -208,6 +230,50 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 pl-1 border-l border-slate-700/80">
+              {myLines.length > 0 && (
+                <button
+                  onClick={() => onSetLinesVisibility(myLineIds, !anyMyVisible)}
+                  title={anyMyVisible ? 'Скрыть свои линии на карте' : 'Показать свои линии на карте'}
+                  aria-label="Переключить видимость своих линий"
+                  className={`flex items-center gap-1 px-2 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                    anyMyVisible
+                      ? 'bg-sky-500/15 border-sky-400/60 text-sky-200 hover:bg-sky-500/25'
+                      : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {anyMyVisible ? (
+                    <Eye className="w-3.5 h-3.5 text-sky-300" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span className="hidden sm:inline">Свои</span>
+                </button>
+              )}
+
+              {competitorLines.length > 0 && (
+                <button
+                  onClick={() => onSetLinesVisibility(compLineIds, !anyCompVisible)}
+                  title={
+                    anyCompVisible
+                      ? 'Скрыть линии соперников на карте'
+                      : 'Показать линии соперников на карте'
+                  }
+                  aria-label="Переключить видимость линий соперников"
+                  className={`flex items-center gap-1 px-2 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                    anyCompVisible
+                      ? 'bg-amber-500/15 border-amber-400/60 text-amber-200 hover:bg-amber-500/25'
+                      : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {anyCompVisible ? (
+                    <Eye className="w-3.5 h-3.5 text-amber-300" />
+                  ) : (
+                    <EyeOff className="w-3.5 h-3.5 text-slate-500" />
+                  )}
+                  <span className="hidden sm:inline">Соперники</span>
+                </button>
+              )}
+
               <button
                 onClick={onToggleDesireArcs}
                 title={
@@ -247,11 +313,21 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
               <button
                 onClick={onUndoPlanStop}
                 disabled={plan.stops.length === 0}
-                title="Отменить последнюю станцию"
+                title="Отменить последнюю станцию (Ctrl+Z)"
                 aria-label="Отменить станцию"
                 className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 cursor-pointer disabled:cursor-not-allowed"
               >
                 <Undo2 className="w-4 h-4" />
+              </button>
+
+              <button
+                onClick={onRedoPlanStop}
+                disabled={plan.redoStack.length === 0}
+                title="Вернуть отменённую станцию (Ctrl+Y)"
+                aria-label="Вернуть станцию"
+                className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-slate-200 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Redo2 className="w-4 h-4" />
               </button>
 
               <button

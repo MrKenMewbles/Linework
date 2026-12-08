@@ -514,6 +514,9 @@ export function serializeWorld(
       operatingPerHourCents: c.operatingPerHourCents,
       linePerformance,
       contracts: (c.contracts ?? []).map((ct) => ({ ...ct })),
+      contractSlotCooldowns: Array.isArray(c.contractSlotCooldowns)
+        ? [...c.contractSlotCooldowns]
+        : undefined,
       completedContractCount: c.completedContractCount ?? 0,
       contractBonusStars: c.contractBonusStars ?? 0,
       crisisGrantUsed: Boolean(c.crisisGrantUsed),
@@ -599,7 +602,9 @@ export function loadSerializedWorld(
     tileMap[t.tileKey] = t;
   }
 
-  const roadGraph = buildStitchedRoadGraph(loadedTiles);
+  const roadGraph = buildStitchedRoadGraph(loadedTiles, {
+    ignoreOneWay: save.city.ignoreOneWay,
+  });
   const demandCells = buildDemandCells(loadedTiles);
   computeRoadGraphTrafficLoads(roadGraph, demandCells);
   if (Array.isArray(save.busLaneEdgeIds)) {
@@ -622,6 +627,9 @@ export function loadSerializedWorld(
       ...c,
       linePerformance: restoredPerf,
       contracts: Array.isArray(c.contracts) ? c.contracts.map((ct) => ({ ...ct })) : [],
+      contractSlotCooldowns: Array.isArray(c.contractSlotCooldowns)
+        ? [...c.contractSlotCooldowns]
+        : [],
       completedContractCount: c.completedContractCount ?? 0,
       contractBonusStars: c.contractBonusStars ?? 0,
       crisisGrantUsed: Boolean(c.crisisGrantUsed),

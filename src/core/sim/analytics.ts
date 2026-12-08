@@ -361,8 +361,14 @@ export function computeLineDetailedAnalytics(
       ? Math.round(perf.headwayMin * 10) / 10
       : theoreticalHeadwayMin;
 
+  const effectiveHeadwayMin =
+    perf && perf.headwayMin > 0
+      ? perf.headwayMin
+      : busCount > 0 && cycleSimSec > 10
+        ? cycleSimSec / 60 / busCount
+        : 0;
   const tripsPerHour =
-    busCount > 0 && cycleSimSec > 10 ? (3600 / cycleSimSec) * busCount : 0;
+    busCount > 0 && effectiveHeadwayMin > 0 ? 60 / effectiveHeadwayMin : 0;
   const hourlySeatSupply = Math.round(
     busCount > 0 ? (totalCap / busCount) * tripsPerHour : 0
   );

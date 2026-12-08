@@ -125,7 +125,9 @@ export class CoreEngine {
       unlockedKeys.push(t.tileKey);
     }
 
-    const roadGraph = buildStitchedRoadGraph(initialTiles);
+    const roadGraph = buildStitchedRoadGraph(initialTiles, {
+      ignoreOneWay: city.ignoreOneWay,
+    });
     const demandCells = buildDemandCells(initialTiles);
     computeRoadGraphTrafficLoads(roadGraph, demandCells);
 
@@ -315,7 +317,9 @@ export class CoreEngine {
     }
 
     const allTiles = Object.values(this.state.tiles);
-    this.state.roadGraph = buildStitchedRoadGraph(allTiles);
+    this.state.roadGraph = buildStitchedRoadGraph(allTiles, {
+      ignoreOneWay: this.state.city.ignoreOneWay,
+    });
     this.state.demandCells = buildDemandCells(allTiles);
     computeRoadGraphTrafficLoads(this.state.roadGraph, this.state.demandCells);
 

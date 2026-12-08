@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Crosshair,
   GripVertical,
   MapPin,
   Plus,
@@ -158,10 +159,29 @@ export const LineEditorPanel: React.FC<LineEditorPanelProps> = ({
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>Линия остановлена из-за конфликта</span>
           </div>
-          <ul className="space-y-0.5 text-[11px] text-rose-200/90 pl-5 list-disc">
-            {line.issues.map((iss, idx) => (
-              <li key={`${iss.code}-${idx}`}>{iss.message}</li>
-            ))}
+          <ul className="space-y-1 text-[11px] text-rose-200/90">
+            {line.issues.map((iss, idx) => {
+              const targetStopId =
+                iss.stopId ??
+                (iss.stopIndex !== undefined ? line.stopIds[iss.stopIndex] : undefined);
+              const targetStop = targetStopId ? stopsById[targetStopId] : undefined;
+              return (
+                <li key={`${iss.code}-${idx}`} className="flex items-start justify-between gap-1.5">
+                  <span className="leading-snug">• {iss.message}</span>
+                  {targetStop && (
+                    <button
+                      type="button"
+                      onClick={() => onFocusStop(targetStop.x, targetStop.y)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/60 text-rose-100 text-[10px] font-medium shrink-0 cursor-pointer"
+                      title={`Показать «${targetStop.name}» на карте`}
+                    >
+                      <Crosshair className="w-3 h-3" />
+                      На карте
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}

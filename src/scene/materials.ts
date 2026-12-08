@@ -182,17 +182,17 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
   });
 
   const trolleyWire = new THREE.MeshBasicMaterial({
-    color: 0x7dd3fc,
+    color: 0xa5f3fc,
     transparent: true,
-    opacity: 0.88,
+    opacity: 0.94,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
 
   const tramWire = new THREE.MeshBasicMaterial({
-    color: 0xfde68a,
+    color: 0xfef08a,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.88,
     side: THREE.DoubleSide,
     depthWrite: false,
   });

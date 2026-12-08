@@ -750,6 +750,8 @@ export interface CompanyState {
   completedMilestones: string[];
   /** Active live municipal contracts generated from real OSM POIs (up to 3) */
   contracts: CityContract[];
+  /** Sim-time timestamps (sec) when recently completed contract slots unlock for replenishment */
+  contractSlotCooldowns?: number[];
   completedContractCount: number;
   /** Cumulative star bonuses earned from completed contracts */
   contractBonusStars: number;
@@ -774,6 +776,8 @@ export interface CityConfig {
   originLon: number;
   centerTile: TileId;
   seed: number;
+  /** When true, all streets are treated as two-way and one-way arrows are hidden */
+  ignoreOneWay?: boolean;
 }
 
 export interface WorldState {
@@ -992,6 +996,7 @@ export interface SerializedSaveData {
     > & {
       linePerformance?: Record<string, LinePerformance>;
       contracts?: CityContract[];
+      contractSlotCooldowns?: number[];
       completedContractCount?: number;
       contractBonusStars?: number;
       crisisGrantUsed?: boolean;

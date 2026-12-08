@@ -32,6 +32,41 @@ import {
   type CommandContext,
 } from '../lineGeometry';
 
+function pickNextLineColor(
+  state: CommandContext['state'],
+  companyId: string,
+  companyLineCount: number
+): string {
+  const companyIds = Object.keys(state.companies);
+  const companyIdx = Math.max(0, companyIds.indexOf(companyId));
+  const stride = Math.max(2, Math.floor(LINE_PALETTE.length / 3));
+  const startIdx = (companyIdx * stride + companyLineCount) % LINE_PALETTE.length;
+
+  const allUsed = new Set(
+    Object.values(state.lines).map((l) => l.color.toLowerCase())
+  );
+  for (let i = 0; i < LINE_PALETTE.length; i++) {
+    const candidate = LINE_PALETTE[(startIdx + i) % LINE_PALETTE.length];
+    if (!allUsed.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  const ownUsed = new Set(
+    Object.values(state.lines)
+      .filter((l) => l.companyId === companyId)
+      .map((l) => l.color.toLowerCase())
+  );
+  for (let i = 0; i < LINE_PALETTE.length; i++) {
+    const candidate = LINE_PALETTE[(startIdx + i) % LINE_PALETTE.length];
+    if (!ownUsed.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  return LINE_PALETTE[startIdx];
+}
+
 export function handleCreateLine(
   ctx: CommandContext,
   company: CompanyState,
@@ -45,7 +80,7 @@ export function handleCreateLine(
   const companyLines = Object.values(state.lines).filter((l) => l.companyId === company.id);
   const code = nextLineCode(state, company.id, mode);
   const lineId = nextId('line');
-  const color = cmd.color || LINE_PALETTE[companyLines.length % LINE_PALETTE.length];
+  const color = cmd.color || pickNextLineColor(state, company.id, companyLines.length);
 
   state.lines[lineId] = {
     id: lineId,
@@ -407,7 +442,7 @@ export function handleBuildPlannedLine(
   const companyLines = Object.values(state.lines).filter((l) => l.companyId === company.id);
   const code = nextLineCode(state, company.id, cmd.mode);
   const lineId = nextId('line');
-  const color = LINE_PALETTE[companyLines.length % LINE_PALETTE.length];
+  const color = pickNextLineColor(state, company.id, companyLines.length);
 
   const finalIsLoop =
     (hasBidirectional && resolvedStopIds.length >= 3) ||

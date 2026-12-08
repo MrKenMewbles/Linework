@@ -5,7 +5,13 @@ import type { SceneMaterialLibrary } from '../materials';
 export interface StopModelHandle {
   group: THREE.Group;
   hitProxy: THREE.Mesh;
-  updateState: (stop: StopHudInfo, isHovered: boolean, isSelected: boolean, timeSec: number) => void;
+  updateState: (
+    stop: StopHudInfo,
+    isHovered: boolean,
+    isSelected: boolean,
+    timeSec: number,
+    camDist?: number
+  ) => void;
   dispose: () => void;
 }
 
@@ -258,7 +264,8 @@ export function buildStopModel(
     nextStop: StopHudInfo,
     isHovered: boolean,
     isSelected: boolean,
-    timeSec: number
+    timeSec: number,
+    camDist = 260
   ) => {
     if (nextStop.curbX !== lastCurbX || nextStop.curbY !== lastCurbY) {
       lastCurbX = nextStop.curbX;
@@ -280,18 +287,33 @@ export function buildStopModel(
       badgeSprite.visible = lastCount > 0;
     }
 
+    // Distance-aware scaling so stops, nameplates, and queue badges remain readable when zoomed out
+    const bodyScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 220) / 760, 1.0, 2.15);
+    const labelScale = THREE.MathUtils.clamp(camDist / 260, 0.85, 3.3);
+    const badgeScale = THREE.MathUtils.clamp(camDist / 260, 0.85, 3.6);
+    const ringBaseScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 220) / 520, 1.0, 2.5);
+    const hitScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 240) / 480, 1.0, 2.6);
+
+    shelterFrame.scale.setScalar(bodyScale);
+    nameSprite.position.set(0, 6.5 * bodyScale + 4.7 * labelScale, 0);
+    nameSprite.scale.set(35 * labelScale, 5.4 * labelScale, 1);
+    badgeSprite.position.set(0, 6.5 * bodyScale + 11.2 * labelScale, 0);
+    badgeSprite.scale.set(11 * badgeScale, 11 * badgeScale, 1);
+    hitProxy.scale.set(hitScale, 1, hitScale);
+
     if (overcrowded) {
       ringMat.color.setHex(0xef4444);
-      const pulse = 1 + Math.sin(timeSec * 6) * 0.16;
+      const pulse = (1 + Math.sin(timeSec * 6) * 0.16) * ringBaseScale;
       ring.scale.set(pulse, 1, pulse);
       ringMat.opacity = 0.85;
     } else if (isHovered || isSelected) {
       ringMat.color.setHex(0xf8fafc);
-      ring.scale.set(1.16, 1, 1.16);
+      const selScale = 1.16 * ringBaseScale;
+      ring.scale.set(selScale, 1, selScale);
       ringMat.opacity = 0.92;
     } else {
       ringMat.color.setHex(accentHex);
-      ring.scale.set(1, 1, 1);
+      ring.scale.set(ringBaseScale, 1, ringBaseScale);
       ringMat.opacity = 0.42;
     }
   };

@@ -17,6 +17,7 @@ export interface BlueprintPlanState {
   mode: TransitMode;
   isLoop: boolean;
   stops: PlannedStopDraft[];
+  redoStack: PlannedStopDraft[];
   forecast: BlueprintLineForecast | null;
 }
 
@@ -31,6 +32,7 @@ const EMPTY_PLAN: BlueprintPlanState = {
   mode: 'bus',
   isLoop: false,
   stops: [],
+  redoStack: [],
   forecast: null,
 };
 
@@ -92,6 +94,7 @@ export function useBlueprintPlanner({
         mode: planRef.current.mode,
         isLoop: false,
         stops: [],
+        redoStack: [],
         forecast: null,
       };
       planRef.current = cleared;
@@ -123,6 +126,7 @@ export function useBlueprintPlanner({
         mode,
         isLoop: false,
         stops: [],
+        redoStack: [],
         forecast: null,
       };
       planRef.current = next;
@@ -159,6 +163,7 @@ export function useBlueprintPlanner({
         ...cur,
         mode,
         stops: updatedStops,
+        redoStack: [],
         forecast,
       };
       planRef.current = next;
@@ -180,12 +185,36 @@ export function useBlueprintPlanner({
   const undoPlanStop = useCallback(() => {
     const cur = planRef.current;
     if (!cur.active || cur.stops.length === 0) return;
+    const removed = cur.stops[cur.stops.length - 1];
     const updatedStops = cur.stops.slice(0, -1);
     const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-    const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
+    const next: BlueprintPlanState = {
+      ...cur,
+      stops: updatedStops,
+      redoStack: [...cur.redoStack, removed],
+      forecast,
+    };
     planRef.current = next;
     setPlan(next);
   }, [syncBlueprintToScene]);
+
+  const redoPlanStop = useCallback(() => {
+    const cur = planRef.current;
+    if (!cur.active || cur.redoStack.length === 0) return;
+    const restored = cur.redoStack[cur.redoStack.length - 1];
+    const nextRedo = cur.redoStack.slice(0, -1);
+    const updatedStops = [...cur.stops, restored];
+    const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
+    const next: BlueprintPlanState = {
+      ...cur,
+      stops: updatedStops,
+      redoStack: nextRedo,
+      forecast,
+    };
+    planRef.current = next;
+    setPlan(next);
+    soundRef.current?.playStopPlaced();
+  }, [soundRef, syncBlueprintToScene]);
 
   const addPlannedRoadStop = useCallback(
     (target: RoadPlacementTarget) => {
@@ -250,7 +279,7 @@ export function useBlueprintPlanner({
       };
       const updatedStops = [...cur.stops, draft];
       const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-      const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
+      const next: BlueprintPlanState = { ...cur, stops: updatedStops, redoStack: [], forecast };
       planRef.current = next;
       setPlan(next);
       soundRef.current?.playStopPlaced();
@@ -331,7 +360,7 @@ export function useBlueprintPlanner({
       };
       const updatedStops = [...cur.stops, draft];
       const forecast = syncBlueprintToScene(updatedStops, cur.mode, cur.isLoop);
-      const next: BlueprintPlanState = { ...cur, stops: updatedStops, forecast };
+      const next: BlueprintPlanState = { ...cur, stops: updatedStops, redoStack: [], forecast };
       planRef.current = next;
       setPlan(next);
       soundRef.current?.playRouteConnected();
@@ -373,6 +402,7 @@ export function useBlueprintPlanner({
     setPlanMode,
     togglePlanLoop,
     undoPlanStop,
+    redoPlanStop,
     addPlannedRoadStop,
     addPlannedExistingStop,
     cancelBlueprintPlan,

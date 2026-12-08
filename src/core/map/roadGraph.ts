@@ -272,7 +272,11 @@ function smoothPolyline(points: Vec2[], cornerRadiusMeters = 2.6): Vec2[] {
  * 4. Smooths interior road corners without moving junctions.
  * 5. Keeps the largest connected bus-drivable component for routing & stop placement.
  */
-export function buildStitchedRoadGraph(tiles: NormalizedTileData[]): RoadGraph {
+export function buildStitchedRoadGraph(
+  tiles: NormalizedTileData[],
+  options?: { ignoreOneWay?: boolean }
+): RoadGraph {
+  const ignoreOneWay = Boolean(options?.ignoreOneWay);
   const working: WorkingRoad[] = [];
   for (const tile of tiles) {
     for (const seg of tile.roads) {
@@ -410,7 +414,7 @@ export function buildStitchedRoadGraph(tiles: NormalizedTileData[]): RoadGraph {
             widthMeters: seg.widthMeters,
             lengthMeters: Math.max(1, len),
             speedKmh: seg.speedKmh,
-            oneWay: seg.oneWay,
+            oneWay: ignoreOneWay ? 'both' : seg.oneWay,
             busAccess: seg.busAccess,
             tramTrack: seg.tramTrack || seg.roadClass === 'tram' || undefined,
             layer: seg.layer,

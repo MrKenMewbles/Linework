@@ -390,7 +390,8 @@ function buildJunctionDiscGeometry(
  */
 export function buildTileRoadsGroup(
   tile: NormalizedTileData,
-  materials: SceneMaterialLibrary
+  materials: SceneMaterialLibrary,
+  ignoreOneWay = false
 ): { group: THREE.Group; dispose: () => void } {
   const group = new THREE.Group();
   group.name = `roads_${tile.tileKey}`;
@@ -455,7 +456,7 @@ export function buildTileRoadsGroup(
       if (casing) casingGeos.push(casing);
       const deck = buildMiterRibbonGeometry(road.points, width, bridgeY);
       if (deck) bridgeGeos.push(deck);
-      if (road.busAccess && road.oneWay !== 'both') {
+      if (!ignoreOneWay && road.busAccess && road.oneWay !== 'both') {
         addOneWayArrowsForPolyline(
           road.points,
           road.oneWay === 'reverse',
@@ -478,7 +479,7 @@ export function buildTileRoadsGroup(
     const surf = buildMiterRibbonGeometry(road.points, width, surfY, col);
     if (surf) surfaceGeos.push(surf);
 
-    if (road.busAccess && road.oneWay !== 'both') {
+    if (!ignoreOneWay && road.busAccess && road.oneWay !== 'both') {
       addOneWayArrowsForPolyline(
         road.points,
         road.oneWay === 'reverse',
@@ -1813,6 +1814,7 @@ export function buildOverheadCatenaryGeometry(
     laneOffset?: number;
     bidirectional?: boolean;
     poleSpacing?: number;
+    includeWires?: boolean;
   }
 ): {
   polesGeo: THREE.BufferGeometry | null;
@@ -1835,29 +1837,32 @@ export function buildOverheadCatenaryGeometry(
   const poleSideDist = roadHalfW + 1.35;
   const isBidir = Boolean(options?.bidirectional);
   const laneOffset = options?.laneOffset ?? 0;
+  const includeWires = options?.includeWires ?? true;
   const wireY = mode === 'trolleybus' ? yBase + 11.8 : yBase + 11.4;
   const armY = wireY + 0.75;
   const poleTopY = armY + 0.85;
   const poleH = poleTopY - (yBase - 0.15);
   const poleCenterY = yBase - 0.15 + poleH * 0.5;
 
-  // 1. Contact wire ribbons (horizontal + subtle cross-ribbon so wires are crisp from every angle)
+  // 1. Contact wire ribbons (skipped when caller builds continuous chained overhead wires)
   const wireGeos: THREE.BufferGeometry[] = [];
-  if (mode === 'trolleybus') {
-    const laneCenters = isBidir ? [1.75, -1.75] : [laneOffset];
-    for (const lc of laneCenters) {
-      // Twin parallel positive/negative contact wires spaced 0.76m apart
-      const wA = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc - 0.38);
-      const wB = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc + 0.38);
-      if (wA) wireGeos.push(wA);
-      if (wB) wireGeos.push(wB);
+  if (includeWires) {
+    if (mode === 'trolleybus') {
+      const laneCenters = isBidir ? [1.75, -1.75] : [laneOffset];
+      for (const lc of laneCenters) {
+        // Twin parallel positive/negative contact wires spaced 0.76m apart
+        const wA = buildMiterRibbonGeometry(points, 0.36, wireY, undefined, lc - 0.38);
+        const wB = buildMiterRibbonGeometry(points, 0.36, wireY, undefined, lc + 0.38);
+        if (wA) wireGeos.push(wA);
+        if (wB) wireGeos.push(wB);
+      }
+    } else {
+      // Tram single contact wire + upper messenger catenary wire
+      const wMain = buildMiterRibbonGeometry(points, 0.34, wireY, undefined, laneOffset);
+      const wMessenger = buildMiterRibbonGeometry(points, 0.22, wireY + 0.58, undefined, laneOffset);
+      if (wMain) wireGeos.push(wMain);
+      if (wMessenger) wireGeos.push(wMessenger);
     }
-  } else {
-    // Tram single contact wire + upper messenger catenary wire
-    const wMain = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, laneOffset);
-    const wMessenger = buildMiterRibbonGeometry(points, 0.14, wireY + 0.58, undefined, laneOffset);
-    if (wMain) wireGeos.push(wMain);
-    if (wMessenger) wireGeos.push(wMessenger);
   }
 
   // 2. Roadside support masts & overhead cantilever arms / span wires

@@ -80,6 +80,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [followBus, setFollowBusState] = useState(false);
   const [overlayMode, setOverlayModeState] = useState<OverlayMapMode>('none');
   const [desireArcsVisible, setDesireArcsVisible] = useState(true);
+  const [hiddenLineIds, setHiddenLineIds] = useState<string[]>([]);
   const [debugGraphVisible, setDebugGraphVisible] = useState(false);
   const [debugProbe, setDebugProbe] = useState<DebugProbeSummary | null>(null);
   const [hoverHint, setHoverHint] = useState<string | null>(null);
@@ -116,6 +117,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const lastAnalyticsRefreshMsRef = useRef<number>(0);
   const overlayModeRef = useRef<OverlayMapMode>('none');
   const desireArcsVisibleRef = useRef<boolean>(true);
+  const hiddenLineIdsRef = useRef<string[]>([]);
   const lastOverlayRefreshMsRef = useRef<number>(0);
 
   const pendingCityRef = useRef<{ transport: IGameTransport } | null>(null);
@@ -333,6 +335,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setFollowBusState(false);
     setOverlayModeState('none');
     overlayModeRef.current = 'none';
+    setHiddenLineIds([]);
+    hiddenLineIdsRef.current = [];
     setDebugGraphVisible(false);
     setDebugProbe(null);
     setToolState('inspect');
@@ -457,14 +461,16 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
     sceneRef.current = scene;
     scene.setDesireArcsVisible(desireArcsVisibleRef.current);
+    scene.setHiddenLineIds(new Set(hiddenLineIdsRef.current));
 
     const initialWorld = transport.getWorldState();
+    const ignoreOneWay = Boolean(initialWorld.city.ignoreOneWay);
     for (const tile of Object.values(initialWorld.tiles)) {
-      scene.mountTile(tile);
+      scene.mountTile(tile, ignoreOneWay);
     }
 
     const unsubTile = transport.subscribeTileAdded((tile) => {
-      scene.mountTile(tile);
+      scene.mountTile(tile, ignoreOneWay);
     });
 
     const unsubSnap = transport.subscribeSnapshot((snap) => {
@@ -857,6 +863,32 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     });
   }, []);
 
+  const toggleLineVisibility = useCallback((lineId: string) => {
+    setHiddenLineIds((prev) => {
+      const next = prev.includes(lineId)
+        ? prev.filter((id) => id !== lineId)
+        : [...prev, lineId];
+      hiddenLineIdsRef.current = next;
+      sceneRef.current?.setHiddenLineIds(new Set(next));
+      return next;
+    });
+  }, []);
+
+  const setLinesVisibility = useCallback((lineIds: string[], visible: boolean) => {
+    if (lineIds.length === 0) return;
+    setHiddenLineIds((prev) => {
+      const set = new Set(prev);
+      for (const id of lineIds) {
+        if (visible) set.delete(id);
+        else set.add(id);
+      }
+      const next = Array.from(set);
+      hiddenLineIdsRef.current = next;
+      sceneRef.current?.setHiddenLineIds(set);
+      return next;
+    });
+  }, []);
+
   const toggleDebugGraph = useCallback(() => {
     setDebugGraphVisible((prev) => {
       const next = !prev;
@@ -882,6 +914,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setPlanMode: blueprint.setPlanMode,
     togglePlanLoop: blueprint.togglePlanLoop,
     undoPlanStop: blueprint.undoPlanStop,
+    redoPlanStop: blueprint.redoPlanStop,
     cancelBlueprintPlan: () => blueprint.cancelBlueprintPlan(true),
     confirmBlueprintPlan: blueprint.confirmBlueprintPlan,
     toggleLineLoop: (lineId: string) => void sendCommand({ type: 'TOGGLE_LINE_LOOP', lineId }),
@@ -1005,6 +1038,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     closeLineEditor: lineEditor.closeLineEditor,
     armLineInsertAt: lineEditor.armLineInsertAt,
     setLineStops: lineEditor.setLineStops,
+    toggleLineVisibility,
+    setLinesVisibility,
   };
 
   return {
@@ -1029,6 +1064,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setOverlayMode: applyOverlayMode,
     desireArcsVisible,
     toggleDesireArcs,
+    hiddenLineIds,
     lineStatsModalLineId,
     stopStatsModalStopId,
     lineLoadMapLineId,

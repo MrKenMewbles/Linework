@@ -15,7 +15,9 @@
 import * as THREE from 'three';
 import {
   buildStitchedRoadGraph,
+  CONTRACT_REPLENISH_COOLDOWN_SIM_SEC,
   CoreEngine,
+  evaluateCompanyContracts,
   findShortestRoadPath,
   BUS_MODELS,
   CRISIS_GRANT_CENTS,
@@ -4373,6 +4375,103 @@ test('buildSmoothTransitRibbonGeometry produces finite, strictly +Y upward trian
       `10-segment roundabout (offset=${ringOffset})`
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 35. Multiplayer Contracts Isolation + Cooldown, hourlySeatSupply, Colors & ignoreOneWay
+// ---------------------------------------------------------------------------
+test('Multiplayer contracts isolate rewards/events, enforce 12h cooldown, sync hourlySeatSupply, vary colors, and support ignoreOneWay', () => {
+  const tile = makeSyntheticCityTile();
+  const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+  engine.addCompany('company-2', 'Соперник', '#f43f5e', false);
+  const ws = engine.getState();
+
+  // 1) Distinct line colors between companies
+  const c1Line = Object.values(ws.lines).find((l) => l.companyId === 'company-1')!;
+  const c2Create = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-2', mode: 'bus' });
+  assert(c2Create.ok && Boolean(c2Create.createdId), 'Company 2 created a bus line');
+  const c2Line = ws.lines[c2Create.createdId!];
+  assert(
+    c2Line.color.toLowerCase() !== c1Line.color.toLowerCase(),
+    `Company 2 first line color (${c2Line.color}) should differ from Company 1 (${c1Line.color})`
+  );
+
+  // 2) Contract rewards within €800–€1,800, strict company isolation, and 12h replenish cooldown
+  const compA = ws.companies['company-1'];
+  const compB = ws.companies['company-2'];
+  const router = new TransitRouter();
+  const finance = new FinanceManager();
+  const rng = new SeededRng(42);
+  let seq = 1;
+  const nextId = (p = 't') => `${p}_${seq++}`;
+
+  evaluateCompanyContracts(ws, compA, router, finance, rng, nextId);
+  evaluateCompanyContracts(ws, compB, router, finance, rng, nextId);
+  assert(compA.contracts.length === 3, `Company A starts with 3 contracts (got ${compA.contracts.length})`);
+  for (const c of compA.contracts) {
+    assert(
+      c.rewardCashCents >= 80_000 && c.rewardCashCents <= 180_000,
+      `Contract ${c.type} reward €${c.rewardCashCents / 100} should be within €800–€1,800`
+    );
+  }
+
+  const rush = compA.contracts.find((c) => c.type === 'rush_hour')!;
+  assert(Boolean(rush), 'Company A has a rush_hour contract');
+  const cashABefore = compA.cashCents;
+  const cashBBefore = compB.cashCents;
+  compA.satisfaction = 92;
+  compA.totalPassengersCarried = (rush.baselinePassengers ?? 0) + rush.progressTarget + 5;
+
+  const evsA = evaluateCompanyContracts(ws, compA, router, finance, rng, nextId);
+  assert(
+    evsA.length >= 1 && evsA.every((ev) => ev.companyId === 'company-1'),
+    'Contract events belong strictly to company-1'
+  );
+  const expectedReward = evsA.reduce((s, ev) => s + (ev.revenueCents ?? 0), 0);
+  assert(
+    expectedReward >= rush.rewardCashCents && compA.cashCents === cashABefore + expectedReward,
+    'Company A received exact contract reward(s)'
+  );
+  assert(
+    compB.cashCents === cashBBefore,
+    'Company B balance is completely unaffected when Company A completes a contract'
+  );
+  const expectedRemaining = 3 - evsA.length;
+  assert(
+    compA.contracts.length === expectedRemaining,
+    `Completed contract slot enters cooldown instead of instant refill (expected ${expectedRemaining}, got ${compA.contracts.length})`
+  );
+
+  // Advance < 12h: slots stay on cooldown
+  ws.simTimeSec += CONTRACT_REPLENISH_COOLDOWN_SIM_SEC - 600;
+  evaluateCompanyContracts(ws, compA, router, finance, rng, nextId);
+  assert(
+    compA.contracts.length === expectedRemaining,
+    'Contract slot stays on cooldown before 12h elapses'
+  );
+
+  // Advance past 12h: 3rd contract replenishes
+  ws.simTimeSec += 1200;
+  evaluateCompanyContracts(ws, compA, router, finance, rng, nextId);
+  assert(compA.contracts.length === 3, 'Contract slot replenishes after >= 12h cooldown');
+
+  // 3) hourlySeatSupply reflects measured headwayMin
+  const perf = compA.linePerformance[c1Line.id];
+  perf.headwayMin = 12.0; // 5 trips/hour
+  const lineBuses = Object.values(ws.buses).filter((b) => b.lineId === c1Line.id);
+  const avgCap =
+    lineBuses.reduce((s, b) => s + (BUS_MODELS[b.modelId]?.capacity ?? 0), 0) /
+    Math.max(1, lineBuses.length);
+  const analytics = engine.getLineAnalytics(c1Line.id)!;
+  assert(
+    analytics.headwayMin === 12 && analytics.hourlySeatSupply === Math.round(avgCap * 5),
+    `hourlySeatSupply (${analytics.hourlySeatSupply}) must match measured headwayMin=12 (${Math.round(avgCap * 5)})`
+  );
+
+  // 4) ignoreOneWay forces all stitched edges to oneWay: 'both'
+  const simplifiedGraph = buildStitchedRoadGraph([tile], { ignoreOneWay: true });
+  const anyOneWay = Object.values(simplifiedGraph.edges).some((e) => e.oneWay !== 'both');
+  assert(!anyOneWay, 'buildStitchedRoadGraph({ ignoreOneWay: true }) must produce zero one-way edges');
 });
 
 runAsyncTests().then(() => {

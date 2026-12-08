@@ -35,13 +35,14 @@ export function buildTileGroup(
   tile: NormalizedTileData,
   materials: SceneMaterialLibrary,
   maxAnisotropy: number,
-  isMobile = false
+  isMobile = false,
+  ignoreOneWay = false
 ): TileSceneHandle {
   const group = new THREE.Group();
   group.name = `tile_${tile.tileKey}`;
 
   const landcover = buildTileLandcoverMesh(tile, maxAnisotropy);
-  const roads = buildTileRoadsGroup(tile, materials);
+  const roads = buildTileRoadsGroup(tile, materials, ignoreOneWay);
   const buildings = buildTileBuildingsGroup(tile.buildings, materials);
   const streetLabels = buildTileStreetLabelsGroup(tile, maxAnisotropy, isMobile);
   const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy, isMobile);

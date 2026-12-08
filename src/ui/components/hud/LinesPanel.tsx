@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   BarChart3,
   Clock,
+  Eye,
+  EyeOff,
   GitCommitHorizontal,
   Minus,
   Pencil,
@@ -40,8 +42,11 @@ interface LinesPanelProps {
   editDemandOverlay: LineEditDemandOverlay | null;
   stopsById: Record<string, StopHudInfo>;
   lineLoadMapLineId: string | null;
+  hiddenLineIds: ReadonlySet<string>;
   tool: InteractionTool;
   selectLine: (id: string | null) => void;
+  onToggleLineVisibility: (lineId: string) => void;
+  onSetLinesVisibility: (lineIds: string[], visible: boolean) => void;
   onStartBlueprintPlan: (mode: TransitMode) => void;
   onOpenLineEditor: (lineId: string, initialInsertIndex?: number | null) => void;
   onCloseLineEditor: () => void;
@@ -70,8 +75,11 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   editDemandOverlay,
   stopsById,
   lineLoadMapLineId,
+  hiddenLineIds,
   tool,
   selectLine,
+  onToggleLineVisibility,
+  onSetLinesVisibility,
   onStartBlueprintPlan,
   onOpenLineEditor,
   onCloseLineEditor,
@@ -87,6 +95,11 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   onDeleteLine,
   onOpenShop,
 }) => {
+  const myLineIds = myLines.map((l) => l.id);
+  const compLineIds = competitorLines.map((l) => l.id);
+  const anyMyVisible = myLines.some((l) => !hiddenLineIds.has(l.id));
+  const anyCompVisible = competitorLines.some((l) => !hiddenLineIds.has(l.id));
+
   return (
     <>
       {/* Quick Blueprint Launch Icons */}
@@ -114,6 +127,52 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
         </div>
       </div>
 
+      {/* Quick Line Visibility Filter */}
+      {(myLines.length > 0 || competitorLines.length > 0) && (
+        <div className="flex items-center gap-1.5">
+          {myLines.length > 0 && (
+            <button
+              onClick={() => onSetLinesVisibility(myLineIds, !anyMyVisible)}
+              title={
+                anyMyVisible
+                  ? 'Скрыть все свои линии на 3D-карте'
+                  : 'Показать все свои линии на 3D-карте'
+              }
+              className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                anyMyVisible
+                  ? 'bg-sky-500/15 border-sky-500/45 text-sky-200 hover:bg-sky-500/25'
+                  : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {anyMyVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              <span>Свои линии</span>
+            </button>
+          )}
+          {competitorLines.length > 0 && (
+            <button
+              onClick={() => onSetLinesVisibility(compLineIds, !anyCompVisible)}
+              title={
+                anyCompVisible
+                  ? 'Скрыть линии соперников на 3D-карте'
+                  : 'Показать линии соперников на 3D-карте'
+              }
+              className={`flex-1 flex items-center justify-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                anyCompVisible
+                  ? 'bg-amber-500/15 border-amber-500/45 text-amber-200 hover:bg-amber-500/25'
+                  : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {anyCompVisible ? (
+                <Eye className="w-3.5 h-3.5" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5" />
+              )}
+              <span>Линии соперников</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Own Line List */}
       {myLines.length === 0 ? (
         <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 text-slate-400 leading-relaxed">
@@ -123,10 +182,11 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
         <div className="space-y-1.5">
           {myLines.map((line) => {
             const active = selectedLine?.id === line.id;
+            const isHidden = hiddenLineIds.has(line.id);
             const profit =
               line.performance.todayRevenueCents - line.performance.todayCostCents;
             return (
-              <button
+              <div
                 key={line.id}
                 onClick={() => {
                   selectLine(line.id);
@@ -134,7 +194,20 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     onOpenLineEditor(line.id, null);
                   }
                 }}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    selectLine(line.id);
+                    if (editingLineId && editingLineId !== line.id) {
+                      onOpenLineEditor(line.id, null);
+                    }
+                  }
+                }}
                 className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                  isHidden ? 'opacity-55' : ''
+                } ${
                   line.isBroken
                     ? active
                       ? 'bg-rose-950/60 border-rose-400 text-white'
@@ -183,14 +256,36 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     </div>
                   </div>
                 </div>
-                <span
-                  className={`font-mono tabular-nums font-semibold shrink-0 ${
-                    profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                  }`}
-                >
-                  {fmtEuro(profit, true)}
-                </span>
-              </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span
+                    className={`font-mono tabular-nums font-semibold ${
+                      profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {fmtEuro(profit, true)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleLineVisibility(line.id);
+                    }}
+                    title={isHidden ? 'Показать линию на карте' : 'Скрыть линию на карте'}
+                    aria-label={isHidden ? 'Показать линию' : 'Скрыть линию'}
+                    className={`p-1 rounded-lg transition-colors cursor-pointer ${
+                      isHidden
+                        ? 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-700/80'
+                    }`}
+                  >
+                    {isHidden ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
             );
           })}
         </div>
@@ -204,11 +299,22 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
           </div>
           {competitorLines.map((line) => {
             const active = selectedLine?.id === line.id;
+            const isHidden = hiddenLineIds.has(line.id);
             return (
-              <button
+              <div
                 key={line.id}
                 onClick={() => selectLine(line.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    selectLine(line.id);
+                  }
+                }}
                 className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                  isHidden ? 'opacity-55' : ''
+                } ${
                   active
                     ? 'bg-slate-800/90 border-amber-400/70 text-white'
                     : 'bg-slate-900/50 border-slate-800/80 text-slate-300 hover:border-slate-600'
@@ -217,7 +323,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className="w-2.5 h-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: line.ownerCompanyColor ?? line.color }}
+                    style={{ backgroundColor: line.color }}
                   />
                   <div className="min-w-0">
                     <div className="font-semibold text-slate-200 truncate">
@@ -232,7 +338,23 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     </div>
                   </div>
                 </div>
-              </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleLineVisibility(line.id);
+                  }}
+                  title={isHidden ? 'Показать линию на карте' : 'Скрыть линию на карте'}
+                  aria-label={isHidden ? 'Показать линию' : 'Скрыть линию'}
+                  className={`p-1 rounded-lg transition-colors cursor-pointer shrink-0 ${
+                    isHidden
+                      ? 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-700/80'
+                  }`}
+                >
+                  {isHidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
             );
           })}
         </div>

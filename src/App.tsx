@@ -37,6 +37,7 @@ export default function App() {
     setOverlayMode,
     desireArcsVisible,
     toggleDesireArcs,
+    hiddenLineIds,
     lineStatsModalLineId,
     stopStatsModalStopId,
     lineLoadMapLineId,
@@ -120,6 +121,7 @@ export default function App() {
           setOverlayMode={setOverlayMode}
           desireArcsVisible={desireArcsVisible}
           toggleDesireArcs={toggleDesireArcs}
+          hiddenLineIds={hiddenLineIds}
           lineLoadMapLineId={lineLoadMapLineId}
           openLinesPanelSeq={openLinesPanelSeq}
           debugGraphVisible={debugGraphVisible}
@@ -149,6 +151,14 @@ export default function App() {
         onSelectStop={(stopId) => {
           selectStop(stopId);
           actions.openStopStats(stopId);
+        }}
+        onFocusStop={(stopId) => {
+          const st = snapshot?.stops.find((s) => s.id === stopId);
+          actions.openLineStats(null);
+          selectStop(stopId);
+          if (st) {
+            actions.focusPoint(st.x, st.y, 240);
+          }
         }}
       />
 

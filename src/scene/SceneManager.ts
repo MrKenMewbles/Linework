@@ -413,13 +413,14 @@ export class SceneManager {
     this.loop();
   }
 
-  mountTile(tile: NormalizedTileData): void {
+  mountTile(tile: NormalizedTileData, ignoreOneWay = false): void {
     if (this.tileHandles.has(tile.tileKey)) return;
     const handle = buildTileGroup(
       tile,
       this.materials,
       this.renderer.capabilities.getMaxAnisotropy(),
-      this.isMobile
+      this.isMobile,
+      ignoreOneWay
     );
     this.tileHandles.set(tile.tileKey, handle);
     this.tilesRoot.add(handle.group);
@@ -576,6 +577,10 @@ export class SceneManager {
     this.lineLayer.setSelectedLineId(lineId);
   }
 
+  setHiddenLineIds(ids: ReadonlySet<string>): void {
+    this.lineLayer.setHiddenLineIds(ids);
+  }
+
   setDesirePreview(
     origin: { x: number; y: number } | null,
     targets: StopDesireTarget[]
@@ -729,12 +734,14 @@ export class SceneManager {
         stop,
         this.hoveredStopId === stop.id,
         this.selectedStopId === stop.id,
-        this.elapsedSec
+        this.elapsedSec,
+        this.cameraRig.getDistance()
       );
     }
   }
 
   private updateStops60Fps(): void {
+    const camDist = this.cameraRig.getDistance();
     for (const [id, handle] of this.stopModels.entries()) {
       const stop = this.latestStops.get(id);
       if (!stop) continue;
@@ -742,7 +749,8 @@ export class SceneManager {
         stop,
         this.hoveredStopId === id,
         this.selectedStopId === id,
-        this.elapsedSec
+        this.elapsedSec,
+        camDist
       );
     }
   }
@@ -1158,29 +1166,42 @@ export class SceneManager {
             this.callbacks.onHoverStopPlacement?.({ x: proj.snapX, y: proj.snapY });
           }
 
-          const kindText =
-            this.tool === 'edit_line'
-              ? isTram
-                ? 'Вставить трамв. станцию'
-                : 'Вставить новую остановку'
-              : this.tool === 'plan_line'
+          const rx = -Math.sin(proj.headingRad);
+          const ry = Math.cos(proj.headingRad);
+          const cursorSideDot = (groundPt.x - proj.snapX) * rx + (groundPt.z - proj.snapY) * ry;
+          const isWrongOneWaySide = proj.isOneWay && cursorSideDot < -0.5;
+
+          if (isWrongOneWaySide) {
+            this.callbacks.onHoverInfo?.(
+              proj.streetName
+                ? `${proj.streetName}: односторонняя улица — остановка ставится только по направлению движения`
+                : 'Односторонняя улица — остановка ставится только по направлению движения'
+            );
+          } else {
+            const kindText =
+              this.tool === 'edit_line'
                 ? isTram
-                  ? 'План трамв. станции'
-                  : 'План остановки'
-                : isTram
-                  ? 'Трамв. станция'
-                  : 'Авт. остановка';
-          const sideHint = proj.isOneWay
-            ? 'одностор. →'
-            : this.tool === 'plan_line'
-              ? 'двустор. (2-й клик = ⇄)'
-              : 'сторона по курсору';
-          const railTag = isTram && proj.hasTramTrack ? ' · рельсы OSM' : '';
-          this.callbacks.onHoverInfo?.(
-            proj.streetName
-              ? `${kindText}: ${proj.streetName} (${sideHint}${railTag})`
-              : `${kindText} (${sideHint}${railTag})`
-          );
+                  ? 'Вставить трамв. станцию'
+                  : 'Вставить новую остановку'
+                : this.tool === 'plan_line'
+                  ? isTram
+                    ? 'План трамв. станции'
+                    : 'План остановки'
+                  : isTram
+                    ? 'Трамв. станция'
+                    : 'Авт. остановка';
+            const sideHint = proj.isOneWay
+              ? 'одностор. →'
+              : this.tool === 'plan_line'
+                ? 'двустор. (2-й клик = ⇄)'
+                : 'сторона по курсору';
+            const railTag = isTram && proj.hasTramTrack ? ' · рельсы OSM' : '';
+            this.callbacks.onHoverInfo?.(
+              proj.streetName
+                ? `${kindText}: ${proj.streetName} (${sideHint}${railTag})`
+                : `${kindText} (${sideHint}${railTag})`
+            );
+          }
         }
       } else {
         this.hoverGhostGroup.visible = false;

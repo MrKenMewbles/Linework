@@ -13,6 +13,8 @@ import { STOP_CATCHMENT_RADIUS_M } from '../sim/demand';
 import { getUnlockableNeighbors } from '../sim/serialization';
 
 const MAX_ACTIVE_CONTRACTS = 3;
+/** Cooldown (12 in-game hours) before a completed contract slot spawns a replacement */
+export const CONTRACT_REPLENISH_COOLDOWN_SIM_SEC = 12 * 3600;
 
 interface NamedAnchor {
   name: string;
@@ -177,8 +179,11 @@ function generateContractOfType(
         ? pairs[rng.int(0, Math.min(pairs.length - 1, 7))]
         : { a: anchors[0], b: anchors[1], dist: Math.hypot(anchors[0].x - anchors[1].x, anchors[0].y - anchors[1].y) };
 
-    const paxTarget = Math.round((200 * scale) / 10) * 10;
-    const rewardCash = Math.min(450_000, Math.round((220_000 + Math.min(180_000, chosen.dist * 120)) / 10_000) * 10_000);
+    const paxTarget = Math.round((300 * scale) / 10) * 10;
+    const rewardCash = Math.min(
+      180_000,
+      Math.round((100_000 + Math.min(80_000, chosen.dist * 55)) / 5_000) * 5_000
+    );
 
     return {
       id: nextId('ctr'),
@@ -203,14 +208,14 @@ function generateContractOfType(
   }
 
   if (type === 'rush_hour') {
-    const paxTarget = Math.round((260 * scale) / 10) * 10;
+    const paxTarget = Math.round((390 * scale) / 10) * 10;
     const center = state.roadGraph.worldBounds;
     return {
       id: nextId('ctr'),
       type: 'rush_hour',
       title: 'Выдержать час пик',
       description: `Удержите рейтинг ≥ 80% и перевезите ещё ${paxTarget} пасс.`,
-      rewardCashCents: 240_000,
+      rewardCashCents: 110_000,
       rewardStars: 0,
       progressCurrent: 0,
       progressTarget: paxTarget,
@@ -228,15 +233,15 @@ function generateContractOfType(
     const art = findMostCongestedArterialPoint(state);
     const currentBest = getBestAntiTrafficLinePax(state, company.id);
     const paxTarget = Math.max(
-      Math.round((220 * scale) / 10) * 10,
-      Math.ceil((currentBest + 120) / 10) * 10
+      Math.round((330 * scale) / 10) * 10,
+      Math.ceil((currentBest + 180) / 10) * 10
     );
     return {
       id: nextId('ctr'),
       type: 'beat_traffic',
       title: `Победить пробки: ${art.streetName}`,
       description: `Запустите трамвай или выделенную полосу и достигните ${paxTarget} пасс./день на такой линии.`,
-      rewardCashCents: 380_000,
+      rewardCashCents: 170_000,
       rewardStars: 0,
       progressCurrent: Math.min(paxTarget, currentBest),
       progressTarget: paxTarget,
@@ -265,7 +270,7 @@ function generateContractOfType(
     type: 'expansion',
     title: 'Новые горизонты района',
     description: `Откройте новый сектор города и доведите охват сети до ${targetCov}%.`,
-    rewardCashCents: 350_000,
+    rewardCashCents: 160_000,
     rewardStars: 1,
     progressCurrent: currentCov,
     progressTarget: targetCov,
@@ -291,9 +296,16 @@ export function ensureActiveContracts(
   if (!Array.isArray(company.contracts)) {
     company.contracts = [];
   }
+  company.contractSlotCooldowns = (company.contractSlotCooldowns ?? []).filter(
+    (readyAtSec) => state.simTimeSec < readyAtSec
+  );
+  const maxAllowedNow = Math.max(
+    0,
+    MAX_ACTIVE_CONTRACTS - company.contractSlotCooldowns.length
+  );
   const typeOrder: CityContractType[] = ['poi_link', 'rush_hour', 'beat_traffic', 'expansion'];
   let guard = 0;
-  while (company.contracts.length < MAX_ACTIVE_CONTRACTS && guard < 8) {
+  while (company.contracts.length < maxAllowedNow && guard < 8) {
     guard += 1;
     const existingTypes = new Set(company.contracts.map((c) => c.type));
     const missing = typeOrder.filter((t) => !existingTypes.has(t));
@@ -351,6 +363,10 @@ export function evaluateCompanyContracts(
     if (completed) {
       finance.recordTransaction(company, 'eventBonus', c.rewardCashCents);
       company.completedContractCount = (company.completedContractCount ?? 0) + 1;
+      if (!Array.isArray(company.contractSlotCooldowns)) {
+        company.contractSlotCooldowns = [];
+      }
+      company.contractSlotCooldowns.push(state.simTimeSec + CONTRACT_REPLENISH_COOLDOWN_SIM_SEC);
       if (c.rewardStars > 0) {
         company.contractBonusStars = (company.contractBonusStars ?? 0) + c.rewardStars;
         company.starRating = Math.min(
