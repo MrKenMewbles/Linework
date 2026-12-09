@@ -23,7 +23,10 @@ import {
   type StopDesireTarget,
   type WorldState,
 } from '../state';
-import { findShortestRoadPath } from '../map/roadGraph';
+import {
+  findShortestRoadPath,
+  getShortestUndirectedRoadDistanceMeters,
+} from '../map/roadGraph';
 import { makeTileKey } from '../map/projection';
 import type { TransitRouter } from './transitGraph';
 
@@ -831,12 +834,12 @@ export function computeStopDesireTargets(
 
 function rawTimeOfDayDemandTotal(hourFloat: number): number {
   const morningPeak = Math.exp(-Math.pow((hourFloat - 8.4) / 1.45, 2));
-  const middayPlateau = Math.exp(-Math.pow((hourFloat - 13.0) / 3.0, 2)) * 0.55;
+  const middayPlateau = Math.exp(-Math.pow((hourFloat - 13.0) / 3.0, 2));
   const eveningPeak = Math.exp(-Math.pow((hourFloat - 17.8) / 1.65, 2));
-  const nightFloor = 0.28;
+  const nightFloor = 0.45;
   return Math.max(
-    0.25,
-    nightFloor + morningPeak * 1.15 + middayPlateau * 0.65 + eveningPeak * 1.25
+    0.4,
+    nightFloor + morningPeak * 0.58 + middayPlateau * 0.45 + eveningPeak * 0.62
   );
 }
 
@@ -1225,9 +1228,31 @@ export function computeBlueprintForecast(
       let effectiveDestSum = 0;
       let reachableDestAttraction = 0;
 
-      for (let b = 0; b < plannedStops.length; b++) {
-        if (a === b) continue;
+      const seenDest = new Set<string>();
+      const registerSeenStop = (draft: PlannedStopDraft) => {
+        if (!draft.existingStopId) return;
+        seenDest.add(draft.existingStopId);
+        const pairedId = state.stops[draft.existingStopId]?.pairedStopId;
+        if (pairedId) seenDest.add(pairedId);
+      };
+      registerSeenStop(sA);
+
+      // Walk ordered candidate destinations so loop/bidirectional blueprints never double-count paired curbs
+      const destOrder: number[] = [];
+      if (isLoop && plannedStops.length >= 3) {
+        for (let step = 1; step < plannedStops.length; step++) {
+          destOrder.push((a + step) % plannedStops.length);
+        }
+      } else {
+        for (let b = a + 1; b < plannedStops.length; b++) destOrder.push(b);
+        for (let b = a - 1; b >= 0; b--) destOrder.push(b);
+      }
+
+      for (const b of destOrder) {
         const sB = plannedStops[b];
+        if (sB.existingStopId && seenDest.has(sB.existingStopId)) continue;
+        registerSeenStop(sB);
+
         const profB = stopProfiles[b];
         const straightDist = Math.hypot(sB.snapX - sA.snapX, sB.snapY - sA.snapY);
 
@@ -1334,13 +1359,20 @@ export function computeBlueprintForecast(
   const totalBuildCostCents = newStopCount * perStopCost + tramRailCost;
   const totalEstimatedDailyRiders = Math.round(totalDailyFromMatrix);
   const estimatedDailyRevenueCents = Math.round(
-    legs.reduce(
-      (sum, leg) =>
+    legs.reduce((sum, leg, idx) => {
+      const rl = routedLegs[idx];
+      const nA = rl ? nodeIds[rl.iA] : null;
+      const nB = rl ? nodeIds[rl.iB] : null;
+      const shortestRoadMeters =
+        nA && nB ? getShortestUndirectedRoadDistanceMeters(g, nA, nB) : null;
+      const legKm = (shortestRoadMeters ?? leg.lengthMeters) / 1000;
+      return (
         sum +
-        ((leg.estimatedDailyRiders * (leg.lengthMeters / 1000)) / ECONOMY_CONFIG.circuity) *
-          (DEFAULT_FARE_CENTS + ECONOMY_CONFIG.subsidyPerKmCents),
-      0
-    )
+        leg.estimatedDailyRiders *
+          legKm *
+          (DEFAULT_FARE_CENTS + ECONOMY_CONFIG.subsidyPerKmCents)
+      );
+    }, 0)
   );
 
   return {

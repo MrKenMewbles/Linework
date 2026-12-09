@@ -344,17 +344,33 @@ export class FinanceManager {
       }
       targetDailySurplus = histAvg * (1 - todayWeight) + todayProjected * todayWeight;
     } else {
-      // Day 1: integrate the normalized 24h demand curve over [startOfDaySec, simTimeSec]
-      // (with a soft 30-min window floor) so revenue projections stay honest from the first hour.
+      // Day 1: smoothly transition over the first 2 in-game hours from linear actual pace
+      // to full 24h demand-curve normalization so cold-start queue warmup never scares the player
+      // with a false deep deficit while actual cashflow is positive.
+      const warmupDurationSec = 7200; // 2 in-game hours
+      const curveBlend = Math.max(0, Math.min(1, daySecElapsed / warmupDurationSec));
       const windowEndSec = Math.max(state.simTimeSec, dayStartSec + minProjectionWindowSec);
-      const demandWeightedSec = Math.max(
+      const rawWindowSec = windowEndSec - dayStartSec;
+      const demandIntegralSec = integrateDemandCurveSec(dayStartSec, windowEndSec);
+      const effectiveRevDenomSec = Math.max(
         minProjectionWindowSec,
-        integrateDemandCurveSec(dayStartSec, windowEndSec)
+        rawWindowSec * (1 - curveBlend) + demandIntegralSec * curveBlend
       );
       const fuelDenomSec = Math.max(minProjectionWindowSec, daySecElapsed);
-      const projectedDailyRev = (todayRevenue / demandWeightedSec) * 86400;
+      const projectedDailyRev = (todayRevenue / effectiveRevDenomSec) * 86400;
       const projectedDailyFuel = (company.todayLedger.busFuelCents / fuelDenomSec) * 86400;
-      targetDailySurplus = projectedDailyRev - fixedDailyOpex - projectedDailyFuel;
+      let day1Projected = projectedDailyRev - fixedDailyOpex - projectedDailyFuel;
+
+      const actualLedgerNet = computeLedgerOperatingSurplusCents(company.todayLedger);
+      if (curveBlend < 1 && actualLedgerNet > 0 && day1Projected < 0) {
+        const linearNetProjection =
+          (actualLedgerNet / Math.max(minProjectionWindowSec, daySecElapsed)) * 86400;
+        day1Projected = day1Projected * curveBlend + linearNetProjection * (1 - curveBlend);
+        if (day1Projected < 0) {
+          day1Projected = Math.round(day1Projected * curveBlend * 0.25);
+        }
+      }
+      targetDailySurplus = day1Projected;
     }
 
     if (company.operatingSurplusCents === 0 && history.length === 0 && daySecElapsed < 600) {

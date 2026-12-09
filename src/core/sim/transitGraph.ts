@@ -341,12 +341,20 @@ export class TransitRouter {
             estHeadwaySec
           );
           const effectiveWaitSec = pureWaitSec + crowdingWaitSec + queueDenialWaitSec;
+          const visitedStopsAndPairs = new Set<string>([fromStopId]);
+          const fromPaired = state.stops[fromStopId]?.pairedStopId;
+          if (fromPaired) visitedStopsAndPairs.add(fromPaired);
           const maxSteps = wrapAround ? n : n - i;
           for (let step = 0; step < maxSteps; step++) {
             const j = (i + step) % n;
             accRideSec += legRideSecs[j];
             const toStopId = legs[j].toStopId;
             if (toStopId === fromStopId) break;
+            const alreadyVisitedOrPaired = visitedStopsAndPairs.has(toStopId);
+            visitedStopsAndPairs.add(toStopId);
+            const toPaired = state.stops[toStopId]?.pairedStopId;
+            if (toPaired) visitedStopsAndPairs.add(toPaired);
+            if (alreadyVisitedOrPaired) continue;
             const rideSec = accRideSec + step * 10;
             const pureTimeSec = Math.max(25, effectiveWaitSec + rideSec);
             const weightSec = Math.max(25, pureTimeSec + fareUtilitySec);

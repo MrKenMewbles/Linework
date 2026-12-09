@@ -461,7 +461,7 @@ export const linesCommandsSuite: SuiteRegistrar = {
       assert(company.cashCents === 100, 'Rejected SET_LINE_STOPS leaves cash untouched');
 
       // Give sufficient funds: APPEND_STOP_TO_LINE charges rail once and marks edges tramTrack = true
-      company.cashCents = 500_000;
+      company.cashCents = 2_000_000;
       const okAppend = engine.dispatch({
         type: 'APPEND_STOP_TO_LINE',
         companyId: 'company-1',
@@ -469,7 +469,7 @@ export const linesCommandsSuite: SuiteRegistrar = {
         stopId: tramStopB,
       });
       assert(okAppend.ok, `APPEND_STOP_TO_LINE with sufficient funds should succeed: ${okAppend.reason}`);
-      assert(company.cashCents < 500_000, 'Laying new tram rails deducts rail CAPEX');
+      assert(company.cashCents < 2_000_000, 'Laying new tram rails deducts rail CAPEX');
       const allMarked = ws.lines[t1Id].legs.every((leg) =>
         leg.edgeIds.every((eid) => Boolean(ws.roadGraph.edges[eid]?.tramTrack))
       );

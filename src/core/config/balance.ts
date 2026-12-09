@@ -46,21 +46,20 @@ export const TIME_CONFIG = {
 // 2. REVENUE, YIELD & ACTION_COST ANCHOR (frozen on Normal, in 2x real minutes)
 // =============================================================================
 
-const CIRCUITY = 1.28;
-const COMMERCIAL_SPEED_RATIO = 0.44;
-const DEFAULT_FARE_PER_KM_CENTS = 80; // €0.80 / straight-line km
+const COMMERCIAL_SPEED_RATIO = 0.53;
+const DEFAULT_FARE_PER_KM_CENTS = 80; // €0.80 / shortest OSM road km
 const MIN_FARE_PER_KM_CENTS = 30; // €0.30 / km
 const MAX_FARE_PER_KM_CENTS = 250; // €2.50 / km
-const SUBSIDY_PER_KM_CENTS = 70; // €0.70 / straight-line km from city
+const SUBSIDY_PER_KM_CENTS = 70; // €0.70 / shortest OSM road km from city
 const MIN_PAID_DISTANCE_KM = 0.15; // trips shorter than 150 m are unpaid
 
 const YIELD_PER_DRIVEN_PAX_KM_CENTS =
-  (DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS) / CIRCUITY; // 117.1875
+  DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS; // 150 cents/pax-km
 
-const BE_LOAD_24H = 0.28;
-const BE_VEHICLE_OPEX_SHARE = 0.92; // 92% of 28% BE load -> vehicle OPEX (25.76% load)
-const BE_STOPS_OPEX_SHARE = 0.08; // 8% (~2% per stop × 4 stops) -> stop upkeep (2.24% load)
-const GOOD_LOAD_24H = 0.48;
+const BE_LOAD_24H = 0.20;
+const BE_VEHICLE_OPEX_SHARE = 0.92; // 92% of 20% BE load -> vehicle OPEX (18.4% load)
+const BE_STOPS_OPEX_SHARE = 0.08; // 8% (~2% per stop × 4 stops) -> stop upkeep (1.6% load)
+const GOOD_LOAD_24H = 0.40;
 const ACTIONS_PER_REAL_MIN_REF_BUS = 0.06;
 const VEHICLE_COST_ACTIONS = 5.0;
 
@@ -88,20 +87,20 @@ export function computeVehiclePower(
   );
 }
 
-const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH); // 4.10666...
-const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN; // 225.8666...
-/** Full 28% line break-even OPEX budget for reference diesel (vehicle 92% + stops 8%) */
+const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH);
+const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN;
+/** Full 20% line break-even OPEX budget for reference diesel (vehicle 92% + stops 8%) */
 const REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS =
-  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H; // 7411.25
-/** Vehicle-only OPEX (92% of BE_LOAD_24H) so 4 stops take the remaining 8% without pushing lines over 28% */
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H;
+/** Vehicle-only OPEX (92% of BE_LOAD_24H) so 4 stops take the remaining 8% without pushing lines over 20% */
 const REF_OPEX_PER_REAL_MIN_CENTS =
-  REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS * BE_VEHICLE_OPEX_SHARE; // 6818.35
+  REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS * BE_VEHICLE_OPEX_SHARE;
 const REF_GROSS_GOOD_PER_REAL_MIN_CENTS =
-  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H; // 12705.0
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H;
 const REF_NET_PER_REAL_MIN_CENTS =
-  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS; // 5293.75
+  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS;
 
-/** Universal unit of economic action (frozen on Normal difficulty: 88,229 cents ≈ €882.29) */
+/** Universal unit of economic action (derived automatically on Normal difficulty) */
 export const ACTION_COST_CENTS = Math.round(
   REF_NET_PER_REAL_MIN_CENTS / ACTIONS_PER_REAL_MIN_REF_BUS,
 );
@@ -471,7 +470,6 @@ export type VehiclePropulsion = "diesel" | "electric" | "trolleybus" | "tram";
  * anchored to `ACTION_COST_CENTS` on Normal difficulty in 2x real minutes.
  */
 export const VEHICLE_ECONOMICS = {
-  circuity: CIRCUITY,
   commercialSpeedRatio: COMMERCIAL_SPEED_RATIO,
   defaultFarePerKmCents: DEFAULT_FARE_PER_KM_CENTS,
   subsidyPerKmCents: SUBSIDY_PER_KM_CENTS,
@@ -494,12 +492,12 @@ export const VEHICLE_ECONOMICS = {
   actionCostCents: ACTION_COST_CENTS,
   upkeepRoundingCents: 100,
   purchaseRoundingCents: 5_000,
-  /** Share of total OPEX spent on per-km fuel / electricity by propulsion class */
+  /** Share of total OPEX spent on per-km fuel/energy & mileage wear by propulsion class */
   fuelShareByPropulsion: {
-    diesel: 0.26,
-    electric: 0.15,
-    trolleybus: 0.15,
-    tram: 0.12,
+    diesel: 0.48,
+    electric: 0.35,
+    trolleybus: 0.35,
+    tram: 0.28,
   } as Record<VehiclePropulsion, number>,
 } as const;
 
@@ -760,32 +758,30 @@ export const ECONOMY_CONFIG = {
   actionCostCents: ACTION_COST_CENTS,
   /** Starting cash on Normal: round10000(35.0 * A) = 3,090,000 (€30,900) */
   startingCashCents: round10000(35.0 * ACTION_COST_CENTS),
-  /** Passenger distance fare per straight-line km (€0.80/km) */
+  /** Passenger distance fare per shortest OSM road km (€0.80/km) */
   defaultFarePerKmCents: DEFAULT_FARE_PER_KM_CENTS,
   /** Backward-compatible alias for defaultFarePerKmCents (80 cents/km) */
   defaultFareCents: DEFAULT_FARE_PER_KM_CENTS,
   minFareCents: MIN_FARE_PER_KM_CENTS,
   maxFareCents: MAX_FARE_PER_KM_CENTS,
-  /** Municipal distance subsidy per straight-line pax-km (€0.70/km) */
+  /** Municipal distance subsidy per shortest OSM road pax-km (€0.70/km) */
   subsidyPerKmCents: SUBSIDY_PER_KM_CENTS,
-  /** Minimum straight-line journey distance (km) eligible for payment (150 m) */
+  /** Minimum shortest-road journey distance (km) eligible for payment (150 m) */
   minPaidDistanceKm: MIN_PAID_DISTANCE_KM,
-  /** Average road-to-straight-line circuity ratio */
-  circuity: CIRCUITY,
   /** Infrastructure CAPEX (strictly derived from ACTION_COST_CENTS) */
-  stopBuildCostCents: round1000(1.0 * ACTION_COST_CENTS), // 88,000 (€880)
-  tramStopBuildCostCents: round1000(1.6 * ACTION_COST_CENTS), // 141,000 (€1,410)
-  busLaneCostPer100mCents: BUS_LANE_COST_PER_100M_CENTS, // 22,000 (€220)
-  catenaryCostPer100mCents: round500(0.35 * ACTION_COST_CENTS), // 31,000 (€310)
-  tramTrackCostPer100mCents: round500(0.75 * ACTION_COST_CENTS), // 66,000 (€660)
+  stopBuildCostCents: round1000(1.0 * ACTION_COST_CENTS),
+  tramStopBuildCostCents: round1000(1.6 * ACTION_COST_CENTS),
+  busLaneCostPer100mCents: BUS_LANE_COST_PER_100M_CENTS,
+  catenaryCostPer100mCents: round500(0.35 * ACTION_COST_CENTS),
+  tramTrackCostPer100mCents: round500(0.75 * ACTION_COST_CENTS),
   /**
    * Daily infrastructure upkeep over 1 game day (30 real min at 2x).
-   * Bus stop upkeep (~€18/day) is calibrated to ~2% of a minibus's 28% BE budget
-   * so 4 stops take the remaining 8% alongside 92% vehicle OPEX (total BE = 28%).
+   * Bus stop upkeep is calibrated to ~2% of a minibus's 20% BE budget
+   * so 4 stops take the remaining 8% alongside 92% vehicle OPEX (total BE = 20%).
    */
   stopDailyUpkeepCents: Math.round(
-    0.00068 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
-  ), // 1,800 (€18/day)
+    0.00048 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ),
   tramStopDailyUpkeepCents: Math.round(
     0.0012 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
   ), // 3,176 (€31.76/day)

@@ -219,6 +219,58 @@ function recomputePassengerFlows(
     }
   }
 
+  // Group active paired opposite-curb stops {S, S.pairedStopId} into a single destination district
+  // so riders choose whichever side of the street is reached best without a 110s curb-crossing penalty
+  // or artificial 50/50 splitting, while inter-line transfers across paired stops still work normally.
+  interface DestStopGroup {
+    stops: StopState[];
+    stopIdSet: Set<string>;
+    x: number;
+    y: number;
+    profile: StopCatchmentProfile;
+    eventBonus: number;
+  }
+
+  const destGroups: DestStopGroup[] = [];
+  const groupedStopIds = new Set<string>();
+  for (const st of activeStops) {
+    if (groupedStopIds.has(st.id)) continue;
+    groupedStopIds.add(st.id);
+
+    const groupStops: StopState[] = [st];
+    if (st.pairedStopId && activeStopIds.has(st.pairedStopId) && !groupedStopIds.has(st.pairedStopId)) {
+      const paired = state.stops[st.pairedStopId];
+      if (paired) {
+        groupedStopIds.add(paired.id);
+        groupStops.push(paired);
+      }
+    }
+
+    let gx = 0;
+    let gy = 0;
+    const profile: StopCatchmentProfile = { res: 0, work: 0, fun: 0 };
+    let eventBonus = 1.0;
+    const stopIdSet = new Set<string>();
+    for (const gs of groupStops) {
+      stopIdSet.add(gs.id);
+      gx += gs.x;
+      gy += gs.y;
+      const p = destStopProfiles.get(gs.id)!;
+      profile.res += p.res;
+      profile.work += p.work;
+      profile.fun += p.fun;
+      eventBonus = Math.max(eventBonus, stopEventBonus.get(gs.id) ?? 1.0);
+    }
+    destGroups.push({
+      stops: groupStops,
+      stopIdSet,
+      x: gx / groupStops.length,
+      y: gy / groupStops.length,
+      profile,
+      eventBonus,
+    });
+  }
+
   const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
   const secondsPerDay = DEMAND_CONFIG.trips.secondsPerDay;
 
@@ -249,10 +301,11 @@ function recomputePassengerFlows(
     const normCell = Math.max(1, cellProf.res + cellProf.work + cellProf.fun);
 
     interface CellDestChoice {
-      toStopId: string;
+      destBoost: number;
       destEffectiveWeight: number;
       candidates: Array<{
         fromStopId: string;
+        toStopId: string;
         route: TransitRouteDecision;
         prob: number;
         modeShare: number;
@@ -265,18 +318,18 @@ function recomputePassengerFlows(
     const reachableLineIds = new Set<string>();
     let hasTransferReach = false;
 
-    for (const toStop of activeStops) {
-      const distCellToDest = Math.hypot(toStop.x - cell.x, toStop.y - cell.y);
+    for (const destGroup of destGroups) {
+      const distCellToDest = Math.hypot(destGroup.x - cell.x, destGroup.y - cell.y);
       // People walk ultra-short (<120m) hops rather than boarding a bus across the street
       if (distCellToDest < MIN_CELL_TO_DEST_METERS) continue;
 
-      // For each distinct firstLineId, pick the optimal boarding stop for this cell
-      // (prevents backwards detours on paired opposite-curb stops and avoids IIA distortion
-      // when one line has multiple stops within catchment radius of the same cell).
+      // For each distinct firstLineId, pick the optimal (boardingStop -> arrivalSideOfPair) option
+      // so paired stops at origin or destination never cause backwards detours, 110s curb penalties, or IIA distortion.
       const bestByLine = new Map<
         string,
         {
           fromStopId: string;
+          toStopId: string;
           route: TransitRouteDecision;
           totalCost: number;
           modeShare: number;
@@ -284,38 +337,42 @@ function recomputePassengerFlows(
       >();
 
       for (const ns of nearStops) {
-        if (ns.stop.id === toStop.id) continue;
-        // Primary boarding starts directly on a nearby stop (allowInitialWalk = false)
-        const routes = router.findRoutes(state, ns.stop.id, toStop.id, false);
-        for (const route of routes) {
-          if (!route.reachable || route.walkOnly || !route.firstLineId) continue;
-          const totalCost = ns.accessWalkSec + route.generalizedCostSec;
-          const prev = bestByLine.get(route.firstLineId);
-          if (prev && prev.totalCost <= totalCost) continue;
-          const distStopToStop = Math.hypot(toStop.x - ns.stop.x, toStop.y - ns.stop.y);
-          // Stub-ride cutoff is applied once, inside computeTransitModeShare
-          const modeShare = computeTransitModeShare(
-            distCellToDest,
-            route.totalTravelTimeSec,
-            route.transfers,
-            route.firstFareCents,
-            preset.fareSensitivityMult,
-            distStopToStop
-          );
-          if (modeShare <= 0) continue;
-          bestByLine.set(route.firstLineId, {
-            fromStopId: ns.stop.id,
-            route,
-            totalCost,
-            modeShare,
-          });
+        if (destGroup.stopIdSet.has(ns.stop.id)) continue;
+        for (const targetStop of destGroup.stops) {
+          if (ns.stop.id === targetStop.id || ns.stop.pairedStopId === targetStop.id) continue;
+          // Primary boarding starts directly on a nearby stop (allowInitialWalk = false)
+          const routes = router.findRoutes(state, ns.stop.id, targetStop.id, false);
+          for (const route of routes) {
+            if (!route.reachable || route.walkOnly || !route.firstLineId) continue;
+            const totalCost = ns.accessWalkSec + route.generalizedCostSec;
+            const prev = bestByLine.get(route.firstLineId);
+            if (prev && prev.totalCost <= totalCost) continue;
+            const distStopToStop = Math.hypot(targetStop.x - ns.stop.x, targetStop.y - ns.stop.y);
+            // Stub-ride cutoff is applied once, inside computeTransitModeShare
+            const modeShare = computeTransitModeShare(
+              distCellToDest,
+              route.totalTravelTimeSec,
+              route.transfers,
+              route.firstFareCents,
+              preset.fareSensitivityMult,
+              distStopToStop
+            );
+            if (modeShare <= 0) continue;
+            bestByLine.set(route.firstLineId, {
+              fromStopId: ns.stop.id,
+              toStopId: targetStop.id,
+              route,
+              totalCost,
+              modeShare,
+            });
+          }
         }
       }
 
       if (bestByLine.size === 0) continue;
       const rawCandidates = Array.from(bestByLine.values());
 
-      // Softmax (Multinomial Logit) across all (nearby stop x top-3 route) candidates for (cell -> toStop)
+      // Softmax (Multinomial Logit) across all best-per-line candidates for (cell -> destGroup)
       let minTotalCost = Infinity;
       for (const c of rawCandidates) {
         if (c.totalCost < minTotalCost) minTotalCost = c.totalCost;
@@ -337,6 +394,7 @@ function recomputePassengerFlows(
         if (prob < 0.002) continue;
         chosenCandidates.push({
           fromStopId: rawCandidates[k].fromStopId,
+          toStopId: rawCandidates[k].toStopId,
           route: rawCandidates[k].route,
           prob,
           modeShare: rawCandidates[k].modeShare,
@@ -355,13 +413,13 @@ function recomputePassengerFlows(
         if (c.route.transfers > 0) hasTransferReach = true;
       }
 
-      const toProf = destStopProfiles.get(toStop.id)!;
+      const toProf = destGroup.profile;
       const purposePull = computePurposeAffinity(cellProf, toProf, timeCurve) / normCell;
       const destEffectiveWeight = purposePull * weightedModeShare;
       if (destEffectiveWeight <= 0.01) continue;
 
       reachableDests.push({
-        toStopId: toStop.id,
+        destBoost: destGroup.eventBonus,
         destEffectiveWeight,
         candidates: chosenCandidates,
       });
@@ -369,9 +427,11 @@ function recomputePassengerFlows(
       // Spatial network reach depends on connected destinations (not bus spam headway);
       // stub rides never inflate reach.
       const bestFromStop = state.stops[chosenCandidates[0].fromStopId];
-      const rideDist = bestFromStop
-        ? Math.hypot(toStop.x - bestFromStop.x, toStop.y - bestFromStop.y)
-        : distCellToDest;
+      const bestToStop = state.stops[chosenCandidates[0].toStopId];
+      const rideDist =
+        bestFromStop && bestToStop
+          ? Math.hypot(bestToStop.x - bestFromStop.x, bestToStop.y - bestFromStop.y)
+          : distCellToDest;
       const toStopAttraction = toProf.res + toProf.work + toProf.fun;
       reachableDestAttraction +=
         (toStopAttraction * computeUsefulRideFactor(rideDist)) /
@@ -393,7 +453,7 @@ function recomputePassengerFlows(
 
     for (const dest of reachableDests) {
       const destShare = dest.destEffectiveWeight / effectiveReachableDestWeight;
-      const destBoost = stopEventBonus.get(dest.toStopId) ?? 1.0;
+      const destBoost = dest.destBoost;
 
       for (const cand of dest.candidates) {
         const line = state.lines[cand.route.firstLineId];
@@ -411,7 +471,7 @@ function recomputePassengerFlows(
 
         if (flowPerSec <= 0) continue;
 
-        const resKey = `${cand.fromStopId}>${dest.toStopId}>${cand.route.firstLineId}`;
+        const resKey = `${cand.fromStopId}>${cand.toStopId}>${cand.route.firstLineId}`;
         const existing = flowMap.get(resKey);
         if (existing) {
           existing.flowPerSec += flowPerSec;
@@ -419,7 +479,7 @@ function recomputePassengerFlows(
           flowMap.set(resKey, {
             resKey,
             fromStopId: cand.fromStopId,
-            toStopId: dest.toStopId,
+            toStopId: cand.toStopId,
             firstLineId: cand.route.firstLineId,
             firstAlightStopId: cand.route.firstAlightStopId,
             fareCents: cand.route.firstFareCents,

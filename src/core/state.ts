@@ -443,10 +443,12 @@ export interface StopPassenger {
   isTransfer: boolean;
   /** Company that already collected fare for the current trip leg (free intra-company transfers; inter-company pays again) */
   paidCompanyId?: string;
-  /** World coordinates where this passenger started their current company journey (for straight-line distance fare) */
+  /** Road graph node ID where this passenger started their current company journey (for OSM shortest-road fare) */
+  journeyOriginNodeId?: string;
+  /** World coordinates where this passenger started their current company journey (fallback for legacy saves) */
   journeyOriginX?: number;
   journeyOriginY?: number;
-  /** Cumulative straight-line distance (km) already paid to `paidCompanyId` during this journey */
+  /** Cumulative shortest-road distance (km) already paid to `paidCompanyId` during this journey */
   paidStraightKm?: number;
 }
 
@@ -454,6 +456,7 @@ export interface BusPassenger {
   destinationStopId: string;
   alightStopId: string;
   paidCompanyId?: string;
+  journeyOriginNodeId?: string;
   journeyOriginX?: number;
   journeyOriginY?: number;
   paidStraightKm?: number;

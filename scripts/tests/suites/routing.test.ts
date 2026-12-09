@@ -2,7 +2,9 @@ import {
   CoreEngine,
   DEFAULT_FARE_CENTS,
   ECONOMY_CONFIG,
+  getShortestUndirectedRoadDistanceMeters,
   projectPointToRoadGraph,
+  splitRoadEdgeAtPoint,
   type PlannedStopDraft,
 } from '../../../src/core';
 import {
@@ -556,7 +558,12 @@ export const routingSuite: SuiteRegistrar = {
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
 
       const distABKm =
-        Math.hypot(ws.stops[stopB].x - ws.stops[stopA].x, ws.stops[stopB].y - ws.stops[stopA].y) / 1000;
+        (getShortestUndirectedRoadDistanceMeters(
+          ws.roadGraph,
+          ws.stops[stopA].roadNodeId,
+          ws.stops[stopB].roadNodeId
+        ) ?? Math.hypot(ws.stops[stopB].x - ws.stops[stopA].x, ws.stops[stopB].y - ws.stops[stopA].y)) /
+        1000;
       const expectedFare1 = Math.round(distABKm * 80);
       const expectedSub1 = Math.round(distABKm * ECONOMY_CONFIG.subsidyPerKmCents);
       assert(
@@ -584,13 +591,18 @@ export const routingSuite: SuiteRegistrar = {
         'Passenger boarded Company 2 bus and updated paidCompanyId = company-2'
       );
 
-      // Company 2 Bus 2 arrives at D -> pays Company 2 for B->D distance!
+      // Company 2 Bus 2 arrives at D -> pays Company 2 for B->D shortest road distance!
       bus2.dwellRemainingSec = 0;
       bus2.distanceOnLeg = ws.lines[l2Id].legs[0].lengthMeters - 0.5;
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
 
       const distBDKm =
-        Math.hypot(ws.stops[stopD].x - ws.stops[stopB].x, ws.stops[stopD].y - ws.stops[stopB].y) / 1000;
+        (getShortestUndirectedRoadDistanceMeters(
+          ws.roadGraph,
+          ws.stops[stopB].roadNodeId,
+          ws.stops[stopD].roadNodeId
+        ) ?? Math.hypot(ws.stops[stopD].x - ws.stops[stopB].x, ws.stops[stopD].y - ws.stops[stopB].y)) /
+        1000;
       const expectedFare2 = Math.round(distBDKm * 120);
       const expectedSub2 = Math.round(distBDKm * ECONOMY_CONFIG.subsidyPerKmCents);
       assert(
@@ -599,7 +611,7 @@ export const routingSuite: SuiteRegistrar = {
         `Company 2 must collect distance fare (${expectedFare2}c) + subsidy (${expectedSub2}c) on inter-company transfer alighting`
       );
 
-      // 3. Verify intra-company transfer pays ONLY incremental straight-line deltaKm (no double-charge on boarding)
+      // 3. Verify intra-company transfer pays ONLY incremental shortest-road deltaKm (no double-charge on boarding)
       const rev1BeforeIntra = ws.companies['company-1'].todayLedger.fareRevenueCents;
       ws.stops[stopB].waiting.push({
         id: 'intra_pax',
@@ -612,6 +624,7 @@ export const routingSuite: SuiteRegistrar = {
         fareCents: 80,
         isTransfer: true,
         paidCompanyId: 'company-1',
+        journeyOriginNodeId: ws.stops[stopA].roadNodeId,
         journeyOriginX: ws.stops[stopA].x,
         journeyOriginY: ws.stops[stopA].y,
         paidStraightKm: distABKm,
@@ -633,7 +646,12 @@ export const routingSuite: SuiteRegistrar = {
       bus1b.distanceOnLeg = ws.lines[l1bId].legs[0].lengthMeters - 0.5;
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
       const distAEKm =
-        Math.hypot(ws.stops[stopE].x - ws.stops[stopA].x, ws.stops[stopE].y - ws.stops[stopA].y) / 1000;
+        (getShortestUndirectedRoadDistanceMeters(
+          ws.roadGraph,
+          ws.stops[stopA].roadNodeId,
+          ws.stops[stopE].roadNodeId
+        ) ?? Math.hypot(ws.stops[stopE].x - ws.stops[stopA].x, ws.stops[stopE].y - ws.stops[stopA].y)) /
+        1000;
       const expectedDeltaFare = Math.round(Math.max(0, distAEKm - distABKm) * 80);
       assert(
         ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeIntra + expectedDeltaFare,
@@ -1593,28 +1611,35 @@ export const routingSuite: SuiteRegistrar = {
       bus1.distanceOnLeg = l1.legs[1].lengthMeters - 0.5;
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
 
-      const expectedFareAFar = Math.round(distAFarKm * DEFAULT_FARE_CENTS);
-      const expectedSubAFar = Math.round(distAFarKm * ECONOMY_CONFIG.subsidyPerKmCents);
+      const roadDistAFarKm =
+        (getShortestUndirectedRoadDistanceMeters(
+          ws.roadGraph,
+          ws.stops[sA].roadNodeId,
+          ws.stops[sFar].roadNodeId
+        ) ?? distAFarKm * 1000) / 1000;
+      const expectedFareAFar = Math.round(roadDistAFarKm * DEFAULT_FARE_CENTS);
+      const expectedSubAFar = Math.round(roadDistAFarKm * ECONOMY_CONFIG.subsidyPerKmCents);
       assert(
         company.todayLedger.fareRevenueCents === expectedFareAFar &&
           company.todayLedger.subsidyRevenueCents === expectedSubAFar,
         `sA->sFar alighting must pay exact fare=${expectedFareAFar} & sub=${expectedSubAFar}, got fare=${company.todayLedger.fareRevenueCents} & sub=${company.todayLedger.subsidyRevenueCents}`
       );
       assert(
-        Math.abs(company.todayLedger.totalPaxKm - distAFarKm) < 1e-4,
-        `totalPaxKm must equal dist(sA, sFar)=${distAFarKm.toFixed(4)}, got ${company.todayLedger.totalPaxKm.toFixed(4)}`
+        Math.abs(company.todayLedger.totalPaxKm - roadDistAFarKm) < 1e-4,
+        `totalPaxKm must equal roadDist(sA, sFar)=${roadDistAFarKm.toFixed(4)}, got ${company.todayLedger.totalPaxKm.toFixed(4)}`
       );
 
-      // Verify transfer passenger at sFar retains journeyOrigin=sA and paidStraightKm=distAFarKm
+      // Verify transfer passenger at sFar retains journeyOriginNodeId=sA.roadNodeId and paidStraightKm=roadDistAFarKm
       const transferPax = ws.stops[sFar].waiting.find((p) => p.destinationStopId === sMid);
       assert(transferPax !== undefined, 'Triangle passenger must queue at sFar for transfer to sMid');
       assert(
         transferPax!.isTransfer === true &&
           transferPax!.paidCompanyId === 'company-1' &&
-          Math.abs((transferPax!.paidStraightKm ?? 0) - distAFarKm) < 1e-4 &&
+          Math.abs((transferPax!.paidStraightKm ?? 0) - roadDistAFarKm) < 1e-4 &&
+          transferPax!.journeyOriginNodeId === ws.stops[sA].roadNodeId &&
           transferPax!.journeyOriginX === ws.stops[sA].x &&
           transferPax!.journeyOriginY === ws.stops[sA].y,
-        `Transfer passenger must preserve origin sA and paidStraightKm=${distAFarKm.toFixed(4)}`
+        `Transfer passenger must preserve origin sA node and paidStraightKm=${roadDistAFarKm.toFixed(4)}`
       );
       // Force next leg onto Line 2 (sFar -> sMid)
       transferPax!.nextLineId = l2Id;
@@ -1635,13 +1660,112 @@ export const routingSuite: SuiteRegistrar = {
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
       assert(bus2.passengers.length === 0, 'Transfer passenger alighted at sMid');
 
-      // Backtrack sFar -> sMid moves CLOSER to origin sA => deltaKm = max(0, distAMidKm - distAFarKm) = 0 => ZERO extra payment!
+      // Backtrack sFar -> sMid moves CLOSER to origin sA => deltaKm = max(0, distAMidKm - roadDistAFarKm) = 0 => ZERO extra payment!
       assert(
         company.todayLedger.fareRevenueCents === expectedFareAFar &&
           company.todayLedger.subsidyRevenueCents === expectedSubAFar &&
-          Math.abs(company.todayLedger.totalPaxKm - distAFarKm) < 1e-4,
+          Math.abs(company.todayLedger.totalPaxKm - roadDistAFarKm) < 1e-4,
         `Triangle backtrack transfer must earn 0 extra fare/subsidy (fare=${company.todayLedger.fareRevenueCents} vs ${expectedFareAFar}, sub=${company.todayLedger.subsidyRevenueCents} vs ${expectedSubAFar})`
       );
+    });
+
+    // ---------------------------------------------------------------------------
+    // 53. OSM Shortest-Road Distance Symmetry & Cache Invalidation + Paired-Stop Anti-Loop
+    // ---------------------------------------------------------------------------
+    test('OSM shortest road distance is symmetric, invalidates on edge split, and paired-stop loops never create circular riders', () => {
+      const tile = makeDenseEuropeanCityTile();
+      const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+      const ws = engine.getState();
+
+      const coords = [
+        { x: -320, y: 0, bidir: false, label: 'Stop A' },
+        { x: -60, y: 0, bidir: true, label: 'Stop B' },
+        { x: 320, y: 0, bidir: false, label: 'Stop C' },
+      ];
+      const drafts: PlannedStopDraft[] = coords.map((c, i) => {
+        const proj = projectPointToRoadGraph(ws.roadGraph, c.x, c.y, 80, false)!;
+        assert(proj !== null && proj.isValidStopSpot, `Projection failed for ${c.label}`);
+        return {
+          tempId: `t53_${i}`,
+          stopKind: 'bus',
+          edgeId: proj.edgeId,
+          distAlongEdge: proj.distAlongEdge,
+          snapX: proj.snapX,
+          snapY: proj.snapY,
+          curbX: proj.curbX,
+          curbY: proj.curbY,
+          headingRad: proj.headingRad,
+          bidirectional: c.bidir && !proj.isOneWay,
+          isOneWay: proj.isOneWay,
+          oppositeCurbX: proj.oppositeCurbX,
+          oppositeCurbY: proj.oppositeCurbY,
+          oppositeHeadingRad: proj.oppositeHeadingRad,
+          label: c.label,
+        };
+      });
+      const buildRes = engine.dispatch({
+        type: 'BUILD_PLANNED_LINE',
+        companyId: 'company-1',
+        mode: 'bus',
+        isLoop: false,
+        stops: drafts,
+      });
+      assert(buildRes.ok && Boolean(buildRes.createdId), `BUILD_PLANNED_LINE failed: ${buildRes.reason}`);
+      const lineId = buildRes.createdId!;
+      const line = ws.lines[lineId];
+      assert(line.stopIds.length === 4, `Expected 4 stops [A, B, C, B_rev], got ${line.stopIds.length}`);
+      const [stopA, stopB, stopC, stopBRev] = line.stopIds;
+      assert(ws.stops[stopB].pairedStopId === stopBRev, 'Stop B must be paired with B_rev');
+
+      // 1) Shortest undirected road distance symmetry & self-distance == 0
+      const nA = ws.stops[stopA].roadNodeId;
+      const nC = ws.stops[stopC].roadNodeId;
+      assert(getShortestUndirectedRoadDistanceMeters(ws.roadGraph, nA, nA) === 0, 'Self road distance must be 0');
+      const dAC = getShortestUndirectedRoadDistanceMeters(ws.roadGraph, nA, nC);
+      const dCA = getShortestUndirectedRoadDistanceMeters(ws.roadGraph, nC, nA);
+      assert(dAC !== null && dAC > 500 && dAC === dCA, `Road distance must be symmetric (A->C=${dAC}, C->A=${dCA})`);
+
+      // Splitting an edge invalidates cache cleanly without breaking distances
+      const projSplit = projectPointToRoadGraph(ws.roadGraph, 120, 0, 60, false)!;
+      const newNode = splitRoadEdgeAtPoint(
+        ws.roadGraph,
+        projSplit.edgeId,
+        projSplit.snapX,
+        projSplit.snapY,
+        projSplit.distAlongEdge
+      );
+      assert(newNode !== null, 'splitRoadEdgeAtPoint succeeded');
+      const dACAfter = getShortestUndirectedRoadDistanceMeters(ws.roadGraph, nA, nC);
+      assert(
+        dACAfter !== null && Math.abs(dACAfter - dAC!) < 2.0,
+        `Road distance after split (${dACAfter}) must match pre-split (${dAC})`
+      );
+
+      // 2) Loop [A, B, C, B_rev]: riders from A to district B MUST alight at B, NEVER loop via C to B_rev
+      const buyRes = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+      assert(buyRes.ok, `BUY_BUS failed: ${buyRes.reason}`);
+
+      const router = new TransitRouter();
+      const routesAB = router.findRoutes(ws, stopA, stopB, false);
+      const routesABRev = router.findRoutes(ws, stopA, stopBRev, false);
+      assert(routesAB.length > 0 && routesAB[0].firstAlightStopId === stopB, 'A -> B direct route must exist');
+      // Any route A -> B_rev must NOT be a direct circular ride on the same line (must alight at B and walk, or not ride past C)
+      for (const r of routesABRev) {
+        assert(
+          r.firstAlightStopId !== stopBRev,
+          `Direct circular ride A -> C -> B_rev must be forbidden, got firstAlightStopId=${r.firstAlightStopId}`
+        );
+      }
+
+      // Check recomputePassengerFlows: flows starting at A must never target B_rev!
+      const flows = getCachedPassengerFlows(ws, router);
+      const circularFlows = flows.filter((f) => f.fromStopId === stopA && f.toStopId === stopBRev);
+      assert(
+        circularFlows.length === 0,
+        `Expected 0 circular flows A -> B_rev, got ${circularFlows.length}`
+      );
+      const directFlowsToB = flows.filter((f) => f.fromStopId === stopA && f.toStopId === stopB);
+      assert(directFlowsToB.length > 0, 'Expected healthy direct flows A -> B');
     });
   },
 };

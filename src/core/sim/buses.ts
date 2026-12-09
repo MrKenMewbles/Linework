@@ -15,6 +15,7 @@ import {
 } from '../state';
 import type { BusModelId } from '../commands';
 import {
+  getShortestUndirectedRoadDistanceMeters,
   samplePolyline,
   samplePolylineChassisPose,
   sampleUpcomingTurnSeverity,
@@ -323,7 +324,7 @@ function handleBusStopArrival(
   const lineStopSet = new Set(line.stopIds);
 
   // 1. Alight passengers whose alightStopId === stopId (or whose alight stop was removed during line editing)
-  //    Pay distance-based fare + city subsidy strictly for positive straight-line progress (`deltaKm`)
+  //    Pay distance-based fare + city subsidy strictly for positive shortest-road progress (`deltaKm`)
   let alightedCount = 0;
   let fareSumCents = 0;
   let subsidySumCents = 0;
@@ -337,7 +338,15 @@ function handleBusStopArrival(
 
       const originX = pax.journeyOriginX ?? stop.x;
       const originY = pax.journeyOriginY ?? stop.y;
-      const totalDistKm = Math.hypot(stop.x - originX, stop.y - originY) / 1000;
+      const originNodeId = pax.journeyOriginNodeId;
+      const roadDistMeters =
+        originNodeId !== undefined
+          ? getShortestUndirectedRoadDistanceMeters(state.roadGraph, originNodeId, stop.roadNodeId)
+          : null;
+      const totalDistKm =
+        roadDistMeters !== null
+          ? roadDistMeters / 1000
+          : Math.hypot(stop.x - originX, stop.y - originY) / 1000;
       const prevPaidKm = pax.paidStraightKm ?? 0;
       const deltaKm = Math.max(0, totalDistKm - prevPaidKm);
       let updatedPaidKm = prevPaidKm;
@@ -383,6 +392,7 @@ function handleBusStopArrival(
               fareCents: nextRoute.firstFareCents,
               isTransfer: true,
               paidCompanyId: pax.paidCompanyId,
+              journeyOriginNodeId: originNodeId,
               journeyOriginX: originX,
               journeyOriginY: originY,
               paidStraightKm: updatedPaidKm,
@@ -526,14 +536,21 @@ function handleBusStopArrival(
     if (canBoard) {
       // Intra-company transfers carry forward journeyOrigin & paidStraightKm; new company journeys reset origin
       const isNewCompanyJourney = !pax.isTransfer || pax.paidCompanyId !== line.companyId;
-      const hasOrigin = pax.journeyOriginX !== undefined && pax.journeyOriginY !== undefined;
-      const journeyOriginX = isNewCompanyJourney || !hasOrigin ? stop.x : pax.journeyOriginX!;
-      const journeyOriginY = isNewCompanyJourney || !hasOrigin ? stop.y : pax.journeyOriginY!;
+      const hasOrigin =
+        pax.journeyOriginNodeId !== undefined ||
+        (pax.journeyOriginX !== undefined && pax.journeyOriginY !== undefined);
+      const journeyOriginNodeId =
+        isNewCompanyJourney || !hasOrigin ? stop.roadNodeId : pax.journeyOriginNodeId;
+      const journeyOriginX =
+        isNewCompanyJourney || !hasOrigin ? stop.x : (pax.journeyOriginX ?? stop.x);
+      const journeyOriginY =
+        isNewCompanyJourney || !hasOrigin ? stop.y : (pax.journeyOriginY ?? stop.y);
       const paidStraightKm = isNewCompanyJourney || !hasOrigin ? 0 : (pax.paidStraightKm ?? 0);
       bus.passengers.push({
         destinationStopId: pax.destinationStopId,
         alightStopId: chosenAlightStopId,
         paidCompanyId: isNewCompanyJourney ? line.companyId : pax.paidCompanyId,
+        journeyOriginNodeId,
         journeyOriginX,
         journeyOriginY,
         paidStraightKm,

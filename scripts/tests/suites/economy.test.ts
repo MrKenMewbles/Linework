@@ -9,12 +9,14 @@ import {
   STOP_BUILD_COST_CENTS,
   STOP_REFUND_RATIO,
   TIME_CONFIG,
+  VEHICLE_ECONOMICS,
   computeVehiclePower,
   deriveOpexMult,
   kmPerRealMinAt2x,
   projectPointToRoadGraph,
   type BusModelId,
   type NormalizedTileData,
+  type PlannedStopDraft,
 } from '../../../src/core';
 import { getTimeOfDayDemandMultiplier } from '../../../src/core/sim/demand';
 import { TransitRouter } from '../../../src/core/sim/transitGraph';
@@ -32,6 +34,9 @@ import {
   TEST_CITY,
   makeSyntheticCityTile,
   makeDenseEuropeanCityTile,
+  makeBerlinGridCityTiles,
+  makePragueRiverCityTiles,
+  makeAmsterdamCanalCityTiles,
 } from '../fixtures';
 import { assert, type SuiteRegistrar } from '../runner';
 
@@ -733,18 +738,42 @@ export const economySuite: SuiteRegistrar = {
       );
 
       let curveSum = 0;
+      let curveMin = Infinity;
+      let curveMax = -Infinity;
       const curveSamples = 288;
       for (let i = 0; i < curveSamples; i++) {
-        curveSum += getTimeOfDayDemandMultiplier((i / curveSamples) * 86400).total;
+        const v = getTimeOfDayDemandMultiplier((i / curveSamples) * 86400).total;
+        curveSum += v;
+        if (v < curveMin) curveMin = v;
+        if (v > curveMax) curveMax = v;
       }
       const curveMean = curveSum / curveSamples;
+      const nightVal = getTimeOfDayDemandMultiplier(3 * 3600).total;
       assert(
         Math.abs(curveMean - 1.0) <= 0.01,
         `24h time-of-day demand curve mean must be 1.0 ± 0.01, got ${curveMean.toFixed(4)}`
       );
+      assert(
+        nightVal >= 0.52 && nightVal <= 0.72 && curveMin >= 0.50,
+        `Smoothed night demand floor should be ~0.55-0.70x, got 03:00=${nightVal.toFixed(2)}x, min=${curveMin.toFixed(2)}x`
+      );
+      assert(
+        curveMax >= 1.40 && curveMax <= 1.72,
+        `Smoothed peak demand should be ~1.45-1.68x, got max=${curveMax.toFixed(2)}x`
+      );
 
       // 2) ACTION_COST, unified 50 km/h ground limit, 92%/8% BE split, linear power(v) scaling & DIFFICULTY_PRESETS
-      assert(ACTION_COST_CENTS === 88_229, `Expected ACTION_COST_CENTS=88229, got ${ACTION_COST_CENTS}`);
+      const expectedActionCost = Math.round(
+        (55 *
+          kmPerRealMinAt2x(50) *
+          VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents *
+          (VEHICLE_ECONOMICS.goodLoad24h - VEHICLE_ECONOMICS.beLoad24h)) /
+          VEHICLE_ECONOMICS.actionsPerRealMinRefBus
+      );
+      assert(
+        ACTION_COST_CENTS === expectedActionCost,
+        `Expected ACTION_COST_CENTS=${expectedActionCost}, got ${ACTION_COST_CENTS}`
+      );
       assert(ECONOMY_CONFIG.defaultFarePerKmCents === 80, 'Default fare must be €0.80/km');
       assert(
         ECONOMY_CONFIG.minFareCents === 30 && ECONOMY_CONFIG.maxFareCents === 250,
@@ -752,12 +781,16 @@ export const economySuite: SuiteRegistrar = {
       );
       assert(ECONOMY_CONFIG.subsidyPerKmCents === 70, 'City subsidy must be €0.70/km');
       assert(
-        DIFFICULTY_PRESETS.easy.opexMult === 0.8 &&
+        VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents === 150,
+        `Expected YIELD_PER_DRIVEN_PAX_KM_CENTS=150 (no CIRCUITY), got ${VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents}`
+      );
+      assert(
+        DIFFICULTY_PRESETS.easy.opexMult === 0.73 &&
           DIFFICULTY_PRESETS.normal.opexMult === 1.0 &&
-          DIFFICULTY_PRESETS.hard.opexMult === 1.18 &&
-          DIFFICULTY_PRESETS.very_hard.opexMult === 1.36 &&
-          deriveOpexMult(0.4, 1.25) === 1.36,
-        'DIFFICULTY_PRESETS opexMult must match exact ECONOMY_DESIGN.md pace derivation (0.80/1.00/1.18/1.36)'
+          DIFFICULTY_PRESETS.hard.opexMult === 1.25 &&
+          DIFFICULTY_PRESETS.very_hard.opexMult === 1.5 &&
+          deriveOpexMult(0.4, 1.25) === 1.5,
+        `DIFFICULTY_PRESETS opexMult must match pace derivation (0.73/1.00/1.25/1.50), got ${DIFFICULTY_PRESETS.easy.opexMult}/${DIFFICULTY_PRESETS.normal.opexMult}/${DIFFICULTY_PRESETS.hard.opexMult}/${DIFFICULTY_PRESETS.very_hard.opexMult}`
       );
 
       const dieselRefDailyOpex =
@@ -784,19 +817,18 @@ export const economySuite: SuiteRegistrar = {
         );
       }
 
-      // Minibus 4-stop line combined BE load (92% vehicle + ~8% stops) must stay right at 28%
+      // Minibus 4-stop line combined BE load (92% vehicle + ~8% stops) must stay right at 20%
       const minibusDailyTotalOpex =
         BUS_MODELS.minibus.dailyOpexCents + 4 * ECONOMY_CONFIG.stopDailyUpkeepCents;
       const minibusDailyFullRev =
         BUS_MODELS.minibus.capacity *
         kmPerRealMinAt2x(BUS_MODELS.minibus.maxSpeedKmh) *
         TIME_CONFIG.gameDayRealMinutesAt2x *
-        ((ECONOMY_CONFIG.defaultFarePerKmCents + ECONOMY_CONFIG.subsidyPerKmCents) /
-          ECONOMY_CONFIG.circuity);
+        VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents;
       const minibus4StopBeLoad = minibusDailyTotalOpex / minibusDailyFullRev;
       assert(
-        Math.abs(minibus4StopBeLoad - 0.28) <= 0.005,
-        `Minibus 4-stop line BE load must stay at ~28% (0.28 ± 0.005), got ${(minibus4StopBeLoad * 100).toFixed(2)}%`
+        Math.abs(minibus4StopBeLoad - VEHICLE_ECONOMICS.beLoad24h) <= 0.005,
+        `Minibus 4-stop line BE load must stay at ~20% (0.20 ± 0.005), got ${(minibus4StopBeLoad * 100).toFixed(2)}%`
       );
 
       const buildStop = (engine: CoreEngine, x: number, y: number, name: string, stopKind: 'bus' | 'tram' = 'bus'): string => {
@@ -1057,6 +1089,301 @@ export const economySuite: SuiteRegistrar = {
         simLedger.passengersCarried > 0 && simLedger.fareRevenueCents > 0,
         `Alighted passengersCarried (${simLedger.passengersCarried}) and fareRevenueCents (${simLedger.fareRevenueCents}) must both be positive`
       );
+
+      // Verify Day 1 HUD forecast warmup: positive actual cashflow during first 2h must NOT show false deep deficit
+      {
+        const warmWs = new CoreEngine(TEST_CITY, [makeSyntheticCityTile()], 'company-1', false).getState();
+        const warmCo = warmWs.companies['company-1'];
+        warmWs.day = 1;
+        warmWs.simTimeSec = TIME_CONFIG.startOfDaySec + 2700; // 45 min into Day 1 morning peak (08:15)
+        warmCo.todayLedger.fareRevenueCents = 8_000;
+        warmCo.todayLedger.subsidyRevenueCents = 7_000;
+        warmCo.todayLedger.busUpkeepCents = 6_000;
+        warmCo.todayLedger.busFuelCents = 4_000;
+        warmCo.todayLedger.stopUpkeepCents = 1_000; // Actual operating surplus = +€40
+        warmCo.operatingSurplusCents = 0;
+        finance.updateRollingSurplus(warmWs, warmCo);
+        assert(
+          warmCo.operatingSurplusCents > 0,
+          `Day 1 warmup (45m) with positive actual ledger surplus (+€40) must NOT show negative HUD forecast, got €${(warmCo.operatingSurplusCents / 100).toFixed(0)}/d`
+        );
+      }
+    });
+
+    // ---------------------------------------------------------------------------
+    // 54. 3-City OSM Shortest-Road Calibration & Economy Verification (Berlin, Prague, Amsterdam)
+    // ---------------------------------------------------------------------------
+    test('3-city OSM shortest-road calibration (Berlin, Prague, Amsterdam): consistent yield, no circular riders, healthy M1 & trunk, losing empty routes', () => {
+      const advanceSimDays = (engine: CoreEngine, days: number, onDayEnd?: () => void) => {
+        const ws = engine.getState();
+        engine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
+        let lastDay = ws.day;
+        const targetDay = ws.day + days;
+        let guard = 0;
+        while (ws.day < targetDay && guard < days * 14_000) {
+          ws.activeEvents = [];
+          engine.advanceRealTime(0.15);
+          guard++;
+          if (ws.day > lastDay) {
+            onDayEnd?.();
+            lastDay = ws.day;
+          }
+        }
+      };
+
+      const buildStopAt = (engine: CoreEngine, x: number, y: number, name: string): string => {
+        const ws = engine.getState();
+        const p = projectPointToRoadGraph(ws.roadGraph, x, y, 90, false)!;
+        assert(p !== null, `Could not snap stop ${name} at (${x}, ${y})`);
+        const res = engine.dispatch({
+          type: 'BUILD_STOP',
+          companyId: 'company-1',
+          edgeId: p.edgeId,
+          distAlongEdge: p.distAlongEdge,
+          snapX: p.snapX,
+          snapY: p.snapY,
+          name,
+          stopKind: 'bus',
+        });
+        assert(res.ok && res.createdId, `Failed to build stop ${name}: ${res.reason}`);
+        return res.createdId!;
+      };
+
+      interface CityScenario {
+        label: string;
+        build: () => { city: typeof TEST_CITY; tiles: [NormalizedTileData, NormalizedTileData] };
+        trunkCoords: Array<[number, number, string]>;
+      }
+
+      const scenarios: CityScenario[] = [
+        {
+          label: 'Berlin (Grid)',
+          build: makeBerlinGridCityTiles,
+          trunkCoords: [
+            [-320, 0, 'Tiergarten'],
+            [-105, 0, 'Brandenburger Tor'],
+            [105, 0, 'Friedrichstraße'],
+            [320, 0, 'Alexanderplatz'],
+            [735, 0, 'Strausberger Platz'],
+            [1155, 0, 'Frankfurter Tor'],
+          ],
+        },
+        {
+          label: 'Prague (River + 2 Bridges)',
+          build: makePragueRiverCityTiles,
+          trunkCoords: [
+            [-320, 0, 'Smíchov'],
+            [-105, 0, 'Národní'],
+            [210, -105, 'Staroměstská'],
+            [420, -105, 'Náměstí Republiky'],
+            [735, 0, 'Karlín'],
+            [1155, 0, 'Palmovka'],
+          ],
+        },
+        {
+          label: 'Amsterdam (Canals + One-Way)',
+          build: makeAmsterdamCanalCityTiles,
+          trunkCoords: [
+            [-320, 0, 'Jordaan'],
+            [-210, -105, 'Westermarkt'],
+            [105, 0, 'Dam'],
+            [315, 0, 'Waterlooplein'],
+            [630, -105, 'Artis'],
+            [1155, 0, 'Oosterpark'],
+          ],
+        },
+      ];
+
+      const measuredCsrs: number[] = [];
+      const paidYieldsPerKm: number[] = [];
+
+      for (const sc of scenarios) {
+        // A) Starter M1 on Tile 1 (Normal)
+        {
+          const { city, tiles } = sc.build();
+          const engine = new CoreEngine({ ...city, difficulty: 'normal' }, [tiles[0]], 'company-1', true);
+          const ws = engine.getState();
+          const co = ws.companies['company-1'];
+          const busCount = Object.keys(ws.buses).length;
+
+          const dayMetrics: Array<{
+            drivenKm: number;
+            drivenPaxKm: number;
+            paidPaxKm: number;
+            revCents: number;
+            opexCents: number;
+          }> = [];
+
+          advanceSimDays(engine, 3, () => {
+            const led = co.ledgerHistory[co.ledgerHistory.length - 1];
+            if (!led) return;
+            dayMetrics.push({
+              drivenKm: led.totalDrivenKm,
+              drivenPaxKm: led.drivenPaxKm,
+              paidPaxKm: led.totalPaxKm,
+              revCents: led.fareRevenueCents + led.subsidyRevenueCents,
+              opexCents: led.busUpkeepCents + led.busFuelCents + led.stopUpkeepCents,
+            });
+          });
+
+          const full = dayMetrics.slice(1);
+          const avgKmPerBus = full.reduce((s, d) => s + d.drivenKm, 0) / full.length / Math.max(1, busCount);
+          const csr = avgKmPerBus / (50 * TIME_CONFIG.visualBusSpeedupAt1x);
+          const sumDrivenPaxKm = full.reduce((s, d) => s + d.drivenPaxKm, 0);
+          const sumPaidPaxKm = full.reduce((s, d) => s + d.paidPaxKm, 0);
+          const ratio = sumPaidPaxKm > 0 ? sumDrivenPaxKm / sumPaidPaxKm : 1;
+          const avgNet = full.reduce((s, d) => s + (d.revCents - d.opexCents), 0) / full.length;
+          measuredCsrs.push(csr);
+
+          console.log(
+            `        [3-City M1 | ${sc.label}] buses=${busCount}, km/bus=${avgKmPerBus.toFixed(1)}, CSR=${csr.toFixed(3)}, driven/paid=${ratio.toFixed(2)}, net=€${(avgNet / 100).toFixed(0)}/d`
+          );
+
+          assert(
+            ratio <= 1.50,
+            `${sc.label} drivenPaxKm/totalPaxKm must be <= 1.50 (no 2.4x circular riders), got ${ratio.toFixed(2)}`
+          );
+          assert(
+            avgNet > 0,
+            `${sc.label} starter M1 on normal must stay profitable, got €${(avgNet / 100).toFixed(0)}/d`
+          );
+        }
+
+        // B) Trunk line 1.2+ km across 2 tiles with paired stops (Normal, 2 diesel buses)
+        {
+          const { city, tiles } = sc.build();
+          const engine = new CoreEngine({ ...city, difficulty: 'normal' }, [tiles[0]], 'company-1', false);
+          engine.addLoadedTile(tiles[1], 'company-1');
+          const ws = engine.getState();
+          const co = ws.companies['company-1'];
+          co.cashCents = 10_000_000;
+
+          const drafts: PlannedStopDraft[] = sc.trunkCoords.map(([x, y, name], i) => {
+            const p = projectPointToRoadGraph(ws.roadGraph, x, y, 90, false)!;
+            assert(p !== null, `Could not snap trunk stop ${name} at (${x}, ${y})`);
+            const isIntermediate = i > 0 && i < sc.trunkCoords.length - 1;
+            return {
+              tempId: `trunk_${i}`,
+              stopKind: 'bus',
+              edgeId: p.edgeId,
+              distAlongEdge: p.distAlongEdge,
+              snapX: p.snapX,
+              snapY: p.snapY,
+              curbX: p.curbX,
+              curbY: p.curbY,
+              headingRad: p.headingRad,
+              bidirectional: isIntermediate && !p.isOneWay,
+              isOneWay: p.isOneWay,
+              oppositeCurbX: p.oppositeCurbX,
+              oppositeCurbY: p.oppositeCurbY,
+              oppositeHeadingRad: p.oppositeHeadingRad,
+              label: name,
+            };
+          });
+          const buildRes = engine.dispatch({
+            type: 'BUILD_PLANNED_LINE',
+            companyId: 'company-1',
+            mode: 'bus',
+            isLoop: false,
+            stops: drafts,
+          });
+          assert(buildRes.ok && Boolean(buildRes.createdId), `${sc.label} trunk BUILD_PLANNED_LINE failed: ${buildRes.reason}`);
+          const lineId = buildRes.createdId!;
+          const line = ws.lines[lineId];
+          const oneWayMeters = line.isLoop ? line.totalLengthMeters * 0.5 : line.totalLengthMeters;
+          assert(oneWayMeters >= 1200, `${sc.label} trunk one-way length should be >= 1.2km, got ${oneWayMeters.toFixed(0)}m`);
+
+          engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+          engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+
+          const dayMetrics: Array<{
+            drivenKm: number;
+            drivenPaxKm: number;
+            paidPaxKm: number;
+            revCents: number;
+            opexCents: number;
+          }> = [];
+
+          advanceSimDays(engine, 3, () => {
+            const led = co.ledgerHistory[co.ledgerHistory.length - 1];
+            if (!led) return;
+            dayMetrics.push({
+              drivenKm: led.totalDrivenKm,
+              drivenPaxKm: led.drivenPaxKm,
+              paidPaxKm: led.totalPaxKm,
+              revCents: led.fareRevenueCents + led.subsidyRevenueCents,
+              opexCents: led.busUpkeepCents + led.busFuelCents + led.stopUpkeepCents,
+            });
+          });
+
+          const full = dayMetrics.slice(1);
+          const avgKmPerBus = full.reduce((s, d) => s + d.drivenKm, 0) / full.length / 2;
+          const csr = avgKmPerBus / (50 * TIME_CONFIG.visualBusSpeedupAt1x);
+          const sumDrivenPaxKm = full.reduce((s, d) => s + d.drivenPaxKm, 0);
+          const sumPaidPaxKm = full.reduce((s, d) => s + d.paidPaxKm, 0);
+          const sumRev = full.reduce((s, d) => s + d.revCents, 0);
+          const ratio = sumPaidPaxKm > 0 ? sumDrivenPaxKm / sumPaidPaxKm : 1;
+          const yieldPaid = sumPaidPaxKm > 0 ? sumRev / sumPaidPaxKm : 0;
+          const yieldDriven = sumDrivenPaxKm > 0 ? sumRev / sumDrivenPaxKm : 0;
+          const avgNet = full.reduce((s, d) => s + (d.revCents - d.opexCents), 0) / full.length;
+          measuredCsrs.push(csr);
+          paidYieldsPerKm.push(yieldPaid);
+
+          console.log(
+            `        [3-City Trunk | ${sc.label}] oneWay=${(oneWayMeters / 1000).toFixed(2)}km, km/bus=${avgKmPerBus.toFixed(1)}, CSR=${csr.toFixed(3)}, driven/paid=${ratio.toFixed(2)}, yieldPaid=€${(yieldPaid / 100).toFixed(2)}/km, yieldDriven=€${(yieldDriven / 100).toFixed(2)}/km, net=€${(avgNet / 100).toFixed(0)}/d`
+          );
+
+          assert(
+            ratio <= 1.25,
+            `${sc.label} trunk drivenPaxKm/totalPaxKm must be <= 1.25, got ${ratio.toFixed(2)}`
+          );
+          assert(
+            avgNet > 0,
+            `${sc.label} 1.2+ km trunk line on normal must be profitable, got €${(avgNet / 100).toFixed(0)}/d`
+          );
+        }
+      }
+
+      const avgCsr = measuredCsrs.reduce((s, v) => s + v, 0) / measuredCsrs.length;
+      const minYield = Math.min(...paidYieldsPerKm);
+      const maxYield = Math.max(...paidYieldsPerKm);
+      console.log(
+        `        [3-City Summary] avgMeasuredCSR=${avgCsr.toFixed(3)} (configured=${VEHICLE_ECONOMICS.commercialSpeedRatio}), yieldPaid spread=€${(minYield / 100).toFixed(2)}..€${(maxYield / 100).toFixed(2)}/km`
+      );
+
+      assert(
+        Math.abs(avgCsr - VEHICLE_ECONOMICS.commercialSpeedRatio) <= 0.05,
+        `Configured COMMERCIAL_SPEED_RATIO (${VEHICLE_ECONOMICS.commercialSpeedRatio}) must stay calibrated within 0.05 of 3-city empirical mean (${avgCsr.toFixed(3)})`
+      );
+      assert(
+        maxYield / Math.max(1, minYield) <= 1.15,
+        `OSM shortest-road yield/paid-pax-km must be consistent across Berlin/Prague/Amsterdam (spread <= 15%), got €${(minYield / 100).toFixed(2)}..€${(maxYield / 100).toFixed(2)}`
+      );
+
+      // C) Empty / unpaid stub route must lose money on normal, hard, and very_hard
+      for (const difficulty of ['normal', 'hard', 'very_hard'] as const) {
+        const { city, tiles } = makeBerlinGridCityTiles();
+        const engine = new CoreEngine({ ...city, difficulty }, [tiles[0]], 'company-1', false);
+        const ws = engine.getState();
+        const co = ws.companies['company-1'];
+        co.cashCents = 5_000_000;
+        const s1 = buildStopAt(engine, -60, 0, 'Empty-A');
+        const s2 = buildStopAt(engine, 60, 0, 'Empty-B');
+        const lineId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+        engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: [s1, s2] });
+        engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+
+        const nets: number[] = [];
+        advanceSimDays(engine, 2, () => {
+          const perf = co.linePerformance[lineId];
+          if (perf) nets.push(perf.lastDayRevenueCents - perf.lastDayCostCents);
+        });
+        const fullDayNet = nets[nets.length - 1] ?? 0;
+        assert(
+          fullDayNet < 0,
+          `Empty/stub route on ${difficulty} must be strictly unprofitable (net < 0), got €${(fullDayNet / 100).toFixed(0)}/d`
+        );
+      }
     });
   },
 };

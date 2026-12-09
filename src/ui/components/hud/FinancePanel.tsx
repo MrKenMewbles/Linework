@@ -153,7 +153,7 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
               Выручка с билетов ({activeLedger.passengersCarried} пас.)
               <InfoTip
                 align="left"
-                text="Оплата пассажиров при высадке пропорционально прямой дистанции поездки по тарифу за км."
+                text="Оплата пассажиров при высадке пропорционально кратчайшей дистанции по дорогам города по тарифу за км."
               />
             </span>
             <span className="font-mono tabular-nums text-emerald-400">
@@ -166,7 +166,7 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
               Субсидия города ({(activeLedger.totalPaxKm ?? 0).toFixed(1)} пасс·км)
               <InfoTip
                 align="left"
-                text={`Муниципальная доплата €${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км за каждый прямой пассажиро-километр поездки.`}
+                text={`Муниципальная доплата €${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км за каждый пассажиро-километр по кратчайшей дороге.`}
               />
             </span>
             <span className="font-mono tabular-nums text-emerald-400">
@@ -205,10 +205,10 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
 
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1">
-              Топливо / энергия
+              Топливо / износ
               <InfoTip
                 align="left"
-                text="Расход дизеля или электричества пропорционально пройденным километрам."
+                text="Расход топлива или энергии и пробеговый износ техники пропорционально пройденным километрам."
               />
             </span>
             <span className="font-mono tabular-nums text-rose-300 shrink-0">
@@ -284,7 +284,7 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
             Единый тариф (за км)
             <InfoTip
               align="left"
-              text={`Устанавливает одинаковый тариф за км прямой дистанции на всех линиях. Базовая цена €${(ECONOMY_CONFIG.defaultFarePerKmCents / 100).toFixed(2)}/км (+€${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км субсидия города).`}
+              text={`Устанавливает одинаковый тариф за км кратчайшей дороги на всех линиях. Базовая цена €${(ECONOMY_CONFIG.defaultFarePerKmCents / 100).toFixed(2)}/км (+€${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км субсидия города).`}
             />
           </span>
           <span className="font-mono tabular-nums text-sky-300 font-bold">

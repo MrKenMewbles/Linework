@@ -217,6 +217,7 @@ function estimateLineLegModelPaxPerHour(
       modeShare: number;
     }> = [];
     const seenDest = new Set<string>([originId]);
+    if (origSt.pairedStopId) seenDest.add(origSt.pairedStopId);
     let effectiveDestSum = 0;
     let reachableDestAttraction = 0;
     const walked: number[] = [];
@@ -237,6 +238,7 @@ function estimateLineLegModelPaxPerHour(
       seenDest.add(targetId);
 
       const targetSt = state.stops[targetId];
+      if (targetSt?.pairedStopId) seenDest.add(targetSt.pairedStopId);
       const targetProf = stopProfiles.get(targetId);
       if (!targetSt || !targetProf) continue;
 

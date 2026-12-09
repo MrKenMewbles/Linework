@@ -500,10 +500,10 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
 
                   <div className="flex items-center justify-between text-slate-400 pt-0.5">
                     <span className="flex items-center gap-1">
-                      Топливо / обслуж.
+                      {m.mode === 'bus' && m.id !== 'electric' ? 'Топливо / износ' : 'Энергия / износ'}
                       <InfoTip
                         align="left"
-                        text="Первое число — стоимость топлива или электроэнергии за 1 км пробега. Второе — фиксированное ежедневное обслуживание и работа водителя."
+                        text="Первое число — расход топлива или энергии и износ за 1 км пробега. Второе — фиксированное ежедневное обслуживание и работа водителя."
                       />
                     </span>
                     <span className="font-mono tabular-nums text-slate-200">

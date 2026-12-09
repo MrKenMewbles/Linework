@@ -734,6 +734,8 @@ interface RoadSpatialIndex {
 
 const roadGraphVersions = new WeakMap<RoadGraph, number>();
 const roadSpatialCache = new WeakMap<RoadGraph, RoadSpatialIndex>();
+const shortestRoadDistanceVersions = new WeakMap<RoadGraph, number>();
+const shortestRoadDistanceCache = new WeakMap<RoadGraph, Map<string, number>>();
 
 function packGridCell(cx: number, cy: number): number {
   return (cx + 32768) * 65536 + (cy + 32768);
@@ -1524,6 +1526,40 @@ export function findShortestRoadPath(
 
   // 3. Final fallback ignoring one-way if city tile border isolates a one-way pocket
   return runRoadAStar(graph, startNodeId, goalNodeId, options, false, false);
+}
+
+/**
+ * Computes and caches the symmetric shortest undirected road distance (meters) between two road nodes
+ * ignoring one-way restrictions and departure/arrival headings. Automatically invalidates whenever
+ * the road graph mutates (e.g. edge splits when building stops) or a new stitched graph is created.
+ */
+export function getShortestUndirectedRoadDistanceMeters(
+  graph: RoadGraph,
+  fromNodeId: string,
+  toNodeId: string
+): number | null {
+  if (fromNodeId === toNodeId) return 0;
+  if (!graph.nodes[fromNodeId] || !graph.nodes[toNodeId]) return null;
+
+  const version = roadGraphVersions.get(graph) ?? 0;
+  let distMap = shortestRoadDistanceCache.get(graph);
+  if (!distMap || shortestRoadDistanceVersions.get(graph) !== version) {
+    distMap = new Map<string, number>();
+    shortestRoadDistanceCache.set(graph, distMap);
+    shortestRoadDistanceVersions.set(graph, version);
+  }
+
+  const [a, b] = fromNodeId < toNodeId ? [fromNodeId, toNodeId] : [toNodeId, fromNodeId];
+  const key = `${a}|${b}`;
+  const cached = distMap.get(key);
+  if (cached !== undefined) {
+    return cached < 0 ? null : cached;
+  }
+
+  const res = runRoadAStar(graph, a, b, undefined, false, false);
+  const dist = res.found ? res.lengthMeters : -1;
+  distMap.set(key, dist);
+  return dist < 0 ? null : dist;
 }
 
 /**

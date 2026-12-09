@@ -2,6 +2,7 @@ import {
   CoreEngine,
   DEFAULT_FARE_CENTS,
   ECONOMY_CONFIG,
+  getShortestUndirectedRoadDistanceMeters,
   projectPointToRoadGraph,
 } from '../../../src/core';
 import {
@@ -414,8 +415,15 @@ export const simulationSuite: SuiteRegistrar = {
       cBus.dwellRemainingSec = 0;
       cBus.distanceOnLeg = ws.lines[lConcertId].legs[0].lengthMeters - 0.5;
       stepBuses(ws, 1.0, router, concertFinance, () => 't34_id2', () => {});
+      const roadMeters = getShortestUndirectedRoadDistanceMeters(
+        ws.roadGraph,
+        ws.stops[sConcert].roadNodeId,
+        ws.stops[sA].roadNodeId
+      );
       const distKm =
-        Math.hypot(ws.stops[sA].x - ws.stops[sConcert].x, ws.stops[sA].y - ws.stops[sConcert].y) / 1000;
+        roadMeters !== null
+          ? roadMeters / 1000
+          : Math.hypot(ws.stops[sA].x - ws.stops[sConcert].x, ws.stops[sA].y - ws.stops[sConcert].y) / 1000;
       const expectedTotal =
         Math.round(distKm * DEFAULT_FARE_CENTS) +
         Math.round(distKm * ECONOMY_CONFIG.subsidyPerKmCents) +
