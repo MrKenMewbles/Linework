@@ -1,11 +1,16 @@
-import type { BusModelId, LoanTierId, SimSpeed, TransitMode } from '../commands';
-import type { RoadClass } from '../types/map';
+import type {
+  BusModelId,
+  LoanTierId,
+  SimSpeed,
+  TransitMode,
+} from "../commands";
+import type { RoadClass } from "../types/map";
 
 // =============================================================================
 // 1. DIFFICULTY PRESETS (5 levels: Sandbox -> Very Hard / Expert)
 // =============================================================================
 
-export type DifficultyId = 'sandbox' | 'easy' | 'normal' | 'hard' | 'very_hard';
+export type DifficultyId = "sandbox" | "easy" | "normal" | "hard" | "very_hard";
 
 export interface DifficultyPreset {
   id: DifficultyId;
@@ -28,20 +33,21 @@ export interface DifficultyPreset {
 }
 
 export const DIFFICULTY_ORDER: readonly DifficultyId[] = [
-  'sandbox',
-  'easy',
-  'normal',
-  'hard',
-  'very_hard',
+  "sandbox",
+  "easy",
+  "normal",
+  "hard",
+  "very_hard",
 ] as const;
 
 export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
   sandbox: {
-    id: 'sandbox',
-    name: 'Песочница',
-    shortName: 'Песочница',
-    description: 'Бесконечный бюджет и весь транспорт открыт сразу. Свободное проектирование сети.',
-    badgeColor: '#a855f7',
+    id: "sandbox",
+    name: "Песочница",
+    shortName: "Песочница",
+    description:
+      "Бесконечный бюджет и весь транспорт открыт сразу. Свободное проектирование сети.",
+    badgeColor: "#a855f7",
     infiniteCash: true,
     unlockAllVehicles: true,
     startingCashMult: 1.0,
@@ -54,11 +60,12 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     crisisGrantEnabled: false,
   },
   easy: {
-    id: 'easy',
-    name: 'Лёгкий',
-    shortName: 'Лёгкий',
-    description: 'Больше стартового капитала, ниже расходы, выше спрос и терпение пассажиров.',
-    badgeColor: '#10b981',
+    id: "easy",
+    name: "Лёгкий",
+    shortName: "Лёгкий",
+    description:
+      "Больше стартового капитала, ниже расходы, выше спрос и терпение пассажиров.",
+    badgeColor: "#10b981",
     infiniteCash: false,
     unlockAllVehicles: false,
     startingCashMult: 1.35,
@@ -71,11 +78,12 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     crisisGrantEnabled: true,
   },
   normal: {
-    id: 'normal',
-    name: 'Стандартный',
-    shortName: 'Стандарт',
-    description: 'Сбалансированная экономика: продуманные линии окупаются за 1–2 дня, сеть даёт бонус.',
-    badgeColor: '#38bdf8',
+    id: "normal",
+    name: "Стандартный",
+    shortName: "Стандарт",
+    description:
+      "Сбалансированная экономика: продуманные линии окупаются за 1–2 дня, сеть даёт бонус.",
+    badgeColor: "#38bdf8",
     infiniteCash: false,
     unlockAllVehicles: false,
     startingCashMult: 1.0,
@@ -88,11 +96,12 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     crisisGrantEnabled: true,
   },
   hard: {
-    id: 'hard',
-    name: 'Сложный',
-    shortName: 'Сложный',
-    description: 'Дороже обслуживание и стройка, требовательные пассажиры, строже цена билета.',
-    badgeColor: '#f59e0b',
+    id: "hard",
+    name: "Сложный",
+    shortName: "Сложный",
+    description:
+      "Дороже обслуживание и стройка, требовательные пассажиры, строже цена билета.",
+    badgeColor: "#f59e0b",
     infiniteCash: false,
     unlockAllVehicles: false,
     startingCashMult: 0.85,
@@ -105,11 +114,12 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     crisisGrantEnabled: true,
   },
   very_hard: {
-    id: 'very_hard',
-    name: 'Эксперт',
-    shortName: 'Эксперт',
-    description: 'Жёсткие расходы, малый бюджет, без антикризисного гранта. Каждая ошибка стоит дорого.',
-    badgeColor: '#f43f5e',
+    id: "very_hard",
+    name: "Эксперт",
+    shortName: "Эксперт",
+    description:
+      "Жёсткие расходы, малый бюджет, без антикризисного гранта. Каждая ошибка стоит дорого.",
+    badgeColor: "#f43f5e",
     infiniteCash: false,
     unlockAllVehicles: false,
     startingCashMult: 0.7,
@@ -124,10 +134,12 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
 };
 
 export function isValidDifficultyId(value: unknown): value is DifficultyId {
-  return typeof value === 'string' && value in DIFFICULTY_PRESETS;
+  return typeof value === "string" && value in DIFFICULTY_PRESETS;
 }
 
-export function getDifficultyPreset(difficulty?: DifficultyId): DifficultyPreset {
+export function getDifficultyPreset(
+  difficulty?: DifficultyId,
+): DifficultyPreset {
   if (difficulty && difficulty in DIFFICULTY_PRESETS) {
     return DIFFICULTY_PRESETS[difficulty];
   }
@@ -334,7 +346,12 @@ export const TRAFFIC_CONFIG = {
 const DEFAULT_CITY_FARE_CENTS = 180;
 
 /** Propulsion classes that share a fuel/energy share of total daily OPEX */
-export type VehiclePropulsion = 'diesel' | 'diesel_artic' | 'electric' | 'trolleybus' | 'tram';
+export type VehiclePropulsion =
+  | "diesel"
+  | "diesel_artic"
+  | "electric"
+  | "trolleybus"
+  | "tram";
 
 /**
  * Single source of truth for EVERY vehicle price and running cost. Nothing is hard-coded per model:
@@ -401,22 +418,30 @@ export function deriveVehicleEconomics(
   perSeatEfficiency: number,
   fuelShare: number,
   capexModeMult: number,
-  fareCents: number = DEFAULT_CITY_FARE_CENTS
+  fareCents: number = DEFAULT_CITY_FARE_CENTS,
 ): VehicleEconomics {
   const cfg = VEHICLE_ECONOMICS;
   const seats = Math.max(0, capacity);
   const share = Math.min(1, Math.max(0, fuelShare));
-  const dailyRevenueCeilingCents = seats * cfg.dailyFullLoadTurnovers * Math.max(0, fareCents);
+  const dailyRevenueCeilingCents =
+    seats * cfg.dailyFullLoadTurnovers * Math.max(0, fareCents);
   const dailyOpexCents =
-    dailyRevenueCeilingCents * cfg.normalBreakEvenLoadFactor * Math.max(0, perSeatEfficiency);
+    dailyRevenueCeilingCents *
+    cfg.normalBreakEvenLoadFactor *
+    Math.max(0, perSeatEfficiency);
   const dailyUpkeepCents =
-    Math.round((dailyOpexCents * (1 - share)) / cfg.upkeepRoundingCents) * cfg.upkeepRoundingCents;
+    Math.round((dailyOpexCents * (1 - share)) / cfg.upkeepRoundingCents) *
+    cfg.upkeepRoundingCents;
   const perKmCostCents =
-    dailyOpexCents > 0 ? Math.max(1, Math.round((dailyOpexCents * share) / cfg.referenceDailyKm)) : 0;
+    dailyOpexCents > 0
+      ? Math.max(1, Math.round((dailyOpexCents * share) / cfg.referenceDailyKm))
+      : 0;
   const purchaseCostCents =
     Math.round(
-      (dailyRevenueCeilingCents * cfg.capexRevenueCeilingDays * Math.max(0, capexModeMult)) /
-        cfg.purchaseRoundingCents
+      (dailyRevenueCeilingCents *
+        cfg.capexRevenueCeilingDays *
+        Math.max(0, capexModeMult)) /
+        cfg.purchaseRoundingCents,
     ) * cfg.purchaseRoundingCents;
   return {
     dailyRevenueCeilingCents,
@@ -455,7 +480,7 @@ function defineBusModel(spec: BusModelPhysicalSpec): BusModelSpec {
       spec.capacity,
       spec.perSeatEfficiency,
       spec.fuelShare,
-      spec.capexModeMult
+      spec.capexModeMult,
     ),
   };
 }
@@ -465,10 +490,10 @@ const CAPEX = VEHICLE_ECONOMICS.capexModeMult;
 
 export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
   minibus: defineBusModel({
-    id: 'minibus',
-    mode: 'bus',
-    name: 'Микроавтобус',
-    shortName: 'Мини',
+    id: "minibus",
+    mode: "bus",
+    name: "Микроавтобус",
+    shortName: "Мини",
     capacity: 22,
     maxSpeedKmh: 52,
     lengthMeters: 7.4,
@@ -476,13 +501,13 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 1.24,
     fuelShare: FUEL.diesel,
     capexModeMult: CAPEX.bus,
-    description: 'Быстрый и недорогой шаттл для подвоза и узких улиц.',
+    description: "Быстрый и недорогой шаттл для подвоза и узких улиц.",
   }),
   diesel: defineBusModel({
-    id: 'diesel',
-    mode: 'bus',
-    name: 'Городской автобус',
-    shortName: 'Автобус',
+    id: "diesel",
+    mode: "bus",
+    name: "Городской автобус",
+    shortName: "Автобус",
     capacity: 55,
     maxSpeedKmh: 46,
     lengthMeters: 12.0,
@@ -490,13 +515,14 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 1.0,
     fuelShare: FUEL.diesel,
     capexModeMult: CAPEX.bus,
-    description: 'Универсальная рабочая лошадка для любых городских улиц без рельсов.',
+    description:
+      "Универсальная рабочая лошадка для любых городских улиц без рельсов.",
   }),
   articulated: defineBusModel({
-    id: 'articulated',
-    mode: 'bus',
-    name: 'Сочленённая гармошка',
-    shortName: 'Гармошка',
+    id: "articulated",
+    mode: "bus",
+    name: "Сочленённая гармошка",
+    shortName: "Гармошка",
     capacity: 95,
     maxSpeedKmh: 40,
     lengthMeters: 18.0,
@@ -504,13 +530,14 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 0.9,
     fuelShare: FUEL.diesel_artic,
     capexModeMult: CAPEX.bus,
-    description: 'Запуск на любой улице без вложений в рельсы, но стоит в пробках и дороже трамвая на место.',
+    description:
+      "Запуск на любой улице без вложений в рельсы, но стоит в пробках и дороже трамвая на место.",
   }),
   electric: defineBusModel({
-    id: 'electric',
-    mode: 'bus',
-    name: 'Электробус',
-    shortName: 'Электро',
+    id: "electric",
+    mode: "bus",
+    name: "Электробус",
+    shortName: "Электро",
     capacity: 68,
     maxSpeedKmh: 48,
     lengthMeters: 12.6,
@@ -518,13 +545,14 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 0.84,
     fuelShare: FUEL.electric,
     capexModeMult: CAPEX.electric,
-    description: 'Минимальный расход энергии на километр и тихий ход в центре без проводов.',
+    description:
+      "Минимальный расход энергии на километр и тихий ход в центре без проводов.",
   }),
   trolleybus: defineBusModel({
-    id: 'trolleybus',
-    mode: 'trolleybus',
-    name: 'Городской троллейбус',
-    shortName: 'Троллейбус',
+    id: "trolleybus",
+    mode: "trolleybus",
+    name: "Городской троллейбус",
+    shortName: "Троллейбус",
     capacity: 74,
     maxSpeedKmh: 45,
     lengthMeters: 12.2,
@@ -532,13 +560,14 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 0.8,
     fuelShare: FUEL.trolleybus,
     capexModeMult: CAPEX.trolleybus,
-    description: 'Экологичный электротранспорт: дешёвый пробег и повышенный комфорт пассажиров.',
+    description:
+      "Экологичный электротранспорт: дешёвый пробег и повышенный комфорт пассажиров.",
   }),
   trolleybus_artic: defineBusModel({
-    id: 'trolleybus_artic',
-    mode: 'trolleybus',
-    name: 'Троллейбус-гармошка',
-    shortName: 'Тб-18',
+    id: "trolleybus_artic",
+    mode: "trolleybus",
+    name: "Троллейбус-гармошка",
+    shortName: "Тб-18",
     capacity: 120,
     maxSpeedKmh: 42,
     lengthMeters: 18.2,
@@ -546,13 +575,14 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 0.74,
     fuelShare: FUEL.trolleybus,
     capexModeMult: CAPEX.trolleybus,
-    description: 'Вместительный сочленённый троллейбус с низким расходом энергии для проспектов.',
+    description:
+      "Вместительный сочленённый троллейбус с низким расходом энергии для проспектов.",
   }),
   tram_classic: defineBusModel({
-    id: 'tram_classic',
-    mode: 'tram',
-    name: 'Классический трамвай T3',
-    shortName: 'Трамвай T3',
+    id: "tram_classic",
+    mode: "tram",
+    name: "Классический трамвай T3",
+    shortName: "Трамвай T3",
     capacity: 150,
     maxSpeedKmh: 44,
     lengthMeters: 15.8,
@@ -560,13 +590,14 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 0.52,
     fuelShare: FUEL.tram,
     capexModeMult: CAPEX.tram,
-    description: '100% иммунитет к пробкам и низкий OPEX на место, но требует рельсы и трамвайные станции.',
+    description:
+      "100% иммунитет к пробкам и низкий OPEX на место, но требует рельсы и трамвайные станции.",
   }),
   tram_modern: defineBusModel({
-    id: 'tram_modern',
-    mode: 'tram',
-    name: 'Низкопольный трамвай 15T',
-    shortName: 'Трамвай 15T',
+    id: "tram_modern",
+    mode: "tram",
+    name: "Низкопольный трамвай 15T",
+    shortName: "Трамвай 15T",
     capacity: 215,
     maxSpeedKmh: 50,
     lengthMeters: 23.5,
@@ -574,7 +605,8 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     perSeatEfficiency: 0.46,
     fuelShare: FUEL.tram,
     capexModeMult: CAPEX.tram,
-    description: 'Трёхсекционный магистральный флагман: минимальная цена места и полная защита от пробок.',
+    description:
+      "Трёхсекционный магистральный флагман: минимальная цена места и полная защита от пробок.",
   }),
 };
 
@@ -591,34 +623,34 @@ export interface LoanOfferSpec {
 
 export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
   starter: {
-    id: 'starter',
-    name: 'Оборотный кредит',
+    id: "starter",
+    name: "Оборотный кредит",
     principalCents: 500_000,
     dailyInterestRate: 0.008,
     termDays: 20,
     minStars: 1,
     minOperatingSurplusCents: -999_999_999,
-    description: 'Быстрый старт на закупку транспорта и новых остановок.',
+    description: "Быстрый старт на закупку транспорта и новых остановок.",
   },
   expansion: {
-    id: 'expansion',
-    name: 'Кредит на расширение',
+    id: "expansion",
+    name: "Кредит на расширение",
     principalCents: 1_500_000,
     dailyInterestRate: 0.0065,
     termDays: 30,
     minStars: 2,
     minOperatingSurplusCents: 5_000,
-    description: 'Для открытия соседних районов и запуска трамвайных линий.',
+    description: "Для открытия соседних районов и запуска трамвайных линий.",
   },
   municipal: {
-    id: 'municipal',
-    name: 'Муниципальный заём',
+    id: "municipal",
+    name: "Муниципальный заём",
     principalCents: 3_500_000,
     dailyInterestRate: 0.0045,
     termDays: 45,
     minStars: 3,
     minOperatingSurplusCents: 25_000,
-    description: 'Низкая ставка для масштабной сети трамваев и электробусов.',
+    description: "Низкая ставка для масштабной сети трамваев и электробусов.",
   },
 };
 
@@ -651,7 +683,7 @@ export const ECONOMY_CONFIG = {
   startingCashCents:
     Math.round(
       (BUS_MODELS.diesel.purchaseCostCents * STARTING_CASH_BASE_BUS_MULTIPLE) /
-        STARTING_CASH_ROUNDING_CENTS
+        STARTING_CASH_ROUNDING_CENTS,
     ) * STARTING_CASH_ROUNDING_CENTS,
   /** Default single city ticket (€1.80) */
   defaultFareCents: 180,
@@ -689,17 +721,27 @@ export const ECONOMY_CONFIG = {
 
 export function getStartingCashCents(difficulty?: DifficultyId): number {
   const preset = getDifficultyPreset(difficulty);
-  return Math.round((ECONOMY_CONFIG.startingCashCents * preset.startingCashMult) / 100) * 100;
+  return (
+    Math.round(
+      (ECONOMY_CONFIG.startingCashCents * preset.startingCashMult) / 100,
+    ) * 100
+  );
 }
 
-export function scaleCapexCents(baseCents: number, difficulty?: DifficultyId): number {
+export function scaleCapexCents(
+  baseCents: number,
+  difficulty?: DifficultyId,
+): number {
   if (baseCents <= 0) return 0;
   const preset = getDifficultyPreset(difficulty);
   if (preset.capexMult === 1.0) return baseCents;
   return Math.round(baseCents * preset.capexMult);
 }
 
-export function scaleOpexCents(baseCents: number, difficulty?: DifficultyId): number {
+export function scaleOpexCents(
+  baseCents: number,
+  difficulty?: DifficultyId,
+): number {
   if (baseCents <= 0) return 0;
   const preset = getDifficultyPreset(difficulty);
   if (preset.opexMult === 1.0) return baseCents;
@@ -714,10 +756,16 @@ export function scaleOpexCents(baseCents: number, difficulty?: DifficultyId): nu
  *  - €3.50 => ~0.36 (36% ridership)
  *  - €5.00+ => <= 0.10 (almost nobody rides)
  */
-export function computeFareDemandFactor(fareCents: number, fareSensitivityMult = 1.0): number {
+export function computeFareDemandFactor(
+  fareCents: number,
+  fareSensitivityMult = 1.0,
+): number {
   const ratio = Math.max(0.2, fareCents / ECONOMY_CONFIG.defaultFareCents);
   if (ratio <= 1.0) {
     return Math.min(1.5, 1 + (1 - ratio) * 0.68);
   }
-  return Math.max(0.05, Math.exp(-1.12 * fareSensitivityMult * Math.pow(ratio - 1, 1.28)));
+  return Math.max(
+    0.05,
+    Math.exp(-1.12 * fareSensitivityMult * Math.pow(ratio - 1, 1.28)),
+  );
 }
