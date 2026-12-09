@@ -7,6 +7,11 @@ import type {
   RawRoadSegment,
   Vec2,
 } from '../../core/types/map';
+import {
+  freezeStaticSubtree,
+  refreshObjectMatrix,
+  type LabelsDetailMode,
+} from '../sceneUtils';
 
 interface IndexedBuilding {
   id: string;
@@ -43,9 +48,13 @@ interface PoiCluster {
 
 interface ClusterVisualEntry {
   sprite: THREE.Sprite;
-  stem: THREE.Mesh;
   iconSize: number;
   count: number;
+  isMajor: boolean;
+  x: number;
+  y: number;
+  roofY: number;
+  pinH: number;
 }
 
 interface IndividualPoiEntry {
@@ -62,8 +71,68 @@ interface IndividualPoiEntry {
   iconSize: number;
   detailW: number;
   detailH: number;
+  isMajor: boolean;
   showingDetail: boolean;
   stemVisible: boolean;
+}
+
+export interface PoiSharedResourcePool {
+  pinStemGeo: THREE.CylinderGeometry;
+  clusterStemGeo: THREE.CylinderGeometry;
+  instancedStemMat: THREE.MeshBasicMaterial;
+  getIconSpriteMaterial: (kind: PoiKind, count: number) => THREE.SpriteMaterial;
+  dispose: () => void;
+}
+
+export function createPoiSharedResourcePool(): PoiSharedResourcePool {
+  const pinStemGeo = new THREE.CylinderGeometry(0.22, 0.22, 1, 5);
+  const clusterStemGeo = new THREE.CylinderGeometry(0.3, 0.3, 1, 6);
+  const instancedStemMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.55,
+    depthWrite: false,
+  });
+
+  const texCache = new Map<string, THREE.CanvasTexture>();
+  const matCache = new Map<string, THREE.SpriteMaterial>();
+
+  const getIconSpriteMaterial = (kind: PoiKind, count: number): THREE.SpriteMaterial => {
+    const label = count <= 1 ? '1' : count > 99 ? '99+' : String(count);
+    const key = `${kind}_${label}`;
+    let mat = matCache.get(key);
+    if (!mat) {
+      let tex = texCache.get(key);
+      if (!tex) {
+        tex = createCategoryIconTexture(kind, count, 1);
+        texCache.set(key, tex);
+      }
+      mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      matCache.set(key, mat);
+    }
+    return mat;
+  };
+
+  return {
+    pinStemGeo,
+    clusterStemGeo,
+    instancedStemMat,
+    getIconSpriteMaterial,
+    dispose: () => {
+      pinStemGeo.dispose();
+      clusterStemGeo.dispose();
+      instancedStemMat.dispose();
+      for (const m of matCache.values()) m.dispose();
+      matCache.clear();
+      for (const t of texCache.values()) t.dispose();
+      texCache.clear();
+    },
+  };
 }
 
 export interface PoiLodFrameBudget {
@@ -1020,18 +1089,23 @@ function buildCategoryClusters(
  */
 export function buildTilePoiIconsGroup(
   tile: NormalizedTileData,
-  maxAnisotropy: number,
-  isMobile = false
+  _maxAnisotropy: number,
+  isMobile = false,
+  sharedPool?: PoiSharedResourcePool
 ): {
   group: THREE.Group;
   updateForCameraDistance: (
     dist: number,
     focusX?: number,
     focusZ?: number,
-    budget?: PoiLodFrameBudget
+    budget?: PoiLodFrameBudget,
+    detailMode?: LabelsDetailMode
   ) => void;
   dispose: () => void;
 } {
+  const ownsPool = !sharedPool;
+  const pool = sharedPool ?? createPoiSharedResourcePool();
+
   const group = new THREE.Group();
   group.name = `pois_${tile.tileKey}`;
 
@@ -1043,74 +1117,38 @@ export function buildTilePoiIconsGroup(
   farClusterGroup.name = `poi_far_clusters_${tile.tileKey}`;
   group.add(individualGroup, midClusterGroup, farClusterGroup);
 
-  const textures: THREE.Texture[] = [];
-  const materials: THREE.Material[] = [];
-
-  // Shared icon textures cached by (kind, countLabel) so cluster tiers reuse textures cleanly
-  const iconTexCache = new Map<string, THREE.CanvasTexture>();
-  const getIconTexture = (kind: PoiKind, count: number): THREE.CanvasTexture => {
-    const label = count <= 1 ? '1' : count > 99 ? '99+' : String(count);
-    const key = `${kind}_${label}`;
-    let tex = iconTexCache.get(key);
-    if (!tex) {
-      tex = createCategoryIconTexture(kind, count, maxAnisotropy);
-      textures.push(tex);
-      iconTexCache.set(key, tex);
-    }
-    return tex;
-  };
-
-  const sharedStemMatByKind = new Map<PoiKind, THREE.MeshBasicMaterial>();
-  const sharedIconSpriteMatByKind = new Map<PoiKind, THREE.SpriteMaterial>();
-  for (const kind of Object.keys(POI_STYLE) as PoiKind[]) {
-    const iconTex = getIconTexture(kind, 1);
-    const iconSpMat = new THREE.SpriteMaterial({
-      map: iconTex,
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-    });
-    materials.push(iconSpMat);
-    sharedIconSpriteMatByKind.set(kind, iconSpMat);
-
-    const sm = new THREE.MeshBasicMaterial({
-      color: POI_STYLE[kind].stemHex,
-      transparent: true,
-      opacity: 0.55,
-      depthWrite: false,
-    });
-    materials.push(sm);
-    sharedStemMatByKind.set(kind, sm);
-  }
-
-  // Unit-height pin geometry scaled per building roof height
-  const pinStemGeo = new THREE.CylinderGeometry(0.22, 0.22, 1, 5);
-  const clusterStemGeo = new THREE.CylinderGeometry(0.3, 0.3, 1, 6);
-
   // Build shared road-clearance spatial index and anchor ALL valid named POIs strictly onto building roofs
   const isOnRoad = buildRoadClearanceTester(tile.roads);
   const anchoredPois = prepareAnchoredBuildingPois(tile.pois, tile.buildings, isOnRoad);
 
-  // Helper to instantiate a cluster tier group
+  const tmpMatrix = new THREE.Matrix4();
+  const tmpPos = new THREE.Vector3();
+  const tmpQuat = new THREE.Quaternion();
+  const tmpScale = new THREE.Vector3();
+  const zeroScale = new THREE.Vector3(0, 0, 0);
+  const tmpColor = new THREE.Color();
+
+  // Helper to instantiate a cluster tier group with ONE InstancedMesh for all cluster stems
   const populateClusterGroup = (
     targetGroup: THREE.Group,
     clusters: PoiCluster[],
     pinH: number,
     baseSingleSize: number,
     baseGroupSize: number
-  ): ClusterVisualEntry[] => {
+  ): { entries: ClusterVisualEntry[]; stemMesh: THREE.InstancedMesh | null } => {
     const entries: ClusterVisualEntry[] = [];
-    for (const c of clusters) {
-      const tex = getIconTexture(c.kind, c.count);
-      const stemMat = sharedStemMatByKind.get(c.kind) ?? sharedStemMatByKind.get('generic')!;
+    const stemMesh =
+      clusters.length > 0
+        ? new THREE.InstancedMesh(pool.clusterStemGeo, pool.instancedStemMat, clusters.length)
+        : null;
+    if (stemMesh) {
+      stemMesh.frustumCulled = false;
+      targetGroup.add(stemMesh);
+    }
 
-      const spMat = new THREE.SpriteMaterial({
-        map: tex,
-        transparent: true,
-        depthTest: false,
-        depthWrite: false,
-      });
-      materials.push(spMat);
+    for (let i = 0; i < clusters.length; i++) {
+      const c = clusters[i];
+      const spMat = pool.getIconSpriteMaterial(c.kind, c.count);
 
       const isMajor =
         c.kind === 'station' ||
@@ -1126,64 +1164,70 @@ export function buildTilePoiIconsGroup(
       sprite.renderOrder = c.count > 1 ? 21 : isMajor ? 20 : 19;
       targetGroup.add(sprite);
 
-      const stem = new THREE.Mesh(clusterStemGeo, stemMat);
-      stem.scale.set(1, pinH, 1);
-      stem.position.set(c.x, c.roofY + pinH * 0.5, c.y);
-      stem.updateMatrix();
-      stem.matrixAutoUpdate = false;
-      targetGroup.add(stem);
+      if (stemMesh) {
+        tmpPos.set(c.x, c.roofY + pinH * 0.5, c.y);
+        tmpScale.set(1, pinH, 1);
+        tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+        stemMesh.setMatrixAt(i, tmpMatrix);
+        tmpColor.setHex((POI_STYLE[c.kind] ?? POI_STYLE.generic).stemHex);
+        stemMesh.setColorAt(i, tmpColor);
+      }
 
       entries.push({
         sprite,
-        stem,
         iconSize,
         count: c.count,
+        isMajor,
+        x: c.x,
+        y: c.y,
+        roofY: c.roofY,
+        pinH,
       });
     }
-    return entries;
+
+    if (stemMesh) {
+      stemMesh.instanceMatrix.needsUpdate = true;
+      if (stemMesh.instanceColor) stemMesh.instanceColor.needsUpdate = true;
+    }
+
+    return { entries, stemMesh };
   };
 
   // Tier 1: Mid-zoom block clusters (radius 52m, all categories preserved!)
   const midClusters = buildCategoryClusters(anchoredPois, 52, 16, isOnRoad);
-  const midClusterEntries = populateClusterGroup(midClusterGroup, midClusters, 10.5, 10.5, 13.5);
+  const { entries: midClusterEntries, stemMesh: midStemMesh } = populateClusterGroup(
+    midClusterGroup,
+    midClusters,
+    10.5,
+    10.5,
+    13.5
+  );
 
   // Tier 2: Far-zoom district clusters (radius 128m, all categories preserved!)
   const farClusters = buildCategoryClusters(anchoredPois, 128, 26, isOnRoad);
-  const farClusterEntries = populateClusterGroup(farClusterGroup, farClusters, 14.0, 12.5, 16.5);
+  const { entries: farClusterEntries, stemMesh: farStemMesh } = populateClusterGroup(
+    farClusterGroup,
+    farClusters,
+    14.0,
+    12.5,
+    16.5
+  );
 
   // Tier 0: Individual per-building POIs (shared SpriteMaterials + single InstancedMesh for all stems)
   const individualEntries: IndividualPoiEntry[] = [];
-  const instancedStemMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    opacity: 0.55,
-    depthWrite: false,
-  });
-  materials.push(instancedStemMat);
-
   const individualStemMesh =
     anchoredPois.length > 0
-      ? new THREE.InstancedMesh(pinStemGeo, instancedStemMat, anchoredPois.length)
+      ? new THREE.InstancedMesh(pool.pinStemGeo, pool.instancedStemMat, anchoredPois.length)
       : null;
   if (individualStemMesh) {
     individualStemMesh.frustumCulled = false;
-    individualStemMesh.updateMatrix();
-    individualStemMesh.matrixAutoUpdate = false;
     individualGroup.add(individualStemMesh);
   }
-
-  const tmpMatrix = new THREE.Matrix4();
-  const tmpPos = new THREE.Vector3();
-  const tmpQuat = new THREE.Quaternion();
-  const tmpScale = new THREE.Vector3();
-  const zeroScale = new THREE.Vector3(0, 0, 0);
-  const tmpColor = new THREE.Color();
 
   for (let i = 0; i < anchoredPois.length; i++) {
     const item = anchoredPois[i];
     const { poi, x, y, roofY } = item;
-    const iconMat =
-      sharedIconSpriteMatByKind.get(poi.kind) ?? sharedIconSpriteMatByKind.get('generic')!;
+    const iconMat = pool.getIconSpriteMaterial(poi.kind, 1);
 
     const isMajor =
       poi.kind === 'station' ||
@@ -1226,6 +1270,7 @@ export function buildTilePoiIconsGroup(
       iconSize,
       detailW,
       detailH,
+      isMajor,
       showingDetail: false,
       stemVisible: true,
     });
@@ -1238,7 +1283,9 @@ export function buildTilePoiIconsGroup(
     }
   }
 
-  // Tile center for quick tile-level distance culling in close individual mode
+  // Freeze entire POI subtree so Three.js never traverses hundreds of static sprites each frame
+  freezeStaticSubtree(group);
+
   const tileCenterX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const tileCenterY = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
 
@@ -1248,7 +1295,30 @@ export function buildTilePoiIconsGroup(
   let lastDist = -1;
   let lastFocusX = Number.NaN;
   let lastFocusZ = Number.NaN;
+  let lastDetailMode: LabelsDetailMode | null = null;
+  let lastClusterStemMajorMode: boolean | null = null;
   let hasPendingDetails = false;
+
+  const syncClusterStemsForDetail = (
+    entries: ClusterVisualEntry[],
+    stemMesh: THREE.InstancedMesh | null,
+    majorOnly: boolean
+  ) => {
+    if (!stemMesh) return;
+    for (let i = 0; i < entries.length; i++) {
+      const c = entries[i];
+      if (!majorOnly || c.isMajor) {
+        tmpPos.set(c.x, c.roofY + c.pinH * 0.5, c.y);
+        tmpScale.set(1, c.pinH, 1);
+        tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+      } else {
+        tmpPos.set(c.x, c.roofY, c.y);
+        tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+      }
+      stemMesh.setMatrixAt(i, tmpMatrix);
+    }
+    stemMesh.instanceMatrix.needsUpdate = true;
+  };
 
   const evictDetailTexture = (e: IndividualPoiEntry) => {
     if (!e.detailTex) return;
@@ -1277,8 +1347,27 @@ export function buildTilePoiIconsGroup(
     dist: number,
     focusX = 0,
     focusZ = 0,
-    budget?: PoiLodFrameBudget
+    budget?: PoiLodFrameBudget,
+    detailMode: LabelsDetailMode = 'all'
   ) => {
+    if (detailMode === 'hidden') {
+      if (lastDetailMode !== 'hidden') {
+        lastDetailMode = 'hidden';
+        group.visible = false;
+        hasPendingDetails = false;
+        evictAllDetailTextures();
+      }
+      return;
+    }
+
+    const majorOnly = detailMode === 'major';
+    const detailChanged = detailMode !== lastDetailMode;
+    if (lastClusterStemMajorMode !== majorOnly) {
+      lastClusterStemMajorMode = majorOnly;
+      syncClusterStemsForDetail(midClusterEntries, midStemMesh, majorOnly);
+      syncClusterStemsForDetail(farClusterEntries, farStemMesh, majorOnly);
+    }
+
     // Hysteresis around tier thresholds prevents thrashing & texture rebuilds on small wheel notches
     let tier: 0 | 1 | 2 = currentTier;
     if (currentTier === 0) {
@@ -1294,15 +1383,18 @@ export function buildTilePoiIconsGroup(
 
     const tierChanged = tier !== currentTier;
     const cameraBarelyMoved =
+      !detailChanged &&
       !tierChanged &&
-      Math.abs(dist - lastDist) < 0.25 &&
-      Math.abs(focusX - lastFocusX) < 0.5 &&
-      Math.abs(focusZ - lastFocusZ) < 0.5;
+      Math.abs(dist - lastDist) < 1.0 &&
+      Math.abs(focusX - lastFocusX) < 1.5 &&
+      Math.abs(focusZ - lastFocusZ) < 1.5;
 
     if (cameraBarelyMoved && !(tier === 0 && hasPendingDetails)) {
       return;
     }
 
+    group.visible = true;
+    lastDetailMode = detailMode;
     currentTier = tier;
     lastDist = dist;
     lastFocusX = focusX;
@@ -1315,32 +1407,34 @@ export function buildTilePoiIconsGroup(
     if (tier === 2) {
       hasPendingDetails = false;
       evictAllDetailTextures();
-      // Far-zoom district clusters: ALL categories stay visible at every zoom distance!
       const iconScale = THREE.MathUtils.clamp(dist / 420, 1.05, 2.55);
-      const showStems = dist < 960;
+      if (farStemMesh) farStemMesh.visible = dist < 960;
       for (const c of farClusterEntries) {
-        c.sprite.visible = true;
-        c.stem.visible = showStems;
+        const vis = !majorOnly || c.isMajor;
+        c.sprite.visible = vis;
+        if (!vis) continue;
         const sizeBoost = c.count >= 8 ? 1.12 : 1.0;
         const s = c.iconSize * iconScale * sizeBoost;
         c.sprite.scale.set(s, s, 1);
+        refreshObjectMatrix(c.sprite);
       }
       return;
     }
 
     if (tier === 1) {
       hasPendingDetails = false;
-      // Keep cached detail textures briefly while hovering just above Tier 0; evict once zoomed further out
       if (dist > 380) {
         evictAllDetailTextures();
       }
-      // Mid-zoom block clusters: ALL categories grouped cleanly into ×N badges!
       const iconScale = THREE.MathUtils.clamp(dist / 310, 0.88, 1.58);
+      if (midStemMesh) midStemMesh.visible = true;
       for (const c of midClusterEntries) {
-        c.sprite.visible = true;
-        c.stem.visible = true;
+        const vis = !majorOnly || c.isMajor;
+        c.sprite.visible = vis;
+        if (!vis) continue;
         const s = c.iconSize * iconScale;
         c.sprite.scale.set(s, s, 1);
+        refreshObjectMatrix(c.sprite);
       }
       return;
     }
@@ -1375,7 +1469,7 @@ export function buildTilePoiIconsGroup(
       const dx = e.x - focusX;
       const dy = e.y - focusZ;
       const dfSq = dx * dx + dy * dy;
-      const visible = dfSq <= maxIconRadiusSq;
+      const visible = (!majorOnly || e.isMajor) && dfSq <= maxIconRadiusSq;
       e.sprite.visible = visible;
 
       if (e.stemVisible !== visible) {
@@ -1411,7 +1505,6 @@ export function buildTilePoiIconsGroup(
       individualStemMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Prioritize the closest POIs to the current camera focus so panning smoothly swaps labels in
     inDetailRange.sort((a, b) => a.dfSq - b.dfSq);
     const desiredCount = Math.min(MAX_ACTIVE_DETAIL_PER_TILE, inDetailRange.length);
     const desiredSet = new Set<IndividualPoiEntry>();
@@ -1425,7 +1518,6 @@ export function buildTilePoiIconsGroup(
       }
     }
 
-    // Evict farthest non-desired active detail textures to free slots for closer POIs in view
     if (missingDesired.length > 0 && activeDetailCount + missingDesired.length > MAX_ACTIVE_DETAIL_PER_TILE) {
       const evictCandidates = activeEntries
         .filter((item) => !desiredSet.has(item.e))
@@ -1436,13 +1528,13 @@ export function buildTilePoiIconsGroup(
         if (activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) break;
         if (evictIdx >= evictCandidates.length) break;
         const farthest = evictCandidates[evictIdx];
-        // Small hysteresis margin (10m) avoids boundary flickering while panning
         if (
           farthest.dfSq > detailRadiusSq ||
           Math.sqrt(farthest.dfSq) > Math.sqrt(wanted.dfSq) + 10
         ) {
           evictDetailTexture(farthest.e);
           farthest.e.sprite.scale.set(farthest.e.iconSize * iconScale, farthest.e.iconSize * iconScale, 1);
+          refreshObjectMatrix(farthest.e.sprite);
           evictIdx += 1;
         } else {
           break;
@@ -1450,8 +1542,6 @@ export function buildTilePoiIconsGroup(
       }
     }
 
-    // Create missing detail label textures under a strict global per-frame count + time budget
-    // so zooming into dense areas never freezes the main thread.
     let remainingMissing = missingDesired.length;
     if (remainingMissing > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) {
       const frameBudget: PoiLodFrameBudget = budget ?? {
@@ -1484,7 +1574,6 @@ export function buildTilePoiIconsGroup(
 
     hasPendingDetails = remainingMissing > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE;
 
-    // Apply active textures, render orders, and distance-compensated scales for all visible POIs
     for (const e of individualEntries) {
       if (!e.sprite.visible) continue;
       const useDetail = e.detailTex !== null && e.detailMat !== null && desiredSet.has(e);
@@ -1499,6 +1588,7 @@ export function buildTilePoiIconsGroup(
       } else {
         e.sprite.scale.set(e.iconSize * iconScale, e.iconSize * iconScale, 1);
       }
+      refreshObjectMatrix(e.sprite);
     }
   };
 
@@ -1508,10 +1598,11 @@ export function buildTilePoiIconsGroup(
     dispose: () => {
       evictAllDetailTextures();
       individualStemMesh?.dispose();
-      clusterStemGeo.dispose();
-      pinStemGeo.dispose();
-      for (const m of materials) m.dispose();
-      for (const t of textures) t.dispose();
+      midStemMesh?.dispose();
+      farStemMesh?.dispose();
+      if (ownsPool) {
+        pool.dispose();
+      }
     },
   };
 }

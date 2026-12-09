@@ -27,6 +27,7 @@ import {
   Route,
   Save,
   Search,
+  Settings,
   ShoppingBag,
   Smile,
   Star,
@@ -101,6 +102,7 @@ interface GameHUDProps {
   muted: boolean;
   toggleMute: () => void;
   toasts: ToastNotice[];
+  onOpenSettings: () => void;
   onOpenArchitecture: () => void;
   onOpenTutorial: () => void;
   actions: {
@@ -227,6 +229,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   muted,
   toggleMute,
   toasts,
+  onOpenSettings,
   onOpenArchitecture,
   onOpenTutorial,
   actions,
@@ -662,6 +665,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       <span className="text-[10px] font-mono text-slate-500 border border-slate-700/80 rounded px-1">
                         /
                       </span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenSettings();
+                      }}
+                      className="w-full flex items-center gap-2 px-3.5 py-2 text-left text-slate-200 hover:bg-slate-800/80 cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-sky-400" />
+                      Настройки и графика
                     </button>
 
                     <button

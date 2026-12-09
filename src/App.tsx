@@ -7,6 +7,8 @@ import { ArchitectureModal } from './ui/components/ArchitectureModal';
 import { TutorialModal } from './ui/components/TutorialModal';
 import { LineAnalyticsModal } from './ui/components/LineAnalyticsModal';
 import { StopAnalyticsModal } from './ui/components/StopAnalyticsModal';
+import { SettingsModal } from './ui/components/SettingsModal';
+import { DevToolsProfiler } from './ui/components/DevToolsProfiler';
 
 const TUTORIAL_SEEN_KEY = 'metrolink_tutorial_seen_v1';
 
@@ -14,6 +16,7 @@ export default function App() {
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const [archOpen, setArchOpen] = useState(false);
   const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const {
     phase,
@@ -51,6 +54,12 @@ export default function App() {
     hoverHint,
     muted,
     toggleMute,
+    settings,
+    updateSettings,
+    resetSettings,
+    getProfilerTelemetry,
+    resetProfilerMinMax,
+    forceRebuildOverlay,
     toasts,
     hasSavedGame,
     startNewCity,
@@ -91,6 +100,7 @@ export default function App() {
           }
           onContinueSave={() => void loadFromLocalStorage()}
           onImportSave={(file) => void actions.importSaveFile(file)}
+          onOpenSettings={() => setSettingsOpen(true)}
           onOpenArchitecture={() => setArchOpen(true)}
         />
       )}
@@ -134,13 +144,37 @@ export default function App() {
           toggleDebugGraph={toggleDebugGraph}
           debugProbe={debugProbe}
           clearDebugProbe={clearDebugProbe}
-          hoverHint={hoverHint}
+          hoverHint={settings.hoverHintsEnabled ? hoverHint : null}
           muted={muted}
           toggleMute={toggleMute}
           toasts={toasts}
+          onOpenSettings={() => setSettingsOpen(true)}
           onOpenArchitecture={() => setArchOpen(true)}
           onOpenTutorial={() => setTutorialOpen(true)}
           actions={actions}
+        />
+      )}
+
+      {phase === 'playing' && (
+        <DevToolsProfiler
+          open={settings.devToolsOpen}
+          fpsBadgeEnabled={settings.fpsOverlayEnabled}
+          fpsMetrics={settings.fpsMetrics}
+          fpsBadgePos={settings.fpsBadgePos}
+          onChangeFpsMetrics={(fpsMetrics) =>
+            updateSettings((prev) => ({ ...prev, fpsMetrics }))
+          }
+          onChangeFpsBadgePos={(fpsBadgePos) =>
+            updateSettings((prev) => ({ ...prev, fpsBadgePos }))
+          }
+          onCloseDevTools={() =>
+            updateSettings((prev) => ({ ...prev, devToolsOpen: false }))
+          }
+          getTelemetry={getProfilerTelemetry}
+          onResetMinMax={resetProfilerMinMax}
+          debugGraphVisible={debugGraphVisible}
+          onToggleDebugGraph={toggleDebugGraph}
+          onRebuildOverlay={forceRebuildOverlay}
         />
       )}
 
@@ -245,6 +279,13 @@ export default function App() {
         }}
       />
 
+      <SettingsModal
+        open={settingsOpen}
+        settings={settings}
+        onChange={updateSettings}
+        onResetDefaults={resetSettings}
+        onClose={() => setSettingsOpen(false)}
+      />
       <TutorialModal open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
       <ArchitectureModal open={archOpen} onClose={() => setArchOpen(false)} />
     </div>

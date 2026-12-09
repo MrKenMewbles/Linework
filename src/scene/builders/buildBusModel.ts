@@ -1,50 +1,64 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BusModelId } from '../../core/commands';
 import type { SceneMaterialLibrary } from '../materials';
 
+interface BakedMeshPart {
+  geometry: THREE.BufferGeometry;
+  material: THREE.Material | 'livery';
+  castShadow: boolean;
+  receiveShadow: boolean;
+  renderOrder: number;
+}
+
+interface BusModelTemplate {
+  parts: BakedMeshPart[];
+}
+
 /**
- * Shared procedural vehicle geometry pool so dozens of buses/trolleybuses/trams reuse GPU buffers.
+ * Shared procedural vehicle geometry & livery material pool.
+ * Bakes each of the 8 vehicle models once into material-grouped merged BufferGeometries
+ * (~7-10 meshes per vehicle instead of 20-45), drastically cutting draw calls and matrix updates.
  */
 export interface BusGeometryPool {
   wheelGeo: THREE.CylinderGeometry;
   rimGeo: THREE.CylinderGeometry;
   shadowGeo: THREE.PlaneGeometry;
   beamGeo: THREE.PlaneGeometry;
+  getTemplate: (modelId: BusModelId, materials: SceneMaterialLibrary) => BusModelTemplate;
+  getLiveryMaterial: (hex: string) => THREE.MeshStandardMaterial;
   dispose: () => void;
 }
 
-export function createBusGeometryPool(): BusGeometryPool {
-  const wheelGeo = new THREE.CylinderGeometry(1.0, 1.0, 0.72, 16);
-  wheelGeo.rotateX(Math.PI / 2);
+const LIVERY_SENTINEL = new THREE.MeshBasicMaterial();
 
-  const rimGeo = new THREE.CylinderGeometry(0.54, 0.54, 0.76, 12);
-  rimGeo.rotateX(Math.PI / 2);
-
-  const shadowGeo = new THREE.PlaneGeometry(1, 1);
-  shadowGeo.rotateX(-Math.PI / 2);
-
-  const beamGeo = new THREE.PlaneGeometry(9.5, 6.2);
-  beamGeo.rotateX(-Math.PI / 2);
-
-  return {
-    wheelGeo,
-    rimGeo,
-    shadowGeo,
-    beamGeo,
-    dispose: () => {
-      wheelGeo.dispose();
-      rimGeo.dispose();
-      shadowGeo.dispose();
-      beamGeo.dispose();
-    },
-  };
+function normalizeForMerge(
+  src: THREE.BufferGeometry,
+  matrixWorld: THREE.Matrix4
+): THREE.BufferGeometry {
+  const g = src.index ? src.toNonIndexed() : src.clone();
+  g.applyMatrix4(matrixWorld);
+  if (!g.getAttribute('normal')) {
+    g.computeVertexNormals();
+  }
+  const posAttr = g.getAttribute('position');
+  if (!g.getAttribute('uv')) {
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(posAttr.count * 2), 2));
+  }
+  // Keep only the standard attributes so mergeGeometries never fails on mismatched extra attributes
+  for (const attrName of Object.keys(g.attributes)) {
+    if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+      g.deleteAttribute(attrName);
+    }
+  }
+  return g;
 }
 
 function addWheelPair(
   parent: THREE.Group,
   xPos: number,
   halfTrackZ: number,
-  pool: BusGeometryPool,
+  pool: Pick<BusGeometryPool, 'wheelGeo' | 'rimGeo'>,
   materials: SceneMaterialLibrary,
   scale = 1
 ): void {
@@ -176,9 +190,9 @@ function buildBusSection(
   length: number,
   width: number,
   height: number,
-  liveryMat: THREE.MeshStandardMaterial,
+  liveryMat: THREE.Material,
   materials: SceneMaterialLibrary,
-  pool: BusGeometryPool,
+  pool: Pick<BusGeometryPool, 'beamGeo'>,
   options: {
     isFront: boolean;
     isRear: boolean;
@@ -389,6 +403,333 @@ function buildBusSection(
   return section;
 }
 
+function bakeBusTemplate(
+  modelId: BusModelId,
+  materials: SceneMaterialLibrary,
+  pool: Pick<BusGeometryPool, 'wheelGeo' | 'rimGeo' | 'shadowGeo' | 'beamGeo'>
+): BusModelTemplate {
+  const tempRoot = new THREE.Group();
+  const width = modelId === 'minibus' ? 3.85 : modelId.startsWith('tram') ? 4.35 : 4.65;
+  const height = modelId === 'minibus' ? 3.9 : 4.65;
+
+  if (modelId === 'minibus') {
+    const main = buildBusSection(10.2, width, height, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: true,
+      noseRake: 1.35,
+      hasHvac: true,
+      hvacOffsetX: -1.6,
+    });
+    tempRoot.add(main);
+    addWheelPair(tempRoot, 3.0, width * 0.48, pool, materials, 0.84);
+    addWheelPair(tempRoot, -3.1, width * 0.48, pool, materials, 0.84);
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(13.2, 1, 6.0);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  } else if (modelId === 'articulated' || modelId === 'trolleybus_artic') {
+    const isTrolley = modelId === 'trolleybus_artic';
+    const frontSec = buildBusSection(12.2, width, height, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: false,
+      noseRake: 1.25,
+      hasHvac: true,
+      hvacOffsetX: -1.4,
+      isElectric: isTrolley,
+    });
+    frontSec.position.x = 6.4;
+    tempRoot.add(frontSec);
+
+    for (let r = -1; r <= 1; r++) {
+      const rib = new THREE.Mesh(
+        new THREE.BoxGeometry(0.58, height * 0.9, width - 0.36 - Math.abs(r) * 0.08),
+        materials.busBellows
+      );
+      rib.position.set(-0.55 + r * 0.68, 0.9 + (height * 0.9) / 2, 0);
+      rib.castShadow = true;
+      tempRoot.add(rib);
+    }
+
+    const rearSec = buildBusSection(9.8, width, height, LIVERY_SENTINEL, materials, pool, {
+      isFront: false,
+      isRear: true,
+      hasHvac: !isTrolley,
+      hvacOffsetX: -1.2,
+    });
+    rearSec.position.x = -6.3;
+    tempRoot.add(rearSec);
+
+    if (isTrolley) {
+      addTrolleyPoles(tempRoot, -5.8, 0.85 + height + 0.24, materials);
+    }
+
+    addWheelPair(tempRoot, 9.6, width * 0.48, pool, materials);
+    addWheelPair(tempRoot, 2.2, width * 0.48, pool, materials);
+    addWheelPair(tempRoot, -7.8, width * 0.48, pool, materials);
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(27.5, 1, 7.6);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  } else if (modelId === 'trolleybus') {
+    const main = buildBusSection(15.6, width, height, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: true,
+      noseRake: 1.35,
+      hasHvac: true,
+      hvacOffsetX: 1.8,
+      isElectric: true,
+    });
+    tempRoot.add(main);
+    addTrolleyPoles(tempRoot, -3.2, 0.85 + height + 0.24, materials);
+
+    addWheelPair(tempRoot, 4.8, width * 0.48, pool, materials);
+    addWheelPair(tempRoot, -4.8, width * 0.48, pool, materials);
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(19.0, 1, 7.4);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  } else if (modelId === 'tram_classic') {
+    const main = buildBusSection(18.2, width, height + 0.1, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: true,
+      noseRake: 1.15,
+      hasHvac: false,
+      isTram: true,
+    });
+    tempRoot.add(main);
+    addTramPantograph(tempRoot, 2.4, 0.85 + height + 0.34, materials);
+
+    for (const bx of [5.4, -5.4]) {
+      const bogie = new THREE.Mesh(
+        new THREE.BoxGeometry(3.8, 1.15, width * 0.86),
+        materials.busTrim
+      );
+      bogie.position.set(bx, 0.62, 0);
+      tempRoot.add(bogie);
+    }
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(21.5, 1, 6.8);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  } else if (modelId === 'tram_modern') {
+    const frontSec = buildBusSection(9.6, width, height + 0.15, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: false,
+      noseRake: 1.8,
+      hasHvac: true,
+      hvacOffsetX: -1.1,
+      isElectric: true,
+      isTram: true,
+    });
+    frontSec.position.x = 10.6;
+    tempRoot.add(frontSec);
+
+    const midSec = buildBusSection(8.4, width, height + 0.15, LIVERY_SENTINEL, materials, pool, {
+      isFront: false,
+      isRear: false,
+      hasHvac: false,
+      isTram: true,
+    });
+    midSec.position.x = 0;
+    tempRoot.add(midSec);
+
+    const rearSec = buildBusSection(9.4, width, height + 0.15, LIVERY_SENTINEL, materials, pool, {
+      isFront: false,
+      isRear: true,
+      hasHvac: true,
+      hvacOffsetX: 0.8,
+      isElectric: true,
+      isTram: true,
+    });
+    rearSec.position.x = -10.5;
+    tempRoot.add(rearSec);
+
+    for (const gx of [5.0, -5.0]) {
+      const joint = new THREE.Mesh(
+        new THREE.BoxGeometry(1.5, height * 0.92, width - 0.35),
+        materials.busBellows
+      );
+      joint.position.set(gx, 0.9 + (height * 0.92) / 2, 0);
+      tempRoot.add(joint);
+    }
+
+    addTramPantograph(tempRoot, 0.2, 0.85 + height + 0.38, materials);
+
+    for (const bx of [11.2, 0, -11.2]) {
+      const bogie = new THREE.Mesh(
+        new THREE.BoxGeometry(3.4, 1.05, width * 0.84),
+        materials.busTrim
+      );
+      bogie.position.set(bx, 0.58, 0);
+      tempRoot.add(bogie);
+    }
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(32.0, 1, 6.8);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  } else if (modelId === 'electric') {
+    const main = buildBusSection(16.4, width + 0.1, height + 0.15, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: true,
+      noseRake: 1.75,
+      hasHvac: true,
+      hvacOffsetX: -1.8,
+      isElectric: true,
+    });
+    tempRoot.add(main);
+
+    addWheelPair(tempRoot, 5.1, width * 0.49, pool, materials);
+    addWheelPair(tempRoot, -5.0, width * 0.49, pool, materials);
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(19.8, 1, 7.5);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  } else {
+    const main = buildBusSection(15.2, width, height, LIVERY_SENTINEL, materials, pool, {
+      isFront: true,
+      isRear: true,
+      noseRake: 1.25,
+      hasHvac: true,
+      hvacOffsetX: -2.4,
+    });
+    tempRoot.add(main);
+
+    addWheelPair(tempRoot, 4.6, width * 0.48, pool, materials);
+    addWheelPair(tempRoot, -4.6, width * 0.48, pool, materials);
+
+    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
+    shadow.scale.set(18.5, 1, 7.4);
+    shadow.position.y = 0.08;
+    tempRoot.add(shadow);
+  }
+
+  tempRoot.updateMatrixWorld(true);
+
+  const buckets = new Map<
+    string,
+    {
+      material: THREE.Material | 'livery';
+      castShadow: boolean;
+      receiveShadow: boolean;
+      renderOrder: number;
+      geos: THREE.BufferGeometry[];
+    }
+  >();
+  const rawGeosToDispose = new Set<THREE.BufferGeometry>();
+
+  tempRoot.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const mat = obj.material as THREE.Material;
+    const isLivery = mat === LIVERY_SENTINEL;
+    const key = `${isLivery ? 'livery' : mat.uuid}_${obj.castShadow ? 1 : 0}_${obj.receiveShadow ? 1 : 0}_${obj.renderOrder}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        material: isLivery ? 'livery' : mat,
+        castShadow: obj.castShadow,
+        receiveShadow: obj.receiveShadow,
+        renderOrder: obj.renderOrder,
+        geos: [],
+      };
+      buckets.set(key, bucket);
+    }
+    bucket.geos.push(normalizeForMerge(obj.geometry, obj.matrixWorld));
+
+    if (
+      obj.geometry !== pool.wheelGeo &&
+      obj.geometry !== pool.rimGeo &&
+      obj.geometry !== pool.shadowGeo &&
+      obj.geometry !== pool.beamGeo
+    ) {
+      rawGeosToDispose.add(obj.geometry);
+    }
+  });
+
+  for (const g of rawGeosToDispose) g.dispose();
+
+  const parts: BakedMeshPart[] = [];
+  for (const bucket of buckets.values()) {
+    const merged = mergeGeometries(bucket.geos, false);
+    for (const g of bucket.geos) g.dispose();
+    if (merged) {
+      merged.computeBoundingSphere();
+      parts.push({
+        geometry: merged,
+        material: bucket.material,
+        castShadow: bucket.castShadow,
+        receiveShadow: bucket.receiveShadow,
+        renderOrder: bucket.renderOrder,
+      });
+    }
+  }
+
+  return { parts };
+}
+
+export function createBusGeometryPool(): BusGeometryPool {
+  const wheelGeo = new THREE.CylinderGeometry(1.0, 1.0, 0.72, 16);
+  wheelGeo.rotateX(Math.PI / 2);
+
+  const rimGeo = new THREE.CylinderGeometry(0.54, 0.54, 0.76, 12);
+  rimGeo.rotateX(Math.PI / 2);
+
+  const shadowGeo = new THREE.PlaneGeometry(1, 1);
+  shadowGeo.rotateX(-Math.PI / 2);
+
+  const beamGeo = new THREE.PlaneGeometry(9.5, 6.2);
+  beamGeo.rotateX(-Math.PI / 2);
+
+  const templates = new Map<BusModelId, BusModelTemplate>();
+  const liveryMaterials = new Map<string, THREE.MeshStandardMaterial>();
+  const basePool = { wheelGeo, rimGeo, shadowGeo, beamGeo };
+
+  return {
+    wheelGeo,
+    rimGeo,
+    shadowGeo,
+    beamGeo,
+    getTemplate: (modelId: BusModelId, materials: SceneMaterialLibrary): BusModelTemplate => {
+      let tpl = templates.get(modelId);
+      if (!tpl) {
+        tpl = bakeBusTemplate(modelId, materials, basePool);
+        templates.set(modelId, tpl);
+      }
+      return tpl;
+    },
+    getLiveryMaterial: (hex: string): THREE.MeshStandardMaterial => {
+      const key = hex.toLowerCase();
+      let mat = liveryMaterials.get(key);
+      if (!mat) {
+        mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(hex),
+          roughness: 0.34,
+          metalness: 0.24,
+        });
+        liveryMaterials.set(key, mat);
+      }
+      return mat;
+    },
+    dispose: () => {
+      wheelGeo.dispose();
+      rimGeo.dispose();
+      shadowGeo.dispose();
+      beamGeo.dispose();
+      for (const tpl of templates.values()) {
+        for (const p of tpl.parts) p.geometry.dispose();
+      }
+      templates.clear();
+      for (const m of liveryMaterials.values()) m.dispose();
+      liveryMaterials.clear();
+    },
+  };
+}
+
 function createVehicleBadgeSprite(
   lineCode: string,
   lineColorHex: string,
@@ -500,7 +841,7 @@ function createVehicleBadgeSprite(
 }
 
 /**
- * Builds sculpted 3D models for all 8 fleet vehicles (buses, trolleybuses, classic & modern trams)
+ * Builds sculpted 3D models for all 8 fleet vehicles from baked shared-buffer templates
  * plus a camera-zoom-scaled floating route + live passenger load badge sprite.
  */
 export function buildBusModel(
@@ -520,213 +861,21 @@ export function buildBusModel(
   const bodyGroup = new THREE.Group();
   root.add(bodyGroup);
 
-  const liveryMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(lineColorHex),
-    roughness: 0.34,
-    metalness: 0.24,
-  });
+  const tpl = pool.getTemplate(modelId, materials);
+  const liveryMat = pool.getLiveryMaterial(lineColorHex);
 
-  const width = modelId === 'minibus' ? 3.85 : modelId.startsWith('tram') ? 4.35 : 4.65;
-  const height = modelId === 'minibus' ? 3.9 : 4.65;
-
-  if (modelId === 'minibus') {
-    const main = buildBusSection(10.2, width, height, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: true,
-      noseRake: 1.35,
-      hasHvac: true,
-      hvacOffsetX: -1.6,
-    });
-    bodyGroup.add(main);
-    addWheelPair(bodyGroup, 3.0, width * 0.48, pool, materials, 0.84);
-    addWheelPair(bodyGroup, -3.1, width * 0.48, pool, materials, 0.84);
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(13.2, 1, 6.0);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
-  } else if (modelId === 'articulated' || modelId === 'trolleybus_artic') {
-    const isTrolley = modelId === 'trolleybus_artic';
-    const frontSec = buildBusSection(12.2, width, height, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: false,
-      noseRake: 1.25,
-      hasHvac: true,
-      hvacOffsetX: -1.4,
-      isElectric: isTrolley,
-    });
-    frontSec.position.x = 6.4;
-    bodyGroup.add(frontSec);
-
-    for (let r = -1; r <= 1; r++) {
-      const rib = new THREE.Mesh(
-        new THREE.BoxGeometry(0.58, height * 0.9, width - 0.36 - Math.abs(r) * 0.08),
-        materials.busBellows
-      );
-      rib.position.set(-0.55 + r * 0.68, 0.9 + (height * 0.9) / 2, 0);
-      rib.castShadow = true;
-      bodyGroup.add(rib);
-    }
-
-    const rearSec = buildBusSection(9.8, width, height, liveryMat, materials, pool, {
-      isFront: false,
-      isRear: true,
-      hasHvac: !isTrolley,
-      hvacOffsetX: -1.2,
-    });
-    rearSec.position.x = -6.3;
-    bodyGroup.add(rearSec);
-
-    if (isTrolley) {
-      addTrolleyPoles(bodyGroup, -5.8, 0.85 + height + 0.24, materials);
-    }
-
-    addWheelPair(bodyGroup, 9.6, width * 0.48, pool, materials);
-    addWheelPair(bodyGroup, 2.2, width * 0.48, pool, materials);
-    addWheelPair(bodyGroup, -7.8, width * 0.48, pool, materials);
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(27.5, 1, 7.6);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
-  } else if (modelId === 'trolleybus') {
-    const main = buildBusSection(15.6, width, height, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: true,
-      noseRake: 1.35,
-      hasHvac: true,
-      hvacOffsetX: 1.8,
-      isElectric: true,
-    });
-    bodyGroup.add(main);
-    addTrolleyPoles(bodyGroup, -3.2, 0.85 + height + 0.24, materials);
-
-    addWheelPair(bodyGroup, 4.8, width * 0.48, pool, materials);
-    addWheelPair(bodyGroup, -4.8, width * 0.48, pool, materials);
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(19.0, 1, 7.4);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
-  } else if (modelId === 'tram_classic') {
-    const main = buildBusSection(18.2, width, height + 0.1, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: true,
-      noseRake: 1.15,
-      hasHvac: false,
-      isTram: true,
-    });
-    bodyGroup.add(main);
-    addTramPantograph(bodyGroup, 2.4, 0.85 + height + 0.34, materials);
-
-    // Steel rail bogies
-    for (const bx of [5.4, -5.4]) {
-      const bogie = new THREE.Mesh(
-        new THREE.BoxGeometry(3.8, 1.15, width * 0.86),
-        materials.busTrim
-      );
-      bogie.position.set(bx, 0.62, 0);
-      bodyGroup.add(bogie);
-    }
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(21.5, 1, 6.8);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
-  } else if (modelId === 'tram_modern') {
-    // Sleek 3-section low-floor articulated tram (ForCity 15T silhouette)
-    const frontSec = buildBusSection(9.6, width, height + 0.15, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: false,
-      noseRake: 1.8,
-      hasHvac: true,
-      hvacOffsetX: -1.1,
-      isElectric: true,
-      isTram: true,
-    });
-    frontSec.position.x = 10.6;
-    bodyGroup.add(frontSec);
-
-    const midSec = buildBusSection(8.4, width, height + 0.15, liveryMat, materials, pool, {
-      isFront: false,
-      isRear: false,
-      hasHvac: false,
-      isTram: true,
-    });
-    midSec.position.x = 0;
-    bodyGroup.add(midSec);
-
-    const rearSec = buildBusSection(9.4, width, height + 0.15, liveryMat, materials, pool, {
-      isFront: false,
-      isRear: true,
-      hasHvac: true,
-      hvacOffsetX: 0.8,
-      isElectric: true,
-      isTram: true,
-    });
-    rearSec.position.x = -10.5;
-    bodyGroup.add(rearSec);
-
-    // Twin articulation bellows
-    for (const gx of [5.0, -5.0]) {
-      const joint = new THREE.Mesh(
-        new THREE.BoxGeometry(1.5, height * 0.92, width - 0.35),
-        materials.busBellows
-      );
-      joint.position.set(gx, 0.9 + (height * 0.92) / 2, 0);
-      bodyGroup.add(joint);
-    }
-
-    addTramPantograph(bodyGroup, 0.2, 0.85 + height + 0.38, materials);
-
-    for (const bx of [11.2, 0, -11.2]) {
-      const bogie = new THREE.Mesh(
-        new THREE.BoxGeometry(3.4, 1.05, width * 0.84),
-        materials.busTrim
-      );
-      bogie.position.set(bx, 0.58, 0);
-      bodyGroup.add(bogie);
-    }
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(32.0, 1, 6.8);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
-  } else if (modelId === 'electric') {
-    const main = buildBusSection(16.4, width + 0.1, height + 0.15, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: true,
-      noseRake: 1.75,
-      hasHvac: true,
-      hvacOffsetX: -1.8,
-      isElectric: true,
-    });
-    bodyGroup.add(main);
-
-    addWheelPair(bodyGroup, 5.1, width * 0.49, pool, materials);
-    addWheelPair(bodyGroup, -5.0, width * 0.49, pool, materials);
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(19.8, 1, 7.5);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
-  } else {
-    const main = buildBusSection(15.2, width, height, liveryMat, materials, pool, {
-      isFront: true,
-      isRear: true,
-      noseRake: 1.25,
-      hasHvac: true,
-      hvacOffsetX: -2.4,
-    });
-    bodyGroup.add(main);
-
-    addWheelPair(bodyGroup, 4.6, width * 0.48, pool, materials);
-    addWheelPair(bodyGroup, -4.6, width * 0.48, pool, materials);
-
-    const shadow = new THREE.Mesh(pool.shadowGeo, materials.contactShadow);
-    shadow.scale.set(18.5, 1, 7.4);
-    shadow.position.y = 0.08;
-    bodyGroup.add(shadow);
+  for (const part of tpl.parts) {
+    const mesh = new THREE.Mesh(
+      part.geometry,
+      part.material === 'livery' ? liveryMat : part.material
+    );
+    mesh.castShadow = part.castShadow;
+    mesh.receiveShadow = part.receiveShadow;
+    mesh.renderOrder = part.renderOrder;
+    // Static local identity matrix inside bodyGroup — only bodyGroup/root move
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    bodyGroup.add(mesh);
   }
 
   const badge = createVehicleBadgeSprite(lineCode, lineColorHex, modelId);
@@ -738,20 +887,8 @@ export function buildBusModel(
     badgeSprite: badge.sprite,
     updateLoad: badge.updateLoad,
     dispose: () => {
-      liveryMat.dispose();
+      // Template geometries & livery materials are owned and disposed by BusGeometryPool
       badge.dispose();
-      bodyGroup.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          if (
-            obj.geometry !== pool.wheelGeo &&
-            obj.geometry !== pool.rimGeo &&
-            obj.geometry !== pool.shadowGeo &&
-            obj.geometry !== pool.beamGeo
-          ) {
-            obj.geometry.dispose();
-          }
-        }
-      });
     },
   };
 }

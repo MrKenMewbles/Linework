@@ -8,6 +8,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Settings,
   Users,
 } from 'lucide-react';
 import {
@@ -41,6 +42,7 @@ interface TitleScreenProps {
   onJoinRoom: (roomCode: string, playerName: string, playerColor: string) => void;
   onContinueSave: () => void;
   onImportSave: (file: File) => void;
+  onOpenSettings: () => void;
   onOpenArchitecture: () => void;
 }
 
@@ -60,6 +62,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onJoinRoom,
   onContinueSave,
   onImportSave,
+  onOpenSettings,
   onOpenArchitecture,
 }) => {
   const [playMode, setPlayMode] = useState<'solo' | 'multiplayer'>(() =>
@@ -264,6 +267,13 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               }}
             />
           </label>
+          <button
+            onClick={onOpenSettings}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-200 text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Settings className="w-4 h-4 text-sky-400" />
+            Настройки
+          </button>
           <button
             onClick={onOpenArchitecture}
             className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-200 text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"

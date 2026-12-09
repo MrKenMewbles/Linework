@@ -44,4 +44,5 @@ export interface IGameTransport {
   subscribeVisualEvents(listener: VisualEventListener): () => void;
   subscribeTileAdded(listener: TileAddedListener): () => void;
   serializeSave(): SerializedSaveData;
+  getLastSimTickMs(): number;
 }

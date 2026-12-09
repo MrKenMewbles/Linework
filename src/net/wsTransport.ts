@@ -95,6 +95,7 @@ export class WebSocketGameTransport implements IGameTransport {
   private tileAddedListeners = new Set<TileAddedListener>();
   private sessionListeners = new Set<SessionListener>();
   private syncQueue: Promise<void> = Promise.resolve();
+  private smoothedSimMs = 0;
 
   private constructor(params: {
     ws: WebSocket;
@@ -508,12 +509,16 @@ export class WebSocketGameTransport implements IGameTransport {
     }
 
     if (msg.type === 'world:tick') {
+      const t0 = performance.now();
       this.latestSnapshot = msg.snapshot;
       if (msg.liveRuntime) {
         this.latestLiveRuntime = msg.liveRuntime;
       }
       this.updatePoseBuffers(msg.busPoses);
       this.mirrorEngine.applyLiveRuntimeSync(msg.snapshot, msg.busPoses, msg.liveRuntime);
+      const elapsed = performance.now() - t0;
+      this.smoothedSimMs =
+        this.smoothedSimMs === 0 ? elapsed : this.smoothedSimMs * 0.8 + elapsed * 0.2;
       if (msg.events.length > 0) {
         for (const fn of this.visualEventListeners) fn(msg.events);
       }
@@ -620,6 +625,10 @@ export class WebSocketGameTransport implements IGameTransport {
 
   getWorldState(): WorldState {
     return this.mirrorEngine.getState();
+  }
+
+  getLastSimTickMs(): number {
+    return this.smoothedSimMs;
   }
 
   getLiveBusPoses(): LiveBusPose[] {

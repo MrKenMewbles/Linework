@@ -30,11 +30,20 @@ import {
   type TileSceneHandle,
 } from './builders/buildTileGroup';
 import {
+  createPoiSharedResourcePool,
+  type PoiSharedResourcePool,
+} from './builders/buildPoiIcons';
+import {
   buildBusModel,
   createBusGeometryPool,
   type BusGeometryPool,
 } from './builders/buildBusModel';
-import { buildStopModel, type StopModelHandle } from './builders/buildStopModel';
+import {
+  buildStopModel,
+  createStopGeometryPool,
+  type StopGeometryPool,
+  type StopModelHandle,
+} from './builders/buildStopModel';
 import {
   buildDebugPathProbeGroup,
   buildRoadGraphDebugGroup,
@@ -51,6 +60,13 @@ import { TwoFingerGesture } from './TwoFingerGesture';
 import { TransitLineLayer } from './TransitLineLayer';
 import { FloatingPopupLayer } from './FloatingPopupLayer';
 import { WorldOverlaysLayer } from './WorldOverlaysLayer';
+import {
+  freezeStaticSubtree,
+  refreshFrozenSubtree,
+  type GraphicsSettings,
+  type LabelsDetailMode,
+  type ScenePerfStats,
+} from './sceneUtils';
 
 export type InteractionTool =
   | 'inspect'
@@ -141,6 +157,12 @@ export class SceneManager {
   private envRenderTarget: THREE.WebGLRenderTarget;
   private materials: SceneMaterialLibrary;
   private busPool: BusGeometryPool;
+  private stopPool: StopGeometryPool;
+  private poiPool: PoiSharedResourcePool;
+  private busHitGeo: THREE.BoxGeometry;
+  private busHitMat: THREE.MeshBasicMaterial;
+  private busSelRingGeo: THREE.RingGeometry;
+  private busSelRingMat: THREE.MeshBasicMaterial;
   private callbacks: SceneCallbacks;
 
   private cameraRig: CameraRig;
@@ -161,7 +183,10 @@ export class SceneManager {
   private stopModels = new Map<string, StopModelHandle>();
   private latestStops = new Map<string, GameHudSnapshot['stops'][number]>();
   private busModels = new Map<string, BusRenderEntry>();
+  private readonly aliveBusIdsBuf = new Set<string>();
   private voidGeo: THREE.PlaneGeometry;
+  private voidMesh: THREE.Mesh;
+  private sunLight: THREE.DirectionalLight;
 
   private blueprintHandle: OverlayMeshHandle | null = null;
   private lineLoadHandle: OverlayMeshHandle | null = null;
@@ -196,6 +221,26 @@ export class SceneManager {
   private overlayMode: OverlayMapMode = 'none';
   private lastSimTimeSec = 27_000;
   private isMobile = false;
+
+  // Live graphics settings (adjustable at runtime without reload)
+  private labelsDetail: LabelsDetailMode = 'all';
+  private effectsEnabled = true;
+  private userDesireArcsVisible = true;
+  private lodDirty = true;
+  private lastLodUpdateMs = 0;
+  private readonly poiBudgetBuf: PoiLodFrameBudget = { remainingCreates: 0, deadlineMs: 0 };
+
+  // Zero-GC profiler telemetry ring buffer (10s sliding window for min FPS)
+  private readonly fpsRingCap = 720;
+  private readonly fpsRingTime = new Float64Array(720);
+  private readonly fpsRingVal = new Float32Array(720);
+  private fpsRingHead = 0;
+  private fpsRingCount = 0;
+  private smoothedFrameMs = 16.67;
+  private smoothedRenderMs = 0;
+  private maxFpsObserved = 0;
+  private avgFpsSum = 0;
+  private avgFpsSamples = 0;
 
   private activePointers = new Map<
     number,
@@ -272,6 +317,20 @@ export class SceneManager {
       : this.renderer.capabilities.getMaxAnisotropy();
     this.materials = createSceneMaterialLibrary(maxAniso);
     this.busPool = createBusGeometryPool();
+    this.stopPool = createStopGeometryPool(this.materials);
+    this.poiPool = createPoiSharedResourcePool();
+
+    this.busHitGeo = new THREE.BoxGeometry(22, 9.5, 9.5);
+    this.busHitMat = new THREE.MeshBasicMaterial({ visible: false });
+    this.busSelRingGeo = new THREE.RingGeometry(11.5, 14.5, 32);
+    this.busSelRingGeo.rotateX(-Math.PI / 2);
+    this.busSelRingMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
 
     this.lineLayer = new TransitLineLayer(this.materials);
     this.popupLayer = new FloatingPopupLayer();
@@ -279,29 +338,29 @@ export class SceneManager {
 
     this.voidGeo = new THREE.PlaneGeometry(14000, 14000);
     this.voidGeo.rotateX(-Math.PI / 2);
-    const voidMesh = new THREE.Mesh(this.voidGeo, this.materials.baseVoid);
-    voidMesh.position.y = -0.14;
-    voidMesh.receiveShadow = enableShadows;
-    this.scene.add(voidMesh);
+    this.voidMesh = new THREE.Mesh(this.voidGeo, this.materials.baseVoid);
+    this.voidMesh.position.y = -0.14;
+    this.voidMesh.receiveShadow = enableShadows;
+    this.scene.add(this.voidMesh);
 
     const hemi = new THREE.HemisphereLight(0xcbe3ff, 0x162238, 0.85);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff5e4, 1.55);
-    sun.position.set(420, 680, 320);
-    if (enableShadows) {
-      sun.castShadow = true;
-      sun.shadow.mapSize.set(2048, 2048);
-      sun.shadow.camera.near = 60;
-      sun.shadow.camera.far = 2200;
-      const d = 900;
-      sun.shadow.camera.left = -d;
-      sun.shadow.camera.right = d;
-      sun.shadow.camera.top = d;
-      sun.shadow.camera.bottom = -d;
-      sun.shadow.bias = -0.0004;
-    }
-    this.scene.add(sun);
+    this.sunLight = new THREE.DirectionalLight(0xfff5e4, 1.55);
+    this.sunLight.position.set(420, 680, 320);
+    // Always configure shadow frustum upfront so shadows can be toggled live without reload
+    this.sunLight.castShadow = enableShadows;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.camera.near = 60;
+    this.sunLight.shadow.camera.far = 2200;
+    const d = 900;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0004;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
 
     const rim = new THREE.DirectionalLight(0x60a5fa, 0.45);
     rim.position.set(-480, 260, -380);
@@ -408,6 +467,10 @@ export class SceneManager {
       this.debugProbeRoot
     );
 
+    // Freeze the entire static scene graph (eliminates per-frame updateMatrixWorld traversal!).
+    // Moving entities (vehicles, camera, active popups/beacons/ghost/desire riders) update their own matrices explicitly.
+    freezeStaticSubtree(this.scene);
+
     this.bindEvents();
     this.lastFrameMs = performance.now();
     this.loop();
@@ -420,7 +483,8 @@ export class SceneManager {
       this.materials,
       this.renderer.capabilities.getMaxAnisotropy(),
       this.isMobile,
-      ignoreOneWay
+      ignoreOneWay,
+      this.poiPool
     );
     this.tileHandles.set(tile.tileKey, handle);
     this.tilesRoot.add(handle.group);
@@ -432,8 +496,10 @@ export class SceneManager {
       {
         remainingCreates: this.isMobile ? 1 : 2,
         deadlineMs: performance.now() + 2.0,
-      }
+      },
+      this.labelsDetail
     );
+    this.lodDirty = true;
   }
 
   syncWorld(
@@ -515,6 +581,7 @@ export class SceneManager {
         previewColor
       );
       this.blueprintRoot.add(this.blueprintHandle.group);
+      freezeStaticSubtree(this.blueprintHandle.group);
     }
     this.updateGhostStyle();
   }
@@ -539,6 +606,7 @@ export class SceneManager {
         this.isMobile
       );
       this.blueprintRoot.add(this.blueprintHandle.group);
+      freezeStaticSubtree(this.blueprintHandle.group);
     }
     this.updateGhostStyle();
   }
@@ -552,6 +620,7 @@ export class SceneManager {
     if (analytics) {
       this.lineLoadHandle = buildLineLoadOverlayGroup(analytics);
       this.lineLoadRoot.add(this.lineLoadHandle.group);
+      freezeStaticSubtree(this.lineLoadHandle.group);
       this.lineLoadRoot.visible = !this.debugGraphVisible;
       this.lineLayer.setVisible(false);
     } else {
@@ -591,7 +660,99 @@ export class SceneManager {
   }
 
   setDesireArcsVisible(visible: boolean): void {
-    this.overlaysLayer.setDesireArcsVisible(visible);
+    this.userDesireArcsVisible = visible;
+    this.overlaysLayer.setDesireArcsVisible(visible && this.effectsEnabled);
+  }
+
+  /**
+   * Applies live graphics settings immediately without reloading the page or WebGL context.
+   */
+  applyGraphicsSettings(settings: GraphicsSettings): void {
+    const nativeDpr = Math.max(1, window.devicePixelRatio || 1);
+    const targetDpr =
+      settings.renderScale === 'max'
+        ? nativeDpr
+        : settings.renderScale <= 1
+          ? settings.renderScale
+          : Math.min(nativeDpr, settings.renderScale);
+
+    if (Math.abs(this.renderer.getPixelRatio() - targetDpr) > 0.01) {
+      this.renderer.setPixelRatio(targetDpr);
+      this.onResize();
+    }
+
+    if (this.renderer.shadowMap.enabled !== settings.shadows) {
+      this.renderer.shadowMap.enabled = settings.shadows;
+      this.sunLight.castShadow = settings.shadows;
+      this.voidMesh.receiveShadow = settings.shadows;
+      const touched = new Set<THREE.Material>();
+      this.scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          const mat = obj.material;
+          if (Array.isArray(mat)) {
+            for (const m of mat) touched.add(m);
+          } else if (mat) {
+            touched.add(mat);
+          }
+        }
+      });
+      for (const m of touched) {
+        m.needsUpdate = true;
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+
+    if (this.labelsDetail !== settings.labelsDetail) {
+      this.labelsDetail = settings.labelsDetail;
+      this.lodDirty = true;
+    }
+
+    this.effectsEnabled = settings.desireArcsAndEffects;
+    this.overlaysLayer.setDesireArcsVisible(this.userDesireArcsVisible && this.effectsEnabled);
+  }
+
+  forceRebuildOverlay(analytics?: DemandCellAnalytics[], simTimeSec?: number): void {
+    this.overlaysLayer.forceRebuildOverlay();
+    if (this.overlayMode !== 'none') {
+      this.setOverlayMode(this.overlayMode, analytics, simTimeSec ?? this.lastSimTimeSec);
+    }
+  }
+
+  getPerformanceStats(): ScenePerfStats {
+    const now = performance.now();
+    const cutoff = now - 10_000;
+    let minFps = Infinity;
+    for (let i = 0; i < this.fpsRingCount; i++) {
+      if (this.fpsRingTime[i] >= cutoff) {
+        const v = this.fpsRingVal[i];
+        if (v < minFps) minFps = v;
+      }
+    }
+    const currentFps = this.smoothedFrameMs > 0.1 ? 1000 / this.smoothedFrameMs : 0;
+    const avgFps =
+      this.avgFpsSamples > 0 ? this.avgFpsSum / this.avgFpsSamples : currentFps;
+
+    return {
+      fps: currentFps,
+      minFps10s: Number.isFinite(minFps) ? minFps : currentFps,
+      maxFps: this.maxFpsObserved > 0 ? this.maxFpsObserved : currentFps,
+      avgFps,
+      frameMs: this.smoothedFrameMs,
+      renderMs: this.smoothedRenderMs,
+      drawCalls: this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+      pixelRatio: this.renderer.getPixelRatio(),
+    };
+  }
+
+  resetPerformanceMinMax(): void {
+    this.fpsRingHead = 0;
+    this.fpsRingCount = 0;
+    this.maxFpsObserved = 0;
+    this.avgFpsSum = 0;
+    this.avgFpsSamples = 0;
   }
 
   setDebugGraphVisible(visible: boolean): void {
@@ -650,6 +811,7 @@ export class SceneManager {
     this.searchPinGroup.position.set(x, 0, y);
     this.searchPinGroup.visible = true;
     this.searchPinRemainingSec = durationSec;
+    refreshFrozenSubtree(this.searchPinGroup);
   }
 
   resetCamera(): void {
@@ -670,6 +832,7 @@ export class SceneManager {
     }
     this.debugGraphHandle = buildRoadGraphDebugGroup(roadGraph);
     this.debugGraphRoot.add(this.debugGraphHandle.group);
+    freezeStaticSubtree(this.debugGraphHandle.group);
   }
 
   private renderDebugProbe(startNodeId: string | null, cmp: DebugPathComparison | null): void {
@@ -681,6 +844,7 @@ export class SceneManager {
     if (!this.currentRoadGraph || !startNodeId) return;
     this.debugProbeHandle = buildDebugPathProbeGroup(this.currentRoadGraph, startNodeId, cmp);
     this.debugProbeRoot.add(this.debugProbeHandle.group);
+    freezeStaticSubtree(this.debugProbeHandle.group);
   }
 
   private describeRoadNode(nodeId: string): string {
@@ -713,6 +877,7 @@ export class SceneManager {
     this.ghostBayMat.color.setHex(isTram ? 0xf59e0b : isTrolley ? 0x10b981 : 0x38bdf8);
     this.ghostArrowMat.color.setHex(isTram ? 0xfde68a : isTrolley ? 0x6ee7b7 : 0x7dd3fc);
     this.hoverGhostGroup.scale.set(isTram ? 1.25 : 1.0, 1, 1);
+    refreshFrozenSubtree(this.hoverGhostGroup);
   }
 
   private syncStops(snapshot: GameHudSnapshot): void {
@@ -731,7 +896,7 @@ export class SceneManager {
       this.latestStops.set(stop.id, stop);
       let handle = this.stopModels.get(stop.id);
       if (!handle) {
-        handle = buildStopModel(stop, this.materials);
+        handle = buildStopModel(stop, this.stopPool);
         this.stopModels.set(stop.id, handle);
         this.stopsRoot.add(handle.group);
         this.stopsRoot.add(handle.hitProxy);
@@ -741,7 +906,8 @@ export class SceneManager {
         this.hoveredStopId === stop.id,
         this.selectedStopId === stop.id,
         this.elapsedSec,
-        this.cameraRig.getDistance()
+        this.cameraRig.getDistance(),
+        this.effectsEnabled
       );
     }
   }
@@ -756,14 +922,16 @@ export class SceneManager {
         this.hoveredStopId === id,
         this.selectedStopId === id,
         this.elapsedSec,
-        camDist
+        camDist,
+        this.effectsEnabled
       );
     }
   }
 
   private updateBuses60Fps(dt: number): void {
     const poses = this.getLiveBusPoses();
-    const aliveIds = new Set<string>();
+    const aliveIds = this.aliveBusIdsBuf;
+    aliveIds.clear();
     const smooth = 1 - Math.exp(-14 * dt);
     const camDist = this.cameraRig.getDistance();
 
@@ -773,6 +941,7 @@ export class SceneManager {
     for (const p of poses) {
       aliveIds.add(p.id);
       let entry = this.busModels.get(p.id);
+      let newlyCreated = false;
 
       if (
         !entry ||
@@ -791,24 +960,15 @@ export class SceneManager {
           this.busPool,
           this.materials
         );
-        const hitGeo = new THREE.BoxGeometry(22, 9.5, 9.5);
-        const hitMat = new THREE.MeshBasicMaterial({ visible: false });
-        const hitProxy = new THREE.Mesh(hitGeo, hitMat);
+        const hitProxy = new THREE.Mesh(this.busHitGeo, this.busHitMat);
         hitProxy.position.set(0, 4.5, 0);
+        hitProxy.matrixAutoUpdate = false;
+        hitProxy.updateMatrix();
         hitProxy.userData = { busId: p.id };
         built.bodyGroup.add(hitProxy);
         built.badgeSprite.userData = { busId: p.id };
 
-        const ringGeo = new THREE.RingGeometry(11.5, 14.5, 32);
-        ringGeo.rotateX(-Math.PI / 2);
-        const ringMat = new THREE.MeshBasicMaterial({
-          color: 0x38bdf8,
-          transparent: true,
-          opacity: 0.92,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        });
-        const selectionRing = new THREE.Mesh(ringGeo, ringMat);
+        const selectionRing = new THREE.Mesh(this.busSelRingGeo, this.busSelRingMat);
         selectionRing.position.set(0, 0.25, 0);
         selectionRing.visible = false;
         selectionRing.renderOrder = 22;
@@ -829,10 +989,6 @@ export class SceneManager {
           selectionRing,
           updateLoad: built.updateLoad,
           dispose: () => {
-            hitGeo.dispose();
-            hitMat.dispose();
-            ringGeo.dispose();
-            ringMat.dispose();
             built.dispose();
           },
           x: p.x,
@@ -845,9 +1001,19 @@ export class SceneManager {
         };
         this.busModels.set(p.id, entry);
         this.busesRoot.add(entry.group);
+        newlyCreated = true;
       }
 
       entry.updateLoad(p.occupancy, p.capacity);
+
+      const prevX = entry.x;
+      const prevY = entry.y;
+      const prevZ = entry.z;
+      const prevAngle = entry.angle;
+      const prevRoll = entry.roll;
+      const prevPitch = entry.pitch;
+      const prevBodyScale = entry.bodyGroup.scale.x;
+      const prevBadgeScale = entry.badgeSprite.scale.y;
 
       const targetY = p.layer && p.layer > 0 ? 0.35 + p.layer * 0.4 : 0.45;
       entry.x += (p.x - entry.x) * smooth;
@@ -861,40 +1027,64 @@ export class SceneManager {
       const stepAngle = dAngle * angleSmooth;
       entry.angle += stepAngle;
 
-      // Subtle physical suspension roll (outward lean in turns) & pitch (nose-up on launch, nose-dip on braking)
-      const safeDt = Math.max(0.008, dt);
-      const liveSpeed = p.speedMps ?? entry.speedMps;
-      const accelMps2 = (liveSpeed - entry.speedMps) / safeDt;
-      entry.speedMps += (liveSpeed - entry.speedMps) * (1 - Math.exp(-10 * dt));
+      // Subtle physical suspension roll & pitch (disabled in Eco/reduced-effects mode to save math)
+      if (this.effectsEnabled) {
+        const safeDt = Math.max(0.008, dt);
+        const liveSpeed = p.speedMps ?? entry.speedMps;
+        const accelMps2 = (liveSpeed - entry.speedMps) / safeDt;
+        entry.speedMps += (liveSpeed - entry.speedMps) * (1 - Math.exp(-10 * dt));
 
-      const yawRate = stepAngle / safeDt;
-      const isRail = p.mode === 'tram';
-      const targetRoll = isRail
-        ? 0
-        : THREE.MathUtils.clamp(-yawRate * entry.speedMps * 0.0065, -0.055, 0.055);
-      const targetPitch = THREE.MathUtils.clamp(
-        accelMps2 * (isRail ? 0.0022 : 0.0055),
-        -0.032,
-        0.028
-      );
-      const suspSmooth = 1 - Math.exp(-8 * dt);
-      entry.roll += (targetRoll - entry.roll) * suspSmooth;
-      entry.pitch += (targetPitch - entry.pitch) * suspSmooth;
-
-      entry.group.position.set(entry.x, entry.y, entry.z);
-      entry.bodyGroup.rotation.y = -entry.angle;
-      entry.bodyGroup.rotation.x = entry.roll;
-      entry.bodyGroup.rotation.z = entry.pitch;
-      entry.bodyGroup.scale.setScalar(bodyScale);
-
-      const isSelected = this.selectedBusId === p.id;
-      entry.selectionRing.visible = isSelected;
-      if (isSelected) {
-        entry.selectionRing.scale.setScalar(bodyScale);
+        const yawRate = stepAngle / safeDt;
+        const isRail = p.mode === 'tram';
+        const targetRoll = isRail
+          ? 0
+          : THREE.MathUtils.clamp(-yawRate * entry.speedMps * 0.0065, -0.055, 0.055);
+        const targetPitch = THREE.MathUtils.clamp(
+          accelMps2 * (isRail ? 0.0022 : 0.0055),
+          -0.032,
+          0.028
+        );
+        const suspSmooth = 1 - Math.exp(-8 * dt);
+        entry.roll += (targetRoll - entry.roll) * suspSmooth;
+        entry.pitch += (targetPitch - entry.pitch) * suspSmooth;
+      } else {
+        entry.roll = 0;
+        entry.pitch = 0;
       }
 
-      entry.badgeSprite.position.set(0, 7.6 * bodyScale + 5.2 * badgeScale, 0);
-      entry.badgeSprite.scale.set(22.5 * badgeScale, 7.6 * badgeScale, 1);
+      const isSelected = this.selectedBusId === p.id;
+      const selChanged = entry.selectionRing.visible !== isSelected;
+      entry.selectionRing.visible = isSelected;
+
+      const nextBadgeH = 7.6 * badgeScale;
+      const moved =
+        newlyCreated ||
+        selChanged ||
+        Math.abs(entry.x - prevX) > 1e-4 ||
+        Math.abs(entry.y - prevY) > 1e-4 ||
+        Math.abs(entry.z - prevZ) > 1e-4 ||
+        Math.abs(entry.angle - prevAngle) > 1e-4 ||
+        Math.abs(entry.roll - prevRoll) > 1e-4 ||
+        Math.abs(entry.pitch - prevPitch) > 1e-4 ||
+        Math.abs(bodyScale - prevBodyScale) > 1e-4 ||
+        Math.abs(nextBadgeH - prevBadgeScale) > 1e-3;
+
+      if (moved) {
+        entry.group.position.set(entry.x, entry.y, entry.z);
+        entry.bodyGroup.rotation.y = -entry.angle;
+        entry.bodyGroup.rotation.x = entry.roll;
+        entry.bodyGroup.rotation.z = entry.pitch;
+        entry.bodyGroup.scale.setScalar(bodyScale);
+
+        if (isSelected) {
+          entry.selectionRing.scale.setScalar(bodyScale);
+        }
+
+        entry.badgeSprite.position.set(0, 7.6 * bodyScale + 5.2 * badgeScale, 0);
+        entry.badgeSprite.scale.set(22.5 * badgeScale, nextBadgeH, 1);
+        // Targeted matrix update ONLY for moving/scaled vehicles (scene matrixWorldAutoUpdate is false)
+        entry.group.updateMatrixWorld(true);
+      }
     }
 
     for (const [id, entry] of this.busModels.entries()) {
@@ -1146,6 +1336,7 @@ export class SceneManager {
         this.hoverGhostGroup.position.set(proj.curbX, 0.35, proj.curbY);
         this.hoverGhostGroup.rotation.y = -proj.headingRad;
         this.hoverGhostGroup.visible = true;
+        refreshFrozenSubtree(this.hoverGhostGroup);
 
         if (!proj.isValidStopSpot) {
           this.ghostBayMat.color.setHex(0xef4444);
@@ -1213,6 +1404,7 @@ export class SceneManager {
         this.hoverGhostGroup.position.set(n.x, 1.4, n.y);
         this.hoverGhostGroup.rotation.y = 0;
         this.hoverGhostGroup.visible = true;
+        refreshFrozenSubtree(this.hoverGhostGroup);
         this.callbacks.onHoverInfo?.(this.describeRoadNode(nodeId));
       } else {
         this.hoverGhostGroup.visible = false;
@@ -1462,10 +1654,24 @@ export class SceneManager {
     if (this.disposed) return;
     this.rafId = requestAnimationFrame(this.loop);
 
-    const now = performance.now();
-    const dt = Math.min(0.1, Math.max(0.001, (now - this.lastFrameMs) / 1000));
-    this.lastFrameMs = now;
+    const frameStart = performance.now();
+    const rawFrameMs = frameStart - this.lastFrameMs;
+    const dt = Math.min(0.1, Math.max(0.001, rawFrameMs / 1000));
+    this.lastFrameMs = frameStart;
     this.elapsedSec += dt;
+
+    // Record zero-GC FPS & frame time telemetry
+    if (rawFrameMs > 0.5 && rawFrameMs < 500) {
+      this.smoothedFrameMs = this.smoothedFrameMs * 0.88 + rawFrameMs * 0.12;
+      const instFps = Math.min(240, 1000 / rawFrameMs);
+      this.fpsRingTime[this.fpsRingHead] = frameStart;
+      this.fpsRingVal[this.fpsRingHead] = instFps;
+      this.fpsRingHead = (this.fpsRingHead + 1) % this.fpsRingCap;
+      if (this.fpsRingCount < this.fpsRingCap) this.fpsRingCount += 1;
+      if (instFps > this.maxFpsObserved) this.maxFpsObserved = instFps;
+      this.avgFpsSum += instFps;
+      this.avgFpsSamples += 1;
+    }
 
     const { zoomBandChanged, zoomBand } = this.cameraRig.update(
       dt,
@@ -1481,26 +1687,37 @@ export class SceneManager {
     const focusX = this.cameraRig.target.x;
     const focusZ = this.cameraRig.target.z;
 
-    // Share one tight per-frame POI detail texture budget across ALL tiles,
-    // prioritizing the tile closest to the camera focus so labels appear smoothly with zero freeze.
-    const poiBudget: PoiLodFrameBudget = {
-      remainingCreates: this.isMobile ? 2 : 3,
-      deadlineMs: performance.now() + (this.isMobile ? 1.5 : 2.5),
-    };
-    this.sortedTilesBuf.length = 0;
-    for (const tile of this.tileHandles.values()) {
-      this.sortedTilesBuf.push(tile);
+    // Throttle street label & POI LOD pass (~10 Hz, or ~6 Hz in eco mode, or immediately when dirty)
+    const lodIntervalMs = this.effectsEnabled ? 95 : 165;
+    if (this.lodDirty || frameStart - this.lastLodUpdateMs >= lodIntervalMs) {
+      this.lodDirty = false;
+      this.lastLodUpdateMs = frameStart;
+      this.poiBudgetBuf.remainingCreates = this.isMobile ? 2 : 3;
+      this.poiBudgetBuf.deadlineMs = performance.now() + (this.isMobile ? 1.5 : 2.5);
+
+      this.sortedTilesBuf.length = 0;
+      for (const tile of this.tileHandles.values()) {
+        this.sortedTilesBuf.push(tile);
+      }
+      if (this.sortedTilesBuf.length > 1) {
+        this.sortedTilesBuf.sort((a, b) => {
+          const da = (a.centerX - focusX) * (a.centerX - focusX) + (a.centerZ - focusZ) * (a.centerZ - focusZ);
+          const db = (b.centerX - focusX) * (b.centerX - focusX) + (b.centerZ - focusZ) * (b.centerZ - focusZ);
+          return da - db;
+        });
+      }
+      for (let i = 0; i < this.sortedTilesBuf.length; i++) {
+        this.sortedTilesBuf[i].updateLOD(
+          camDist,
+          focusX,
+          focusZ,
+          camYaw,
+          this.poiBudgetBuf,
+          this.labelsDetail
+        );
+      }
     }
-    if (this.sortedTilesBuf.length > 1) {
-      this.sortedTilesBuf.sort((a, b) => {
-        const da = (a.centerX - focusX) * (a.centerX - focusX) + (a.centerZ - focusZ) * (a.centerZ - focusZ);
-        const db = (b.centerX - focusX) * (b.centerX - focusX) + (b.centerZ - focusZ) * (b.centerZ - focusZ);
-        return da - db;
-      });
-    }
-    for (let i = 0; i < this.sortedTilesBuf.length; i++) {
-      this.sortedTilesBuf[i].updateLOD(camDist, focusX, focusZ, camYaw, poiBudget);
-    }
+
     if (zoomBandChanged) {
       this.lineLayer.sync(this.currentRoadGraph, this.currentLines, zoomBand, true);
     }
@@ -1515,6 +1732,7 @@ export class SceneManager {
       this.searchPinRingMat.opacity = 0.78 * fade;
       this.searchPinStemMat.opacity = 0.88 * fade;
       this.searchPinCoreMat.opacity = 0.96 * fade;
+      refreshFrozenSubtree(this.searchPinGroup);
       if (this.searchPinRemainingSec === 0) {
         this.searchPinGroup.visible = false;
       }
@@ -1525,6 +1743,12 @@ export class SceneManager {
     this.updateBuses60Fps(dt);
     this.popupLayer.update(dt, camDist);
     this.renderer.render(this.scene, this.camera);
+
+    const renderElapsed = performance.now() - frameStart;
+    this.smoothedRenderMs =
+      this.smoothedRenderMs === 0
+        ? renderElapsed
+        : this.smoothedRenderMs * 0.85 + renderElapsed * 0.15;
   };
 
   dispose(): void {
@@ -1567,6 +1791,12 @@ export class SceneManager {
         (obj.material as THREE.Material).dispose();
       }
     });
+    this.busHitGeo.dispose();
+    this.busHitMat.dispose();
+    this.busSelRingGeo.dispose();
+    this.busSelRingMat.dispose();
+    this.stopPool.dispose();
+    this.poiPool.dispose();
     this.busPool.dispose();
     this.materials.dispose();
     this.envRenderTarget.dispose();

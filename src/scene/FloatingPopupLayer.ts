@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { VisualEvent } from '../core';
+import { freezeStaticSubtree, refreshObjectMatrix } from './sceneUtils';
 
 interface FloatingPopupEntry {
   sprite: THREE.Sprite;
@@ -18,6 +19,10 @@ interface FloatingPopupEntry {
 export class FloatingPopupLayer {
   readonly root = new THREE.Group();
   private floatingPopups: FloatingPopupEntry[] = [];
+
+  constructor() {
+    freezeStaticSubtree(this.root);
+  }
 
   pushVisualEvents(events: VisualEvent[]): void {
     for (const ev of events) {
@@ -81,7 +86,10 @@ export class FloatingPopupLayer {
       const jitterX = ((sameSpotCount % 3) - 1) * 7;
       sprite.position.set(ev.x + jitterX, 15 + sameSpotCount * 4, ev.y);
       sprite.renderOrder = 32;
+      sprite.matrixAutoUpdate = false;
+      sprite.matrixWorldAutoUpdate = false;
       this.root.add(sprite);
+      refreshObjectMatrix(sprite);
 
       this.floatingPopups.push({
         sprite,
@@ -124,6 +132,7 @@ export class FloatingPopupLayer {
       p.sprite.position.set(p.baseX, y, p.baseZ);
       const h = 8.4 * zoomFactor;
       p.sprite.scale.set(h * p.aspect, h, 1);
+      refreshObjectMatrix(p.sprite);
       p.mat.opacity = t > 0.62 ? Math.max(0, 1 - (t - 0.62) / 0.38) : 1;
     }
   }

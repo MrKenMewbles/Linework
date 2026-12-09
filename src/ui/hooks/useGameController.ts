@@ -29,6 +29,13 @@ import {
 } from '../../scene';
 import { SoundEngine } from '../../audio/SoundEngine';
 import { saveStoredPlayerColor } from '../components/ColorPickerField';
+import {
+  getDefaultAppSettings,
+  loadAppSettings,
+  saveAppSettings,
+  type AppSettings,
+  type ProfilerTelemetrySnapshot,
+} from '../settings';
 import { useBlueprintPlanner, type BlueprintPlanState } from './useBlueprintPlanner';
 import { useLineEditor } from './useLineEditor';
 
@@ -86,7 +93,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [debugGraphVisible, setDebugGraphVisible] = useState(false);
   const [debugProbe, setDebugProbe] = useState<DebugProbeSummary | null>(null);
   const [hoverHint, setHoverHint] = useState<string | null>(null);
-  const [muted, setMuted] = useState(false);
+  const [settings, setSettingsState] = useState<AppSettings>(() => loadAppSettings());
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [lineStatsModalLineId, setLineStatsModalLineId] = useState<string | null>(null);
   const [stopStatsModalStopId, setStopStatsModalStopId] = useState<string | null>(null);
@@ -125,9 +132,61 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const pendingCityRef = useRef<{ transport: IGameTransport } | null>(null);
   const closeLineEditorRef = useRef<(() => void) | null>(null);
   const cancelBlueprintPlanRef = useRef<((restoreOverlay?: boolean) => void) | null>(null);
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
 
   if (!providerRef.current) providerRef.current = new HttpMvtTileProvider();
-  if (!soundRef.current) soundRef.current = new SoundEngine();
+  if (!soundRef.current) {
+    soundRef.current = new SoundEngine();
+    soundRef.current.setMuted(!settings.soundEnabled);
+  }
+
+  const updateSettings = useCallback(
+    (nextOrUpdater: AppSettings | ((prev: AppSettings) => AppSettings)) => {
+      setSettingsState((prev) => {
+        const next =
+          typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+        settingsRef.current = next;
+        saveAppSettings(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const resetSettings = useCallback(() => {
+    const defaults = getDefaultAppSettings();
+    settingsRef.current = defaults;
+    saveAppSettings(defaults);
+    setSettingsState(defaults);
+  }, []);
+
+  useEffect(() => {
+    soundRef.current?.setMuted(!settings.soundEnabled);
+  }, [settings.soundEnabled]);
+
+  useEffect(() => {
+    sceneRef.current?.applyGraphicsSettings(settings.graphics);
+  }, [settings.graphics]);
+
+  useEffect(() => {
+    if (phase !== 'playing' || !settings.autosaveEnabled || multiplayer) return;
+    const timer = window.setInterval(() => {
+      const transport = transportRef.current;
+      if (!transport) return;
+      try {
+        const data: SerializedSaveData = {
+          ...transport.serializeSave(),
+          activeCompanyId: transport.companyId,
+        };
+        localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(data));
+        setHasSavedGame(true);
+      } catch {
+        // Ignore storage quota errors during background autosave
+      }
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [phase, settings.autosaveEnabled, multiplayer]);
 
   const pushToast = useCallback((text: string, tone: ToastNotice['tone'] = 'info') => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -464,6 +523,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     sceneRef.current = scene;
     scene.setDesireArcsVisible(desireArcsVisibleRef.current);
     scene.setHiddenLineIds(new Set(hiddenLineIdsRef.current));
+    scene.applyGraphicsSettings(settingsRef.current.graphics);
 
     const initialWorld = transport.getWorldState();
     const ignoreOneWay = Boolean(initialWorld.city.ignoreOneWay);
@@ -908,9 +968,82 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   }, []);
 
   const toggleMute = useCallback(() => {
-    if (!soundRef.current) return;
-    setMuted(soundRef.current.toggleMute());
+    updateSettings((prev) => ({
+      ...prev,
+      soundEnabled: !prev.soundEnabled,
+    }));
+  }, [updateSettings]);
+
+  const getProfilerTelemetry = useCallback((): ProfilerTelemetrySnapshot | null => {
+    const scene = sceneRef.current;
+    const transport = transportRef.current;
+    if (!scene || !transport) return null;
+    const perf = scene.getPerformanceStats();
+    const ws = transport.getWorldState();
+    const perfWithMem = performance as Performance & {
+      memory?: { usedJSHeapSize?: number };
+    };
+    const usedHeap = perfWithMem.memory?.usedJSHeapSize;
+    const jsHeapMb =
+      typeof usedHeap === 'number' && Number.isFinite(usedHeap)
+        ? usedHeap / (1024 * 1024)
+        : null;
+
+    let waitingPassengers = 0;
+    for (const stop of Object.values(ws.stops)) {
+      waitingPassengers += stop.waiting.length;
+    }
+    let inTransitPassengers = 0;
+    const busesList = Object.values(ws.buses);
+    for (const bus of busesList) {
+      inTransitPassengers += bus.passengers.length;
+    }
+
+    return {
+      fps: perf.fps,
+      minFps10s: perf.minFps10s,
+      maxFps: perf.maxFps,
+      avgFps: perf.avgFps,
+      frameMs: perf.frameMs,
+      renderMs: perf.renderMs,
+      simTickMs: transport.getLastSimTickMs(),
+      drawCalls: perf.drawCalls,
+      triangles: perf.triangles,
+      geometries: perf.geometries,
+      textures: perf.textures,
+      pixelRatio: perf.pixelRatio,
+      jsHeapMb,
+      tilesCount: Object.keys(ws.tiles).length,
+      roadNodesCount: Object.keys(ws.roadGraph.nodes).length,
+      roadEdgesCount: Object.keys(ws.roadGraph.edges).length,
+      stopsCount: Object.keys(ws.stops).length,
+      linesCount: Object.keys(ws.lines).length,
+      vehiclesCount: busesList.length,
+      waitingPassengers,
+      inTransitPassengers,
+    };
   }, []);
+
+  const resetProfilerMinMax = useCallback(() => {
+    sceneRef.current?.resetPerformanceMinMax();
+  }, []);
+
+  const forceRebuildOverlay = useCallback(() => {
+    const scene = sceneRef.current;
+    const transport = transportRef.current;
+    if (!scene || !transport) return;
+    const mode = overlayModeRef.current;
+    const ws = transport.getWorldState();
+    const analytics =
+      mode !== 'none' && mode !== 'traffic' ? transport.getOverlayAnalytics() : undefined;
+    scene.forceRebuildOverlay(analytics, ws.simTimeSec);
+    pushToast(
+      mode === 'none'
+        ? 'Кэш оверлея сброшен (активный слой сейчас выключен)'
+        : 'Оверлей карты пересчитан',
+      'info'
+    );
+  }, [pushToast]);
 
   const actions = {
     setSpeed: (speed: SimSpeed) => void sendCommand({ type: 'SET_SPEED', speed }),
@@ -1094,8 +1227,14 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     debugProbe,
     clearDebugProbe,
     hoverHint,
-    muted,
+    muted: !settings.soundEnabled,
     toggleMute,
+    settings,
+    updateSettings,
+    resetSettings,
+    getProfilerTelemetry,
+    resetProfilerMinMax,
+    forceRebuildOverlay,
     toasts,
     hasSavedGame,
     startNewCity,

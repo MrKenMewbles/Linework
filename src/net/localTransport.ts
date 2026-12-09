@@ -33,6 +33,7 @@ export class LocalGameTransport implements IGameTransport {
   private timerId: number | null = null;
   private lastTickMs = 0;
   private lastHudEmitMs = 0;
+  private smoothedSimMs = 0;
 
   constructor(
     engine: CoreEngine,
@@ -42,6 +43,10 @@ export class LocalGameTransport implements IGameTransport {
     this.engine = engine;
     this.tileProvider = tileProvider;
     this.companyId = companyId;
+  }
+
+  getLastSimTickMs(): number {
+    return this.smoothedSimMs;
   }
 
   start(): void {
@@ -55,7 +60,11 @@ export class LocalGameTransport implements IGameTransport {
       const dtReal = (now - this.lastTickMs) / 1000;
       this.lastTickMs = now;
 
+      const simStart = performance.now();
       this.engine.advanceRealTime(dtReal);
+      const simElapsed = performance.now() - simStart;
+      this.smoothedSimMs =
+        this.smoothedSimMs === 0 ? simElapsed : this.smoothedSimMs * 0.8 + simElapsed * 0.2;
 
       const events = this.engine.drainVisualEvents();
       if (events.length > 0) {

@@ -15,6 +15,7 @@ import {
   buildTrafficOverlayGroup,
   type OverlayMeshHandle,
 } from './builders/buildHeatmapOverlay';
+import { freezeStaticSubtree, refreshObjectMatrix } from './sceneUtils';
 
 interface NeighborRenderEntry {
   tileKey: TileKey;
@@ -166,12 +167,22 @@ export class WorldOverlaysLayer {
   private lastDesireSignature = '';
   private lastCandidateCount = -1;
   private lastOverlaySignature = '';
+  private readonly tmpPt = new THREE.Vector3();
 
   constructor() {
     this.heatmapRoot.visible = false;
     this.candidatesRoot.visible = false;
     this.desireLinesRoot.add(this.desireCatchmentGroup, this.desireArcsGroup);
     this.desireArcsGroup.visible = this.desireArcsVisible;
+    freezeStaticSubtree(this.heatmapRoot);
+    freezeStaticSubtree(this.neighborsRoot);
+    freezeStaticSubtree(this.eventsRoot);
+    freezeStaticSubtree(this.candidatesRoot);
+    freezeStaticSubtree(this.desireLinesRoot);
+  }
+
+  forceRebuildOverlay(): void {
+    this.lastOverlaySignature = '';
   }
 
   setHeatmapVisible(visible: boolean): void {
@@ -233,6 +244,7 @@ export class WorldOverlaysLayer {
     }
     inst.instanceMatrix.needsUpdate = true;
     this.candidatesRoot.add(inst);
+    freezeStaticSubtree(this.candidatesRoot);
     this.candidateDisposables.push(() => {
       ringGeo.dispose();
       mat.dispose();
@@ -301,6 +313,7 @@ export class WorldOverlaysLayer {
       );
     }
     this.heatmapRoot.add(this.heatmapHandle.group);
+    freezeStaticSubtree(this.heatmapRoot);
     this.heatmapRoot.visible = visible;
   }
 
@@ -516,6 +529,7 @@ export class WorldOverlaysLayer {
       }
     });
 
+    freezeStaticSubtree(this.desireLinesRoot);
     this.desireArcsGroup.visible = this.desireArcsVisible;
   }
 
@@ -524,7 +538,7 @@ export class WorldOverlaysLayer {
 
     this.desireAnimElapsedSec += dt;
     const camScale = THREE.MathUtils.clamp(cameraDistance / 340, 0.72, 1.85);
-    const pt = new THREE.Vector3();
+    const pt = this.tmpPt;
 
     for (let i = 0; i < this.animatedDesireArcs.length; i++) {
       const arc = this.animatedDesireArcs[i];
@@ -541,6 +555,7 @@ export class WorldOverlaysLayer {
       // Subtle breathing pulse on destination ring
       const pulse = 1 + 0.12 * Math.sin(elapsedSec * 3.8 + i * 0.9);
       arc.disc.scale.setScalar(pulse * Math.max(0.2, grow));
+      refreshObjectMatrix(arc.disc);
       (arc.disc.material as THREE.MeshBasicMaterial).opacity = arc.discBaseOpacity * grow;
 
       // Move passenger badges smoothly along the 3D Bezier curve
@@ -558,6 +573,7 @@ export class WorldOverlaysLayer {
         r.mat.opacity = alpha;
         const s = r.baseSize * camScale * (0.85 + 0.15 * Math.sin(u * Math.PI));
         r.sprite.scale.set(s, s, 1);
+        refreshObjectMatrix(r.sprite);
       }
     }
   }
@@ -595,7 +611,9 @@ export class WorldOverlaysLayer {
       hitMesh.userData = { unlockTileKey: n.tileKey, costCents: n.costCents };
       group.add(hitMesh);
 
-      const edgesGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(w - 12, 0.4, h - 12));
+      const tmpBoxGeo = new THREE.BoxGeometry(w - 12, 0.4, h - 12);
+      const edgesGeo = new THREE.EdgesGeometry(tmpBoxGeo);
+      tmpBoxGeo.dispose();
       const edgesMat = new THREE.LineBasicMaterial({
         color: 0x38bdf8,
         transparent: true,
@@ -650,6 +668,7 @@ export class WorldOverlaysLayer {
         },
       });
     }
+    freezeStaticSubtree(this.neighborsRoot);
   }
 
   pickNeighborTile(raycaster: THREE.Raycaster): TileKey | null {
@@ -692,6 +711,7 @@ export class WorldOverlaysLayer {
         ringMat.dispose();
       });
     }
+    freezeStaticSubtree(this.eventsRoot);
   }
 
   dispose(): void {

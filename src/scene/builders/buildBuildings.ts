@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BuildingFootprint, BuildingKind, Vec2 } from '../../core/types/map';
 import type { SceneMaterialLibrary } from '../materials';
+import { freezeStaticSubtree, simplifyPolyline2D } from '../sceneUtils';
 
 function cleanRing(points: Vec2[]): Vec2[] {
   const out: Vec2[] = [];
@@ -18,6 +19,9 @@ function cleanRing(points: Vec2[]): Vec2[] {
     if (Math.hypot(first.x - last.x, first.y - last.y) < 0.35) {
       out.pop();
     }
+  }
+  if (out.length > 5) {
+    return simplifyPolyline2D(out, 0.45, true);
   }
   return out;
 }
@@ -213,6 +217,8 @@ export function buildTileBuildingsGroup(
       }
     }
   }
+
+  freezeStaticSubtree(group);
 
   return {
     group,

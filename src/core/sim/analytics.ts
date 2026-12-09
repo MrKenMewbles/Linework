@@ -76,6 +76,90 @@ function buildingCentroidAndArea(points: Vec2[]): { cx: number; cy: number; area
   return { cx: sx / n, cy: sy / n, area: Math.abs(twiceArea) * 0.5 };
 }
 
+interface IndexedCatchmentBuilding {
+  cx: number;
+  cy: number;
+  residents: number;
+  jobs: number;
+}
+
+interface IndexedCatchmentPoi {
+  x: number;
+  y: number;
+  kind: string;
+  dedupeKey: string;
+}
+
+interface TileCatchmentIndex {
+  cellSize: number;
+  buildings: IndexedCatchmentBuilding[];
+  buildingGrid: Map<string, IndexedCatchmentBuilding[]>;
+  pois: IndexedCatchmentPoi[];
+  poiGrid: Map<string, IndexedCatchmentPoi[]>;
+}
+
+const CATCHMENT_GRID_CELL_M = 140;
+type WorldTileData = WorldState['tiles'][keyof WorldState['tiles']];
+const tileCatchmentIndexCache = new WeakMap<WorldTileData, TileCatchmentIndex>();
+
+function getTileCatchmentIndex(tile: WorldTileData): TileCatchmentIndex {
+  const cached = tileCatchmentIndexCache.get(tile);
+  if (cached) return cached;
+
+  const buildingGrid = new Map<string, IndexedCatchmentBuilding[]>();
+  const buildings: IndexedCatchmentBuilding[] = [];
+  for (let i = 0; i < tile.buildings.length; i++) {
+    const bldg = tile.buildings[i];
+    if (bldg.points.length < 3) continue;
+    const { cx, cy, area } = buildingCentroidAndArea(bldg.points);
+    const demo = computeBuildingDemographics(bldg.heightMeters, bldg.kind, area);
+    const entry: IndexedCatchmentBuilding = {
+      cx,
+      cy,
+      residents: demo.residents,
+      jobs: demo.jobs,
+    };
+    buildings.push(entry);
+    const key = `${Math.floor(cx / CATCHMENT_GRID_CELL_M)}_${Math.floor(cy / CATCHMENT_GRID_CELL_M)}`;
+    let bucket = buildingGrid.get(key);
+    if (!bucket) {
+      bucket = [];
+      buildingGrid.set(key, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const poiGrid = new Map<string, IndexedCatchmentPoi[]>();
+  const pois: IndexedCatchmentPoi[] = [];
+  for (let i = 0; i < tile.pois.length; i++) {
+    const poi = tile.pois[i];
+    const entry: IndexedCatchmentPoi = {
+      x: poi.x,
+      y: poi.y,
+      kind: poi.kind,
+      dedupeKey: `${poi.kind}_${Math.round(poi.x / 10)}_${Math.round(poi.y / 10)}_${(poi.name ?? '').toLowerCase()}`,
+    };
+    pois.push(entry);
+    const key = `${Math.floor(poi.x / CATCHMENT_GRID_CELL_M)}_${Math.floor(poi.y / CATCHMENT_GRID_CELL_M)}`;
+    let bucket = poiGrid.get(key);
+    if (!bucket) {
+      bucket = [];
+      poiGrid.set(key, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const index: TileCatchmentIndex = {
+    cellSize: CATCHMENT_GRID_CELL_M,
+    buildings,
+    buildingGrid,
+    pois,
+    poiGrid,
+  };
+  tileCatchmentIndexCache.set(tile, index);
+  return index;
+}
+
 /**
  * Estimates residents, jobs/workplaces, and POI counts within a stop's 280m walking catchment
  * directly from real OSM building floor areas and POIs using the same single-source-of-truth
@@ -89,35 +173,15 @@ export function computeStopCatchmentStats(
 ): StopCatchmentSummary {
   const totals = { residents: 0, jobs: 0 };
   const r2 = radiusMeters * radiusMeters;
-
-  for (const tile of Object.values(state.tiles)) {
-    const b = tile.boundsMeters;
-    if (
-      x + radiusMeters < b.minX ||
-      x - radiusMeters > b.maxX ||
-      y + radiusMeters < b.minY ||
-      y - radiusMeters > b.maxY
-    ) {
-      continue;
-    }
-
-    for (const bldg of tile.buildings) {
-      if (bldg.points.length < 3) continue;
-      const { cx, cy, area } = buildingCentroidAndArea(bldg.points);
-      const dx = cx - x;
-      const dy = cy - y;
-      if (dx * dx + dy * dy > r2) continue;
-      const demo = computeBuildingDemographics(bldg.heightMeters, bldg.kind, area);
-      totals.residents += demo.residents;
-      totals.jobs += demo.jobs;
-    }
-  }
-
-  // Deduplicated POI counts by category inside walking catchment
   const seenPoiKeys = new Set<string>();
   const kindCounts = new Map<string, number>();
   let poiCount = 0;
 
+  const minCx = Math.floor((x - radiusMeters) / CATCHMENT_GRID_CELL_M);
+  const maxCx = Math.floor((x + radiusMeters) / CATCHMENT_GRID_CELL_M);
+  const minCy = Math.floor((y - radiusMeters) / CATCHMENT_GRID_CELL_M);
+  const maxCy = Math.floor((y + radiusMeters) / CATCHMENT_GRID_CELL_M);
+
   for (const tile of Object.values(state.tiles)) {
     const b = tile.boundsMeters;
     if (
@@ -128,15 +192,36 @@ export function computeStopCatchmentStats(
     ) {
       continue;
     }
-    for (const poi of tile.pois) {
-      const dx = poi.x - x;
-      const dy = poi.y - y;
-      if (dx * dx + dy * dy > r2) continue;
-      const gridKey = `${poi.kind}_${Math.round(poi.x / 10)}_${Math.round(poi.y / 10)}_${(poi.name ?? '').toLowerCase()}`;
-      if (seenPoiKeys.has(gridKey)) continue;
-      seenPoiKeys.add(gridKey);
-      poiCount += 1;
-      kindCounts.set(poi.kind, (kindCounts.get(poi.kind) ?? 0) + 1);
+
+    const idx = getTileCatchmentIndex(tile);
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        const key = `${cx}_${cy}`;
+        const bBucket = idx.buildingGrid.get(key);
+        if (bBucket) {
+          for (let i = 0; i < bBucket.length; i++) {
+            const bldg = bBucket[i];
+            const dx = bldg.cx - x;
+            const dy = bldg.cy - y;
+            if (dx * dx + dy * dy > r2) continue;
+            totals.residents += bldg.residents;
+            totals.jobs += bldg.jobs;
+          }
+        }
+        const pBucket = idx.poiGrid.get(key);
+        if (pBucket) {
+          for (let i = 0; i < pBucket.length; i++) {
+            const poi = pBucket[i];
+            const dx = poi.x - x;
+            const dy = poi.y - y;
+            if (dx * dx + dy * dy > r2) continue;
+            if (seenPoiKeys.has(poi.dedupeKey)) continue;
+            seenPoiKeys.add(poi.dedupeKey);
+            poiCount += 1;
+            kindCounts.set(poi.kind, (kindCounts.get(poi.kind) ?? 0) + 1);
+          }
+        }
+      }
     }
   }
 
@@ -666,29 +751,38 @@ export function computeLineDetailedAnalytics(
     const r2 = STOP_CATCHMENT_RADIUS_M * STOP_CATCHMENT_RADIUS_M;
     const seenLinePois = new Set<string>();
     for (const tile of Object.values(state.tiles)) {
-      for (const bldg of tile.buildings) {
-        if (bldg.points.length < 3) continue;
-        const { cx, cy, area } = buildingCentroidAndArea(bldg.points);
-        const inside = lineStopObjs.some((st) => {
-          const dx = cx - st.x;
-          const dy = cy - st.y;
-          return dx * dx + dy * dy <= r2;
-        });
+      const idx = getTileCatchmentIndex(tile);
+      for (let i = 0; i < idx.buildings.length; i++) {
+        const bldg = idx.buildings[i];
+        let inside = false;
+        for (let s = 0; s < lineStopObjs.length; s++) {
+          const st = lineStopObjs[s];
+          const dx = bldg.cx - st.x;
+          const dy = bldg.cy - st.y;
+          if (dx * dx + dy * dy <= r2) {
+            inside = true;
+            break;
+          }
+        }
         if (!inside) continue;
-        const demo = computeBuildingDemographics(bldg.heightMeters, bldg.kind, area);
-        lineCatchment.residents += demo.residents;
-        lineCatchment.jobs += demo.jobs;
+        lineCatchment.residents += bldg.residents;
+        lineCatchment.jobs += bldg.jobs;
       }
-      for (const poi of tile.pois) {
-        const inside = lineStopObjs.some((st) => {
+      for (let i = 0; i < idx.pois.length; i++) {
+        const poi = idx.pois[i];
+        let inside = false;
+        for (let s = 0; s < lineStopObjs.length; s++) {
+          const st = lineStopObjs[s];
           const dx = poi.x - st.x;
           const dy = poi.y - st.y;
-          return dx * dx + dy * dy <= r2;
-        });
+          if (dx * dx + dy * dy <= r2) {
+            inside = true;
+            break;
+          }
+        }
         if (!inside) continue;
-        const pk = `${poi.kind}_${Math.round(poi.x / 10)}_${Math.round(poi.y / 10)}_${(poi.name ?? '').toLowerCase()}`;
-        if (!seenLinePois.has(pk)) {
-          seenLinePois.add(pk);
+        if (!seenLinePois.has(poi.dedupeKey)) {
+          seenLinePois.add(poi.dedupeKey);
           totalCatchmentPois += 1;
         }
       }

@@ -3,6 +3,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import type { NormalizedTileData, RoadClass, RoadGraph, Vec2 } from '../../core/types/map';
 import type { LineLeg } from '../../core/state';
 import type { SceneMaterialLibrary } from '../materials';
+import { freezeStaticSubtree, simplifyPolyline2D } from '../sceneUtils';
 
 const ROAD_SURFACE_COLORS: Record<RoadClass, THREE.Color> = {
   motorway: new THREE.Color(0x7c98be),
@@ -39,13 +40,16 @@ function buildMiterRibbonGeometry(
 ): THREE.BufferGeometry | null {
   if (points.length < 2) return null;
 
-  const pts: Vec2[] = [points[0]];
+  const deduped: Vec2[] = [points[0]];
   for (let i = 1; i < points.length; i++) {
-    const prev = pts[pts.length - 1];
+    const prev = deduped[deduped.length - 1];
     if (Math.hypot(points[i].x - prev.x, points[i].y - prev.y) > 0.25) {
-      pts.push(points[i]);
+      deduped.push(points[i]);
     }
   }
+  if (deduped.length < 2) return null;
+  // Gentle micro-segment cleanup preserving exact start/end endpoints (junctions & tile edges)
+  const pts = deduped.length > 3 ? simplifyPolyline2D(deduped, 0.55, false) : deduped;
   if (pts.length < 2) return null;
 
   const halfW = width * 0.5;
@@ -610,6 +614,8 @@ export function buildTileRoadsGroup(
     group.add(arrowMesh);
     disposables.push(arrowGeo);
   }
+
+  freezeStaticSubtree(group);
 
   return {
     group,

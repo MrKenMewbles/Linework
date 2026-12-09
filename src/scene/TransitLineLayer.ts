@@ -14,6 +14,7 @@ import {
   type DirectedEdgeStep,
   type SmoothRibbonSample,
 } from './builders/buildRoads';
+import { freezeStaticSubtree } from './sceneUtils';
 
 interface RibbonSlot {
   width: number;
@@ -364,6 +365,7 @@ export class TransitLineLayer {
 
   constructor(materials: SceneMaterialLibrary) {
     this.materials = materials;
+    freezeStaticSubtree(this.root);
   }
 
   setVisible(visible: boolean): void {
@@ -1250,6 +1252,7 @@ export class TransitLineLayer {
     addMergedShared(catenaryArmGeos, this.materials.catenaryArm, 14);
     addMergedShared(trolleyWireGeos, this.materials.trolleyWire, 16);
     addMergedShared(tramWireGeos, this.materials.tramWire, 16);
+    freezeStaticSubtree(this.root);
   }
 
   dispose(): void {

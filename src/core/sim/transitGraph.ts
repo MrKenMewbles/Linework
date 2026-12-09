@@ -376,14 +376,54 @@ export class TransitRouter {
       }
     }
 
-    // 2. Pedestrian transfer edges between distinct nearby stops (<= 150m)
+    // 2. Pedestrian transfer edges between distinct nearby stops (<= 150m) via O(Stops) spatial grid
     const stops = Object.values(state.stops);
+    const cellSize = Math.max(1, MAX_TRANSFER_WALK_METERS);
+    const maxDistSq = MAX_TRANSFER_WALK_METERS * MAX_TRANSFER_WALK_METERS;
+    const grid = new Map<string, number[]>();
+
     for (let i = 0; i < stops.length; i++) {
-      for (let j = i + 1; j < stops.length; j++) {
-        const a = stops[i];
-        const b = stops[j];
-        const d = Math.hypot(a.x - b.x, a.y - b.y);
-        if (d <= MAX_TRANSFER_WALK_METERS) {
+      const s = stops[i];
+      const cx = Math.floor(s.x / cellSize);
+      const cy = Math.floor(s.y / cellSize);
+      const key = `${cx}_${cy}`;
+      let bucket = grid.get(key);
+      if (!bucket) {
+        bucket = [];
+        grid.set(key, bucket);
+      }
+      bucket.push(i);
+    }
+
+    const neighborIndices: number[] = [];
+    for (let i = 0; i < stops.length; i++) {
+      const a = stops[i];
+      const cx = Math.floor(a.x / cellSize);
+      const cy = Math.floor(a.y / cellSize);
+      neighborIndices.length = 0;
+
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const bucket = grid.get(`${cx + dx}_${cy + dy}`);
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k++) {
+            const j = bucket[k];
+            if (j > i) neighborIndices.push(j);
+          }
+        }
+      }
+
+      if (neighborIndices.length > 1) {
+        neighborIndices.sort((p, q) => p - q);
+      }
+
+      for (let k = 0; k < neighborIndices.length; k++) {
+        const b = stops[neighborIndices[k]];
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= maxDistSq) {
+          const d = Math.sqrt(dSq);
           const pureWalkSec = d / WALK_SPEED_MPS;
           const walkWeightSec = pureWalkSec + TRANSFER_PENALTY_SEC;
           addEdge(a.id, {
@@ -616,17 +656,10 @@ export class TransitRouter {
   }
 
   /**
-   * Returns up to K=3 best routes with distinct firstLineId (sorted by ascending generalizedCostSec),
-   * pruning alternatives worse than 1.75x the best option.
+   * Ensures the cached transit graph matches current inter-company, traffic, and crowding state.
+   * Call once before a batch of `getStopTree` queries to avoid redundant crowding scans.
    */
-  findRoutes(
-    state: WorldState,
-    originStopId: string,
-    destinationStopId: string,
-    allowInitialWalk = false,
-    restrictCompanyId?: string
-  ): TransitRouteDecision[] {
-    if (originStopId === destinationStopId) return [];
+  ensureUpToDate(state: WorldState): void {
     const trafficBucket = getTrafficTimeBucket(state.simTimeSec);
     const crowdingSig = this.computeCrowdingSignature(state);
     if (
@@ -645,7 +678,18 @@ export class TransitRouter {
       }
       this.rebuild(state);
     }
+  }
 
+  /**
+   * Returns the cached 1-to-all destination map for an origin stop (caller must have called `ensureUpToDate`
+   * for the current state, or use `findRoutes`).
+   */
+  getStopTree(
+    state: WorldState,
+    originStopId: string,
+    allowInitialWalk = false,
+    restrictCompanyId?: string
+  ): Map<string, TransitRouteDecision[]> {
     const effectiveRestrict =
       !state.allowInterCompanyTransfers && restrictCompanyId ? restrictCompanyId : '';
     const treeKey = `${originStopId}|${allowInitialWalk ? 1 : 0}|${effectiveRestrict}`;
@@ -660,8 +704,23 @@ export class TransitRouter {
       );
       this.treeCache.set(treeKey, tree);
     }
+    return tree;
+  }
 
-    return tree.get(destinationStopId) ?? [];
+  /**
+   * Returns up to K=3 best routes with distinct firstLineId (sorted by ascending generalizedCostSec),
+   * pruning alternatives worse than 1.75x the best option.
+   */
+  findRoutes(
+    state: WorldState,
+    originStopId: string,
+    destinationStopId: string,
+    allowInitialWalk = false,
+    restrictCompanyId?: string
+  ): TransitRouteDecision[] {
+    if (originStopId === destinationStopId) return [];
+    this.ensureUpToDate(state);
+    return this.getStopTree(state, originStopId, allowInitialWalk, restrictCompanyId).get(destinationStopId) ?? [];
   }
 
   findRoute(

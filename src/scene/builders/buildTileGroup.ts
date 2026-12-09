@@ -1,13 +1,18 @@
 import * as THREE from 'three';
 import type { NormalizedTileData } from '../../core/types/map';
 import type { SceneMaterialLibrary } from '../materials';
+import { freezeStaticSubtree, type LabelsDetailMode } from '../sceneUtils';
 import { buildTileLandcoverMesh } from './buildLandcover';
 import { buildTileRoadsGroup } from './buildRoads';
 import { buildTileBuildingsGroup } from './buildBuildings';
 import { buildTileStreetLabelsGroup } from './buildStreetLabels';
-import { buildTilePoiIconsGroup, type PoiLodFrameBudget } from './buildPoiIcons';
+import {
+  buildTilePoiIconsGroup,
+  type PoiLodFrameBudget,
+  type PoiSharedResourcePool,
+} from './buildPoiIcons';
 
-export type { PoiLodFrameBudget };
+export type { PoiLodFrameBudget, PoiSharedResourcePool };
 
 export interface TileSceneHandle {
   tileKey: string;
@@ -19,7 +24,8 @@ export interface TileSceneHandle {
     focusX?: number,
     focusZ?: number,
     cameraYaw?: number,
-    poiBudget?: PoiLodFrameBudget
+    poiBudget?: PoiLodFrameBudget,
+    labelsDetail?: LabelsDetailMode
   ) => void;
   dispose: () => void;
 }
@@ -29,14 +35,16 @@ export interface TileSceneHandle {
  * - Baked 512x512 CanvasTexture landcover (Y=0.00, 1 draw call)
  * - Batched roads + tram rails + junction caps + bridges + tunnels
  * - Windowless 3D architectural buildings with courtyard holes (<=8 draw calls)
- * - Real OSM road-aligned street names & POI icon badges with zoom LOD
+ * - Packed-atlas road-aligned street names & pooled POI icon badges with zoom LOD
+ * Entire tile subtree is frozen (`matrixAutoUpdate = false; matrixWorldAutoUpdate = false`).
  */
 export function buildTileGroup(
   tile: NormalizedTileData,
   materials: SceneMaterialLibrary,
   maxAnisotropy: number,
   isMobile = false,
-  ignoreOneWay = false
+  ignoreOneWay = false,
+  poiPool?: PoiSharedResourcePool
 ): TileSceneHandle {
   const group = new THREE.Group();
   group.name = `tile_${tile.tileKey}`;
@@ -45,7 +53,7 @@ export function buildTileGroup(
   const roads = buildTileRoadsGroup(tile, materials, ignoreOneWay);
   const buildings = buildTileBuildingsGroup(tile.buildings, materials);
   const streetLabels = buildTileStreetLabelsGroup(tile, maxAnisotropy, isMobile);
-  const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy, isMobile);
+  const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy, isMobile, poiPool);
 
   group.add(landcover.mesh);
   group.add(roads.group);
@@ -53,16 +61,8 @@ export function buildTileGroup(
   group.add(streetLabels.group);
   group.add(poiIcons.group);
 
-  // Bake static world matrices once and disable per-frame matrix recomputation on static geometry
-  group.updateMatrixWorld(true);
-  const freezeStaticSubtree = (root: THREE.Object3D): void => {
-    root.traverse((obj) => {
-      obj.matrixAutoUpdate = false;
-    });
-  };
-  freezeStaticSubtree(landcover.mesh);
-  freezeStaticSubtree(roads.group);
-  freezeStaticSubtree(buildings.group);
+  // Bake all static world matrices once and disable per-frame traversal across the entire tile
+  freezeStaticSubtree(group);
 
   const centerX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const centerZ = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
@@ -77,10 +77,11 @@ export function buildTileGroup(
       focusX = 0,
       focusZ = 0,
       cameraYaw = -0.32,
-      poiBudget?: PoiLodFrameBudget
+      poiBudget?: PoiLodFrameBudget,
+      labelsDetail: LabelsDetailMode = 'all'
     ) => {
-      streetLabels.updateForCameraDistance(cameraDistance, cameraYaw);
-      poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ, poiBudget);
+      streetLabels.updateForCameraDistance(cameraDistance, cameraYaw, labelsDetail);
+      poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ, poiBudget, labelsDetail);
     },
     dispose: () => {
       landcover.dispose();
