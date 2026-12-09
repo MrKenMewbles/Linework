@@ -82,6 +82,16 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
     snapshot.day === 1 ? Math.max(0, daySec - DAY1_START_SEC) : daySec;
   const elapsedPct = Math.min(100, Math.round((elapsedTodaySec / 86400) * 100));
 
+  // Real daily operational telemetry (with safe ?? 0 fallbacks for legacy saves)
+  const drivenKm = activeLedger.totalDrivenKm ?? 0;
+  const seatKmDelivered = activeLedger.seatKmDelivered ?? 0;
+  const drivenPaxKm = activeLedger.drivenPaxKm ?? 0;
+  const paidPaxKm = activeLedger.totalPaxKm ?? 0;
+  const avgLoadPct =
+    seatKmDelivered > 0 ? Math.min(100, Math.round((drivenPaxKm / seatKmDelivered) * 100)) : 0;
+  const avgTripKm =
+    activeLedger.passengersCarried > 0 ? paidPaxKm / activeLedger.passengersCarried : 0;
+
   return (
     <>
       {/* Clear Itemized Daily Report */}
@@ -240,6 +250,12 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
           </div>
         </div>
 
+        {/* Compact daily fleet telemetry */}
+        <div className="pt-1.5 border-t border-slate-800/80 text-[11px] text-slate-400 font-mono tabular-nums">
+          Пробег: {drivenKm.toFixed(1)} км · Ср. загрузка: {avgLoadPct}% · Ср. поездка:{' '}
+          {avgTripKm.toFixed(2)} км
+        </div>
+
         {/* Full-day projected run-rate summary */}
         {!showingYesterday && (
           <div className="flex items-center justify-between pt-2 border-t border-slate-800/90 text-[11px]">
@@ -247,7 +263,7 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
               Прогноз за полные сутки
               <InfoTip
                 align="left"
-                text="Оценка суточного баланса с учётом полных суточных ставок обслуживания и текущего пассажиропотока."
+                text="Оценка суточного операционного баланса с учётом полных ставок обслуживания и текущего пассажиропотока (без разовых контрактов и бонусов)."
               />
             </span>
             <span
@@ -279,7 +295,7 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
           type="range"
           min={MIN_FARE_CENTS}
           max={MAX_FARE_CENTS}
-          step={5}
+          step={10}
           value={globalFareDraft}
           onChange={(e) => setGlobalFareDraft(Number(e.target.value))}
           className="w-full accent-sky-400 cursor-pointer"

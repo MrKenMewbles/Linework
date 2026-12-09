@@ -19,6 +19,9 @@ export function createEmptyLedger(day: number): DailyLedger {
     fareRevenueCents: 0,
     subsidyRevenueCents: 0,
     totalPaxKm: 0,
+    totalDrivenKm: 0,
+    seatKmDelivered: 0,
+    drivenPaxKm: 0,
     eventBonusCents: 0,
     busUpkeepCents: 0,
     busFuelCents: 0,
@@ -50,8 +53,8 @@ export function createEmptyLinePerformance(lineId: string): LinePerformance {
 }
 
 export function computeLedgerOperatingSurplusCents(ledger: DailyLedger): number {
-  const revenue =
-    ledger.fareRevenueCents + (ledger.subsidyRevenueCents ?? 0) + ledger.eventBonusCents;
+  // Exclude one-time eventBonusCents (contracts, grants, concert bonuses) so operating surplus reflects recurring transit performance
+  const revenue = ledger.fareRevenueCents + (ledger.subsidyRevenueCents ?? 0);
   const opex =
     ledger.busUpkeepCents +
     ledger.busFuelCents +
@@ -322,9 +325,7 @@ export class FinanceManager {
     let targetDailySurplus = 0;
     const minProjectionWindowSec = 1800; // 30 in-game minutes soft minimum
     const todayRevenue =
-      company.todayLedger.fareRevenueCents +
-      (company.todayLedger.subsidyRevenueCents ?? 0) +
-      company.todayLedger.eventBonusCents;
+      company.todayLedger.fareRevenueCents + (company.todayLedger.subsidyRevenueCents ?? 0);
 
     if (history.length > 0) {
       const recent = history.slice(-3);

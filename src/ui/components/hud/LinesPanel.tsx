@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  ECONOMY_CONFIG,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
   TRANSIT_MODE_LABELS,
@@ -562,7 +563,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                   Тариф
                   <InfoTip
                     align="left"
-                    text="Базовый справедливый тариф €0.25/км = 100% спроса (+€0.30/км субсидия города). Дешевле — едет больше людей, дороже — пассажиры отказываются от поездок."
+                    text={`Базовый справедливый тариф €${(ECONOMY_CONFIG.defaultFarePerKmCents / 100).toFixed(2)}/км = 100% спроса (+€${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км субсидия города). Дешевле — едет больше людей, дороже — пассажиры отказываются от поездок.`}
                   />
                 </span>
                 <div className="flex items-center gap-1.5">
@@ -570,12 +571,12 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     onClick={() =>
                       onSetLineFare(
                         selectedLine.id,
-                        Math.max(MIN_FARE_CENTS, selectedLine.fareCents - 5)
+                        Math.max(MIN_FARE_CENTS, selectedLine.fareCents - 10)
                       )
                     }
                     disabled={selectedLine.fareCents <= MIN_FARE_CENTS}
                     className="w-6 h-6 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center justify-center cursor-pointer"
-                    title="Дешевле (-€0.05/км)"
+                    title="Дешевле (-€0.10/км)"
                     aria-label="Снизить тариф за км"
                   >
                     <Minus className="w-3 h-3" />
@@ -587,12 +588,12 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     onClick={() =>
                       onSetLineFare(
                         selectedLine.id,
-                        Math.min(MAX_FARE_CENTS, selectedLine.fareCents + 5)
+                        Math.min(MAX_FARE_CENTS, selectedLine.fareCents + 10)
                       )
                     }
                     disabled={selectedLine.fareCents >= MAX_FARE_CENTS}
                     className="w-6 h-6 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center justify-center cursor-pointer"
-                    title="Дороже (+€0.05/км)"
+                    title="Дороже (+€0.10/км)"
                     aria-label="Повысить тариф за км"
                   >
                     <Plus className="w-3 h-3" />

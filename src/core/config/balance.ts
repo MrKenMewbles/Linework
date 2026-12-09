@@ -48,22 +48,24 @@ export const TIME_CONFIG = {
 
 const CIRCUITY = 1.28;
 const COMMERCIAL_SPEED_RATIO = 0.44;
-const DEFAULT_FARE_PER_KM_CENTS = 25; // €0.25 / straight-line km
-const MIN_FARE_PER_KM_CENTS = 10; // €0.10 / km
-const MAX_FARE_PER_KM_CENTS = 80; // €0.80 / km
-const SUBSIDY_PER_KM_CENTS = 30; // €0.30 / straight-line km from city
+const DEFAULT_FARE_PER_KM_CENTS = 80; // €0.80 / straight-line km
+const MIN_FARE_PER_KM_CENTS = 30; // €0.30 / km
+const MAX_FARE_PER_KM_CENTS = 250; // €2.50 / km
+const SUBSIDY_PER_KM_CENTS = 70; // €0.70 / straight-line km from city
 const MIN_PAID_DISTANCE_KM = 0.15; // trips shorter than 150 m are unpaid
 
 const YIELD_PER_DRIVEN_PAX_KM_CENTS =
-  (DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS) / CIRCUITY; // 42.96875
+  (DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS) / CIRCUITY; // 117.1875
 
 const BE_LOAD_24H = 0.28;
+const BE_VEHICLE_OPEX_SHARE = 0.92; // 92% of 28% BE load -> vehicle OPEX (25.76% load)
+const BE_STOPS_OPEX_SHARE = 0.08; // 8% (~2% per stop × 4 stops) -> stop upkeep (2.24% load)
 const GOOD_LOAD_24H = 0.48;
 const ACTIONS_PER_REAL_MIN_REF_BUS = 0.06;
 const VEHICLE_COST_ACTIONS = 5.0;
 
 const REF_BUS_CAPACITY = 55;
-const REF_BUS_MAX_SPEED_KMH = 46;
+const REF_BUS_MAX_SPEED_KMH = 50;
 
 /** Driven km per real minute at 2x cruise speed for a vehicle with given maxSpeedKmh */
 export function kmPerRealMinAt2x(maxSpeedKmh: number): number {
@@ -75,7 +77,7 @@ export function kmPerRealMinAt2x(maxSpeedKmh: number): number {
   );
 }
 
-/** Linear transport power relative to the reference 55-seat / 46 km/h diesel bus */
+/** Linear transport power relative to the reference 55-seat / 50 km/h diesel bus */
 export function computeVehiclePower(
   capacity: number,
   maxSpeedKmh: number,
@@ -86,16 +88,20 @@ export function computeVehiclePower(
   );
 }
 
-const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH); // 3.77813...
-const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN; // 207.7973...
+const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH); // 4.10666...
+const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN; // 225.8666...
+/** Full 28% line break-even OPEX budget for reference diesel (vehicle 92% + stops 8%) */
+const REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS =
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H; // 7411.25
+/** Vehicle-only OPEX (92% of BE_LOAD_24H) so 4 stops take the remaining 8% without pushing lines over 28% */
 const REF_OPEX_PER_REAL_MIN_CENTS =
-  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H; // 2500.056...
+  REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS * BE_VEHICLE_OPEX_SHARE; // 6818.35
 const REF_GROSS_GOOD_PER_REAL_MIN_CENTS =
-  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H; // 4285.811...
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H; // 12705.0
 const REF_NET_PER_REAL_MIN_CENTS =
-  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_OPEX_PER_REAL_MIN_CENTS; // 1785.755...
+  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS; // 5293.75
 
-/** Universal unit of economic action (frozen on Normal difficulty: 29,763 cents ≈ €297.63) */
+/** Universal unit of economic action (frozen on Normal difficulty: 88,229 cents ≈ €882.29) */
 export const ACTION_COST_CENTS = Math.round(
   REF_NET_PER_REAL_MIN_CENTS / ACTIONS_PER_REAL_MIN_REF_BUS,
 );
@@ -410,8 +416,8 @@ export const DEMAND_CONFIG = {
     maxTransitHops: 3,
     maxAltRoutes: 3,
     maxAltCostRatio: 1.75,
-    /** Scaled for per-km fare (25c/km default instead of legacy 180c flat ticket) */
-    fareUtilityPerCentSec: 3.5,
+    /** Scaled for per-km fare (80c/km default, preserving relative line-vs-line elasticity) */
+    fareUtilityPerCentSec: 1.1,
     stopDwellEstimateSec: 12,
     minHeadwaySec: 90,
     maxHeadwaySec: 2600,
@@ -461,7 +467,7 @@ export type VehiclePropulsion = "diesel" | "electric" | "trolleybus" | "tram";
 
 /**
  * Single source of truth for EVERY vehicle price and running cost (per ECONOMY_DESIGN.md).
- * All models scale strictly linearly by transport power `(capacity * maxSpeedKmh) / (55 * 46)`
+ * All models scale strictly linearly by transport power `(capacity * maxSpeedKmh) / (55 * 50)`
  * anchored to `ACTION_COST_CENTS` on Normal difficulty in 2x real minutes.
  */
 export const VEHICLE_ECONOMICS = {
@@ -472,6 +478,8 @@ export const VEHICLE_ECONOMICS = {
   minPaidDistanceKm: MIN_PAID_DISTANCE_KM,
   yieldPerDrivenPaxKmCents: YIELD_PER_DRIVEN_PAX_KM_CENTS,
   beLoad24h: BE_LOAD_24H,
+  beVehicleOpexShare: BE_VEHICLE_OPEX_SHARE,
+  beStopsOpexShare: BE_STOPS_OPEX_SHARE,
   goodLoad24h: GOOD_LOAD_24H,
   actionsPerRealMinRefBus: ACTIONS_PER_REAL_MIN_REF_BUS,
   vehicleCostActions: VEHICLE_COST_ACTIONS,
@@ -479,6 +487,7 @@ export const VEHICLE_ECONOMICS = {
   refBusMaxSpeedKmh: REF_BUS_MAX_SPEED_KMH,
   refKmPerRealMinAt2x: REF_KM_PER_REAL_MIN,
   refSeatKmPerRealMin: REF_SEAT_KM_PER_REAL_MIN,
+  refTotalBeOpexPerRealMinCents: REF_TOTAL_BE_OPEX_PER_REAL_MIN_CENTS,
   refOpexPerRealMinCents: REF_OPEX_PER_REAL_MIN_CENTS,
   refGrossGoodPerRealMinCents: REF_GROSS_GOOD_PER_REAL_MIN_CENTS,
   refNetPerRealMinCents: REF_NET_PER_REAL_MIN_CENTS,
@@ -498,11 +507,11 @@ export const VEHICLE_ECONOMICS = {
 export const OPEX_CALIBRATION = VEHICLE_ECONOMICS;
 
 export interface VehicleEconomics {
-  /** Relative transport power vs. reference diesel (55 seats * 46 km/h) */
+  /** Relative transport power vs. reference diesel (55 seats * 50 km/h) */
   power: number;
-  /** Total OPEX per real minute at 2x cruise speed (Normal difficulty) */
+  /** Total vehicle OPEX per real minute at 2x cruise speed (Normal difficulty, 92% of BE_LOAD_24H) */
   opexPerRealMinCents: number;
-  /** Total target daily OPEX over 1 game day (30 real min at 2x, Normal difficulty) */
+  /** Total target daily vehicle OPEX over 1 game day (30 real min at 2x, Normal difficulty) */
   dailyOpexCents: number;
   /** Fixed daily upkeep portion (1 - fuelShare), rounded to 100 cents */
   dailyUpkeepCents: number;
@@ -514,7 +523,7 @@ export interface VehicleEconomics {
 
 /**
  * Derives purchase price and running costs strictly linearly from vehicle power
- * `power(v) = (capacity * maxSpeedKmh) / (55 * 46)` and `ACTION_COST_CENTS`.
+ * `power(v) = (capacity * maxSpeedKmh) / (55 * 50)` and `ACTION_COST_CENTS`.
  */
 export function deriveVehicleEconomics(
   capacity: number,
@@ -579,7 +588,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Микроавтобус",
     shortName: "Мини",
     capacity: 22,
-    maxSpeedKmh: 48,
+    maxSpeedKmh: 50,
     lengthMeters: 7.4,
     unlockStars: 1,
     fuelShare: FUEL.diesel,
@@ -591,7 +600,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Городской автобус",
     shortName: "Автобус",
     capacity: 55,
-    maxSpeedKmh: 46,
+    maxSpeedKmh: 50,
     lengthMeters: 12.0,
     unlockStars: 1,
     fuelShare: FUEL.diesel,
@@ -604,7 +613,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Сочленённая гармошка",
     shortName: "Гармошка",
     capacity: 95,
-    maxSpeedKmh: 40,
+    maxSpeedKmh: 50,
     lengthMeters: 18.0,
     unlockStars: 2,
     fuelShare: FUEL.diesel,
@@ -617,7 +626,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Электробус",
     shortName: "Электро",
     capacity: 68,
-    maxSpeedKmh: 46,
+    maxSpeedKmh: 50,
     lengthMeters: 12.6,
     unlockStars: 3,
     fuelShare: FUEL.electric,
@@ -630,7 +639,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Городской троллейбус",
     shortName: "Троллейбус",
     capacity: 74,
-    maxSpeedKmh: 48,
+    maxSpeedKmh: 50,
     lengthMeters: 12.2,
     unlockStars: 1,
     fuelShare: FUEL.trolleybus,
@@ -643,7 +652,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Троллейбус-гармошка",
     shortName: "Тб-18",
     capacity: 120,
-    maxSpeedKmh: 42,
+    maxSpeedKmh: 50,
     lengthMeters: 18.2,
     unlockStars: 2,
     fuelShare: FUEL.trolleybus,
@@ -656,7 +665,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Классический трамвай T3",
     shortName: "Трамвай T3",
     capacity: 150,
-    maxSpeedKmh: 44,
+    maxSpeedKmh: 50,
     lengthMeters: 15.8,
     unlockStars: 1,
     fuelShare: FUEL.tram,
@@ -669,7 +678,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Низкопольный трамвай 15T",
     shortName: "Трамвай 15T",
     capacity: 215,
-    maxSpeedKmh: 52,
+    maxSpeedKmh: 50,
     lengthMeters: 23.5,
     unlockStars: 2,
     fuelShare: FUEL.tram,
@@ -749,50 +758,54 @@ export const CONTRACT_CONFIG = {
 export const ECONOMY_CONFIG = {
   /** Universal action cost anchor (Normal difficulty, 2x real minutes) */
   actionCostCents: ACTION_COST_CENTS,
-  /** Starting cash on Normal: round10000(35.0 * A) = 1,420,000 (€14,200) */
+  /** Starting cash on Normal: round10000(35.0 * A) = 3,090,000 (€30,900) */
   startingCashCents: round10000(35.0 * ACTION_COST_CENTS),
-  /** Passenger distance fare per straight-line km (€0.25/km) */
+  /** Passenger distance fare per straight-line km (€0.80/km) */
   defaultFarePerKmCents: DEFAULT_FARE_PER_KM_CENTS,
-  /** Backward-compatible alias for defaultFarePerKmCents (25 cents/km) */
+  /** Backward-compatible alias for defaultFarePerKmCents (80 cents/km) */
   defaultFareCents: DEFAULT_FARE_PER_KM_CENTS,
   minFareCents: MIN_FARE_PER_KM_CENTS,
   maxFareCents: MAX_FARE_PER_KM_CENTS,
-  /** Municipal distance subsidy per straight-line pax-km (€0.30/km) */
+  /** Municipal distance subsidy per straight-line pax-km (€0.70/km) */
   subsidyPerKmCents: SUBSIDY_PER_KM_CENTS,
   /** Minimum straight-line journey distance (km) eligible for payment (150 m) */
   minPaidDistanceKm: MIN_PAID_DISTANCE_KM,
   /** Average road-to-straight-line circuity ratio */
   circuity: CIRCUITY,
   /** Infrastructure CAPEX (strictly derived from ACTION_COST_CENTS) */
-  stopBuildCostCents: round1000(1.0 * ACTION_COST_CENTS), // 41,000
-  tramStopBuildCostCents: round1000(1.6 * ACTION_COST_CENTS), // 65,000
-  busLaneCostPer100mCents: BUS_LANE_COST_PER_100M_CENTS, // 10,000
-  catenaryCostPer100mCents: round500(0.35 * ACTION_COST_CENTS), // 14,000
-  tramTrackCostPer100mCents: round500(0.75 * ACTION_COST_CENTS), // 30,000
-  /** Daily infrastructure upkeep over 1 game day (30 real min at 2x) */
+  stopBuildCostCents: round1000(1.0 * ACTION_COST_CENTS), // 88,000 (€880)
+  tramStopBuildCostCents: round1000(1.6 * ACTION_COST_CENTS), // 141,000 (€1,410)
+  busLaneCostPer100mCents: BUS_LANE_COST_PER_100M_CENTS, // 22,000 (€220)
+  catenaryCostPer100mCents: round500(0.35 * ACTION_COST_CENTS), // 31,000 (€310)
+  tramTrackCostPer100mCents: round500(0.75 * ACTION_COST_CENTS), // 66,000 (€660)
+  /**
+   * Daily infrastructure upkeep over 1 game day (30 real min at 2x).
+   * Bus stop upkeep (~€18/day) is calibrated to ~2% of a minibus's 28% BE budget
+   * so 4 stops take the remaining 8% alongside 92% vehicle OPEX (total BE = 28%).
+   */
   stopDailyUpkeepCents: Math.round(
-    0.002 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
-  ), // 2,435
+    0.00068 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 1,800 (€18/day)
   tramStopDailyUpkeepCents: Math.round(
-    0.0035 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
-  ), // 4,261
+    0.0012 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 3,176 (€31.76/day)
   busLaneDailyUpkeepPer100mCents: Math.round(
     0.0005 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
-  ), // 609
+  ), // 1,323 (€13.23/day)
   catenaryDailyUpkeepPer100mCents: Math.round(
     0.0007 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
-  ), // 852
+  ), // 1,853 (€18.53/day)
   tramTrackDailyUpkeepPer100mCents: Math.round(
     0.0015 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
-  ), // 1,826
+  ), // 3,970 (€39.70/day)
   /** 50% refund when dismantling a stop */
   stopRefundRatio: 0.5,
   /** 65% refund when selling a vehicle */
   busSaleRefundRatio: 0.65,
-  /** Base district unlock cost: round5000(10.0 * A) = 405,000 (€4,050) */
+  /** Base district unlock cost: round5000(10.0 * A) = 880,000 (€8,800) */
   baseTileUnlockCostCents: round5000(10.0 * ACTION_COST_CENTS),
   tileUnlockGrowthFactor: 1.22,
-  /** One-time municipal crisis bailout: round5000(5.0 * A) = 205,000 (€2,050) */
+  /** One-time municipal crisis bailout: round5000(5.0 * A) = 440,000 (€4,400) */
   crisisGrantCents: round5000(5.0 * ACTION_COST_CENTS),
   crisisGrantMaxCashCents: round5000(2.5 * ACTION_COST_CENTS),
   maxActiveLoans: 3,
@@ -836,12 +849,12 @@ export function scaleOpexCents(
 }
 
 /**
- * Transit distance-fare price elasticity (anchored to defaultFareCents = €0.25/km):
- *  - €0.25/km (fair city price) => 1.00 (100% ridership)
- *  - €0.10/km => ~1.41 (141% ridership)
- *  - €0.40/km => ~0.56 (56% ridership)
- *  - €0.60/km => ~0.18 (18% ridership)
- *  - €0.80/km => <= 0.05 (almost nobody rides)
+ * Transit distance-fare price elasticity (anchored to defaultFareCents = €0.80/km):
+ *  - €0.80/km (fair city price) => 1.00 (100% ridership)
+ *  - €0.30/km => ~1.43 (143% ridership)
+ *  - €1.30/km => ~0.54 (54% ridership)
+ *  - €1.90/km => ~0.18 (18% ridership)
+ *  - €2.50/km => <= 0.05 (almost nobody rides)
  */
 export function computeFareDemandFactor(
   fareCents: number,

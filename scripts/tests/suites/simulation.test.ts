@@ -485,25 +485,31 @@ export const simulationSuite: SuiteRegistrar = {
         'linePerformance, subsidyRevenueCents, and totalPaxKm preserved across save/load'
       );
 
-      // Legacy save migration: old flat fare (> maxFareCents, e.g. 180c) resets to DEFAULT_FARE_CENTS (25c)
+      // Legacy save migration: old flat fare (> maxFareCents, e.g. 400c) resets to DEFAULT_FARE_CENTS (80c)
       const legacySave = structuredClone(save);
       const legacyLine = legacySave.lines.find((l) => l.id === lineId);
       const legacyCo = legacySave.companies['company-2'];
       assert(legacyLine !== undefined && legacyCo !== undefined, 'Serialized save contains line and company');
-      legacyLine!.fareCents = 180;
+      legacyLine!.fareCents = 400;
       delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).subsidyRevenueCents;
       delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).totalPaxKm;
+      delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).totalDrivenKm;
+      delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).seatKmDelivered;
+      delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).drivenPaxKm;
       const migrated = new CoreEngine(TEST_CITY, [tile], 'company-2', false);
       migrated.loadSerialized(legacySave, [tile]);
       const mws = migrated.getState();
       assert(
         mws.lines[lineId].fareCents === DEFAULT_FARE_CENTS,
-        `Legacy flat fare 180c must migrate to DEFAULT_FARE_CENTS (${DEFAULT_FARE_CENTS}c), got ${mws.lines[lineId].fareCents}`
+        `Legacy out-of-range fare 400c must migrate to DEFAULT_FARE_CENTS (${DEFAULT_FARE_CENTS}c), got ${mws.lines[lineId].fareCents}`
       );
       assert(
         mws.companies['company-2'].todayLedger.subsidyRevenueCents === 0 &&
-          mws.companies['company-2'].todayLedger.totalPaxKm === 0,
-        'Missing subsidyRevenueCents/totalPaxKm in legacy save default cleanly to 0'
+          mws.companies['company-2'].todayLedger.totalPaxKm === 0 &&
+          mws.companies['company-2'].todayLedger.totalDrivenKm === 0 &&
+          mws.companies['company-2'].todayLedger.seatKmDelivered === 0 &&
+          mws.companies['company-2'].todayLedger.drivenPaxKm === 0,
+        'Missing daily ledger metrics in legacy save default cleanly to 0'
       );
     });
   },

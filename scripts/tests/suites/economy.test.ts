@@ -19,7 +19,10 @@ import {
 import { getTimeOfDayDemandMultiplier } from '../../../src/core/sim/demand';
 import { TransitRouter } from '../../../src/core/sim/transitGraph';
 import { getCachedPassengerFlows } from '../../../src/core/sim/passengers';
-import { FinanceManager } from '../../../src/core/economy/finance';
+import {
+  FinanceManager,
+  computeLedgerOperatingSurplusCents,
+} from '../../../src/core/economy/finance';
 import {
   processDailyLoanPayments,
   takeCompanyLoan,
@@ -740,10 +743,14 @@ export const economySuite: SuiteRegistrar = {
         `24h time-of-day demand curve mean must be 1.0 ± 0.01, got ${curveMean.toFixed(4)}`
       );
 
-      // 2) ACTION_COST, linear power(v) scaling across all 8 BUS_MODELS & derived DIFFICULTY_PRESETS opexMult
-      assert(ACTION_COST_CENTS === 29_763, `Expected ACTION_COST_CENTS=29763, got ${ACTION_COST_CENTS}`);
-      assert(ECONOMY_CONFIG.defaultFarePerKmCents === 25, 'Default fare must be €0.25/km');
-      assert(ECONOMY_CONFIG.subsidyPerKmCents === 30, 'City subsidy must be €0.30/km');
+      // 2) ACTION_COST, unified 50 km/h ground limit, 92%/8% BE split, linear power(v) scaling & DIFFICULTY_PRESETS
+      assert(ACTION_COST_CENTS === 88_229, `Expected ACTION_COST_CENTS=88229, got ${ACTION_COST_CENTS}`);
+      assert(ECONOMY_CONFIG.defaultFarePerKmCents === 80, 'Default fare must be €0.80/km');
+      assert(
+        ECONOMY_CONFIG.minFareCents === 30 && ECONOMY_CONFIG.maxFareCents === 250,
+        'Fare bounds must be €0.30..€2.50/km'
+      );
+      assert(ECONOMY_CONFIG.subsidyPerKmCents === 70, 'City subsidy must be €0.70/km');
       assert(
         DIFFICULTY_PRESETS.easy.opexMult === 0.8 &&
           DIFFICULTY_PRESETS.normal.opexMult === 1.0 &&
@@ -760,6 +767,7 @@ export const economySuite: SuiteRegistrar = {
           TIME_CONFIG.gameDayRealMinutesAt2x;
       for (const id of Object.keys(BUS_MODELS) as BusModelId[]) {
         const m = BUS_MODELS[id];
+        assert(m.maxSpeedKmh === 50, `Ground vehicle ${id} must have unified city maxSpeedKmh=50, got ${m.maxSpeedKmh}`);
         const power = computeVehiclePower(m.capacity, m.maxSpeedKmh);
         const dailyOpex =
           m.dailyUpkeepCents +
@@ -775,6 +783,21 @@ export const economySuite: SuiteRegistrar = {
           `Vehicle ${id} purchaseCostCents (${m.purchaseCostCents}) must match linear 5.0*power*ACTION_COST (${expectedCapex})`
         );
       }
+
+      // Minibus 4-stop line combined BE load (92% vehicle + ~8% stops) must stay right at 28%
+      const minibusDailyTotalOpex =
+        BUS_MODELS.minibus.dailyOpexCents + 4 * ECONOMY_CONFIG.stopDailyUpkeepCents;
+      const minibusDailyFullRev =
+        BUS_MODELS.minibus.capacity *
+        kmPerRealMinAt2x(BUS_MODELS.minibus.maxSpeedKmh) *
+        TIME_CONFIG.gameDayRealMinutesAt2x *
+        ((ECONOMY_CONFIG.defaultFarePerKmCents + ECONOMY_CONFIG.subsidyPerKmCents) /
+          ECONOMY_CONFIG.circuity);
+      const minibus4StopBeLoad = minibusDailyTotalOpex / minibusDailyFullRev;
+      assert(
+        Math.abs(minibus4StopBeLoad - 0.28) <= 0.005,
+        `Minibus 4-stop line BE load must stay at ~28% (0.28 ± 0.005), got ${(minibus4StopBeLoad * 100).toFixed(2)}%`
+      );
 
       const buildStop = (engine: CoreEngine, x: number, y: number, name: string, stopKind: 'bus' | 'tram' = 'bus'): string => {
         const ws = engine.getState();
@@ -938,7 +961,7 @@ export const economySuite: SuiteRegistrar = {
             nextAlighStopId: loopStops[2],
             waitTimeSec: 0,
             maxPatienceSec: 1800,
-            fareCents: 25,
+            fareCents: 80,
             isTransfer: false,
           });
         }
@@ -952,6 +975,88 @@ export const economySuite: SuiteRegistrar = {
           `        [Crowding Feedback] base=${baseRoute!.generalizedCostSec.toFixed(0)}s -> occ100%=${crowdedRoute!.generalizedCostSec.toFixed(0)}s -> queue80=${queueRoute!.generalizedCostSec.toFixed(0)}s`
         );
       }
+    });
+
+    test('eventBonusCents does not inflate operatingSurplusCents, and daily ledger tracks mileage, seat-km, and alighted passengers', () => {
+      const tile = makeSyntheticCityTile();
+      const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', true);
+      const ws = engine.getState();
+      const company = ws.companies['company-1'];
+      const finance = new FinanceManager();
+
+      // Advance simulation slightly so day 1 has elapsed time and non-zero driven metrics
+      ws.simTimeSec = TIME_CONFIG.startOfDaySec + 3600;
+      company.todayLedger.fareRevenueCents = 12_000;
+      company.todayLedger.subsidyRevenueCents = 10_000;
+      company.todayLedger.busUpkeepCents = 8_000;
+      company.todayLedger.busFuelCents = 2_000;
+      company.todayLedger.stopUpkeepCents = 1_000;
+      company.todayLedger.eventBonusCents = 0;
+
+      const baseLedgerSurplus = computeLedgerOperatingSurplusCents(company.todayLedger);
+      company.operatingSurplusCents = 0;
+      finance.updateRollingSurplus(ws, company);
+      const baseRollingSurplus = company.operatingSurplusCents;
+
+      // Credit a huge one-time contract / grant bonus via eventBonus
+      const cashBefore = company.cashCents;
+      finance.recordTransaction(company, 'eventBonus', 500_000);
+      assert(
+        company.cashCents === cashBefore + 500_000 &&
+          company.todayLedger.eventBonusCents === 500_000,
+        'eventBonus must still credit company cash and todayLedger.eventBonusCents'
+      );
+
+      const bonusLedgerSurplus = computeLedgerOperatingSurplusCents(company.todayLedger);
+      assert(
+        bonusLedgerSurplus === baseLedgerSurplus,
+        `eventBonusCents must NOT inflate computeLedgerOperatingSurplusCents (${baseLedgerSurplus} vs ${bonusLedgerSurplus})`
+      );
+
+      company.operatingSurplusCents = 0;
+      finance.updateRollingSurplus(ws, company);
+      assert(
+        company.operatingSurplusCents === baseRollingSurplus,
+        `eventBonusCents must NOT inflate company.operatingSurplusCents (${baseRollingSurplus} vs ${company.operatingSurplusCents})`
+      );
+
+      // Also verify multi-day history path excludes eventBonusCents
+      company.ledgerHistory.push({ ...company.todayLedger });
+      company.operatingSurplusCents = 0;
+      ws.day = 2;
+      ws.simTimeSec = 86400 + 10_800;
+      finance.updateRollingSurplus(ws, company);
+      const day2WithBonus = company.operatingSurplusCents;
+
+      company.todayLedger.eventBonusCents = 0;
+      company.ledgerHistory[company.ledgerHistory.length - 1].eventBonusCents = 0;
+      company.operatingSurplusCents = 0;
+      finance.updateRollingSurplus(ws, company);
+      assert(
+        day2WithBonus === company.operatingSurplusCents,
+        `Multi-day updateRollingSurplus must ignore eventBonusCents (${day2WithBonus} vs ${company.operatingSurplusCents})`
+      );
+
+      // Verify real mileage, seatKmDelivered, drivenPaxKm, and alighting-based passengersCarried
+      const simEngine = new CoreEngine(TEST_CITY, [makeDenseEuropeanCityTile()], 'company-1', true);
+      simEngine.dispatch({ type: 'SET_SPEED', companyId: 'company-1', speed: 3 });
+      for (let i = 0; i < 600; i++) {
+        simEngine.advanceRealTime(0.15);
+      }
+      const simLedger = simEngine.getState().companies['company-1'].todayLedger;
+      assert(simLedger.totalDrivenKm > 0.5, `Expected positive totalDrivenKm, got ${simLedger.totalDrivenKm}`);
+      assert(
+        simLedger.seatKmDelivered > simLedger.totalDrivenKm * 10,
+        `Expected seatKmDelivered >= 10x driven km, got ${simLedger.seatKmDelivered}`
+      );
+      assert(
+        simLedger.drivenPaxKm >= 0 && simLedger.drivenPaxKm <= simLedger.seatKmDelivered + 1e-6,
+        `drivenPaxKm (${simLedger.drivenPaxKm}) must be in [0, seatKmDelivered (${simLedger.seatKmDelivered})]`
+      );
+      assert(
+        simLedger.passengersCarried > 0 && simLedger.fareRevenueCents > 0,
+        `Alighted passengersCarried (${simLedger.passengersCarried}) and fareRevenueCents (${simLedger.fareRevenueCents}) must both be positive`
+      );
     });
   },
 };

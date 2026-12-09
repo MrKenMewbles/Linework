@@ -389,6 +389,9 @@ export interface DailyLedger {
   fareRevenueCents: number;
   subsidyRevenueCents: number;
   totalPaxKm: number;
+  totalDrivenKm: number;
+  seatKmDelivered: number;
+  drivenPaxKm: number;
   eventBonusCents: number;
   busUpkeepCents: number;
   busFuelCents: number;

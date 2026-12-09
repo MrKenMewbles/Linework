@@ -403,10 +403,12 @@ export const multiplayerSuite: SuiteRegistrar = {
       evaluateCompanyContracts(ws, compA, router, finance, rng, nextId);
       evaluateCompanyContracts(ws, compB, router, finance, rng, nextId);
       assert(compA.contracts.length === 3, `Company A starts with 3 contracts (got ${compA.contracts.length})`);
+      const minContractReward = ECONOMY_CONFIG.contracts.baseRewardCents;
+      const maxContractReward = ECONOMY_CONFIG.contracts.poiLinkMaxRewardCents;
       for (const c of compA.contracts) {
         assert(
-          c.rewardCashCents >= 80_000 && c.rewardCashCents <= 180_000,
-          `Contract ${c.type} reward €${c.rewardCashCents / 100} should be within €800–€1,800`
+          c.rewardCashCents >= minContractReward && c.rewardCashCents <= maxContractReward,
+          `Contract ${c.type} reward €${c.rewardCashCents / 100} should be within €${minContractReward / 100}–€${maxContractReward / 100}`
         );
       }
 

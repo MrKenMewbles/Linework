@@ -53,11 +53,11 @@ export const routingSuite: SuiteRegistrar = {
       });
       assert(eveningW2H > eveningH2W * 1.35, 'Evening rush flips to favor Work -> Home');
 
-      // Multinomial Logit mode split: Walk vs Private Car vs Public Transit (per-km fares: €0.25 base)
-      const shortWalkHop = computeTransitModeShare(120, 260, 0, 25);
-      const fastDirectTransit = computeTransitModeShare(1200, 320, 0, 25);
-      const slowTransferExpensive = computeTransitModeShare(1200, 1250, 2, 70);
-      const cheapDirect = computeTransitModeShare(1200, 320, 0, 15);
+      // Multinomial Logit mode split: Walk vs Private Car vs Public Transit (per-km fares: €0.80 base)
+      const shortWalkHop = computeTransitModeShare(120, 260, 0, 80);
+      const fastDirectTransit = computeTransitModeShare(1200, 320, 0, 80);
+      const slowTransferExpensive = computeTransitModeShare(1200, 1250, 2, 220);
+      const cheapDirect = computeTransitModeShare(1200, 320, 0, 40);
 
       assert(shortWalkHop < 0.25, `120m trip should mostly walk, got transit share ${shortWalkHop}`);
       assert(
@@ -120,13 +120,13 @@ export const routingSuite: SuiteRegistrar = {
         type: 'SET_LINE_FARE',
         companyId: 'player-1',
         lineId: baseLine.id,
-        fareCents: 75,
+        fareCents: 220,
       });
       engine.dispatch({
         type: 'SET_LINE_FARE',
         companyId: 'company-2',
         lineId: compLineId,
-        fareCents: 15,
+        fareCents: 40,
       });
 
       const router = new TransitRouter();
@@ -471,9 +471,9 @@ export const routingSuite: SuiteRegistrar = {
         'All three lines configured'
       );
 
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 25 });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1bId, fareCents: 25 });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l2Id, fareCents: 40 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 80 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1bId, fareCents: 80 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l2Id, fareCents: 120 });
 
       const bus1 = ws.buses[
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
@@ -528,7 +528,7 @@ export const routingSuite: SuiteRegistrar = {
         nextAlighStopId: stopB,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 25,
+        fareCents: 80,
         isTransfer: false,
       });
 
@@ -557,7 +557,7 @@ export const routingSuite: SuiteRegistrar = {
 
       const distABKm =
         Math.hypot(ws.stops[stopB].x - ws.stops[stopA].x, ws.stops[stopB].y - ws.stops[stopA].y) / 1000;
-      const expectedFare1 = Math.round(distABKm * 25);
+      const expectedFare1 = Math.round(distABKm * 80);
       const expectedSub1 = Math.round(distABKm * ECONOMY_CONFIG.subsidyPerKmCents);
       assert(
         ws.companies['company-1'].todayLedger.fareRevenueCents === rev1Start + expectedFare1 &&
@@ -591,7 +591,7 @@ export const routingSuite: SuiteRegistrar = {
 
       const distBDKm =
         Math.hypot(ws.stops[stopD].x - ws.stops[stopB].x, ws.stops[stopD].y - ws.stops[stopB].y) / 1000;
-      const expectedFare2 = Math.round(distBDKm * 40);
+      const expectedFare2 = Math.round(distBDKm * 120);
       const expectedSub2 = Math.round(distBDKm * ECONOMY_CONFIG.subsidyPerKmCents);
       assert(
         ws.companies['company-2'].todayLedger.fareRevenueCents === rev2Start + expectedFare2 &&
@@ -609,7 +609,7 @@ export const routingSuite: SuiteRegistrar = {
         nextAlighStopId: stopE,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 25,
+        fareCents: 80,
         isTransfer: true,
         paidCompanyId: 'company-1',
         journeyOriginX: ws.stops[stopA].x,
@@ -634,7 +634,7 @@ export const routingSuite: SuiteRegistrar = {
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
       const distAEKm =
         Math.hypot(ws.stops[stopE].x - ws.stops[stopA].x, ws.stops[stopE].y - ws.stops[stopA].y) / 1000;
-      const expectedDeltaFare = Math.round(Math.max(0, distAEKm - distABKm) * 25);
+      const expectedDeltaFare = Math.round(Math.max(0, distAEKm - distABKm) * 80);
       assert(
         ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeIntra + expectedDeltaFare,
         `Intra-company transfer must only charge incremental deltaKm (${expectedDeltaFare}c), got ${ws.companies['company-1'].todayLedger.fareRevenueCents - rev1BeforeIntra}c`
@@ -877,10 +877,10 @@ export const routingSuite: SuiteRegistrar = {
         'Parallel test lines configured'
       );
 
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 25 });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l2Id, fareCents: 30 }); // <= 25 * 1.25 (31.25)
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l3Id, fareCents: 45 }); // > 31.25 (too pricey)
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l4Co2Id, fareCents: 25 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 80 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l2Id, fareCents: 95 }); // <= 80 * 1.25 (100)
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l3Id, fareCents: 130 }); // > 100 (too pricey)
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l4Co2Id, fareCents: 80 });
 
       const bus1 = ws.buses[
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
@@ -910,7 +910,7 @@ export const routingSuite: SuiteRegistrar = {
           nextAlighStopId: stopB,
           waitTimeSec: 0,
           maxPatienceSec: 1800,
-          fareCents: 25,
+          fareCents: 80,
           isTransfer: false,
         },
         {
@@ -921,13 +921,13 @@ export const routingSuite: SuiteRegistrar = {
           nextAlighStopId: stopB,
           waitTimeSec: 0,
           maxPatienceSec: 1800,
-          fareCents: 25,
+          fareCents: 80,
           isTransfer: true,
           paidCompanyId: 'company-1',
         }
       );
 
-      // 1. Expensive parallel line 3 (€2.60 > €2.25) arrives at A -> nobody boards
+      // 1. Expensive parallel line 3 (€1.30 > €1.00) arrives at A -> nobody boards
       bus1.dwellRemainingSec = 100;
       bus2.dwellRemainingSec = 100;
       bus4.dwellRemainingSec = 100;
@@ -965,7 +965,7 @@ export const routingSuite: SuiteRegistrar = {
         nextAlighStopId: stopB,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 25,
+        fareCents: 80,
         isTransfer: false,
       });
 
@@ -1250,10 +1250,10 @@ export const routingSuite: SuiteRegistrar = {
         );
       }
 
-      const base = computeModeSplitBreakdown(1200, 480, 0, 25, 0);
-      const fasterWait = computeModeSplitBreakdown(1200, 260, 0, 25, 0);
-      const congested = computeModeSplitBreakdown(1200, 480, 0, 25, 240);
-      const pricey = computeModeSplitBreakdown(1200, 480, 0, 75, 0);
+      const base = computeModeSplitBreakdown(1200, 480, 0, 80, 0);
+      const fasterWait = computeModeSplitBreakdown(1200, 260, 0, 80, 0);
+      const congested = computeModeSplitBreakdown(1200, 480, 0, 80, 240);
+      const pricey = computeModeSplitBreakdown(1200, 480, 0, 220, 0);
 
       assert(
         fasterWait.transitPct > base.transitPct,
@@ -1265,7 +1265,7 @@ export const routingSuite: SuiteRegistrar = {
       );
       assert(
         pricey.transitPct < base.transitPct,
-        `Raising fare €0.25/km -> €0.75/km must reduce transitPct (${base.transitPct}% -> ${pricey.transitPct}%)`
+        `Raising fare €0.80/km -> €2.20/km must reduce transitPct (${base.transitPct}% -> ${pricey.transitPct}%)`
       );
 
       // Stop X-Ray analytics must expose modeSplit + non-empty Russian diagnosis

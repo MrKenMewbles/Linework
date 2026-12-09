@@ -237,10 +237,17 @@ export function stepBuses(
     bus.distanceOnLeg += stepDist;
     bus.odometerMeters += stepDist;
 
-    // Fuel / energy cost per km driven (accumulated fractionally so 1x speed never drops sub-cent costs)
+    // Daily fleet mileage, seat-km supply, actual driven pax-km, and per-km fuel cost
     if (company && stepDist > 0) {
+      const stepKm = stepDist / 1000;
+      company.todayLedger.totalDrivenKm = (company.todayLedger.totalDrivenKm ?? 0) + stepKm;
+      company.todayLedger.seatKmDelivered =
+        (company.todayLedger.seatKmDelivered ?? 0) + stepKm * spec.capacity;
+      company.todayLedger.drivenPaxKm =
+        (company.todayLedger.drivenPaxKm ?? 0) + stepKm * bus.passengers.length;
+
       const fuelCents =
-        (stepDist / 1000) * scaleOpexCents(spec.perKmCostCents, state.city.difficulty);
+        stepKm * scaleOpexCents(spec.perKmCostCents, state.city.difficulty);
       if (fuelCents > 0) {
         bus.todayFuelCents += fuelCents;
         finance.recordFractionalTransaction(company, 'busFuel', fuelCents, line.id);
@@ -560,6 +567,10 @@ function handleBusStopArrival(
 
   if (alightedCount > 0) {
     stop.todayAlightings += alightedCount;
+    if (company) {
+      // Increment daily ledger passengersCarried on alighting so FinancePanel count matches paid fares
+      company.todayLedger.passengersCarried += alightedCount;
+    }
   }
 
   if (boardedCount > 0) {
@@ -568,7 +579,6 @@ function handleBusStopArrival(
     bus.todayBoardings += boardedCount;
     if (company) {
       company.totalPassengersCarried += boardedCount;
-      company.todayLedger.passengersCarried += boardedCount;
       // Quiet electric trolleybuses earn +15% rider comfort / satisfaction gain
       const satisfactionGainMult = spec.mode === 'trolleybus' ? 1.15 : 1.0;
       company.satisfaction = Math.min(

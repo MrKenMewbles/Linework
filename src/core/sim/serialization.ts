@@ -629,6 +629,9 @@ export function loadSerializedWorld(
     ...l,
     subsidyRevenueCents: l.subsidyRevenueCents ?? 0,
     totalPaxKm: l.totalPaxKm ?? 0,
+    totalDrivenKm: l.totalDrivenKm ?? 0,
+    seatKmDelivered: l.seatKmDelivered ?? 0,
+    drivenPaxKm: l.drivenPaxKm ?? 0,
   });
 
   const companies: Record<string, CompanyState> = {};
