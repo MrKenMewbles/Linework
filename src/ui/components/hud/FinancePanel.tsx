@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Check } from 'lucide-react';
 import {
   BUS_MODELS,
+  ECONOMY_CONFIG,
   LOAN_OFFERS,
   MAX_FARE_CENTS,
   MIN_FARE_CENTS,
@@ -62,15 +63,18 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
   }
   const dailyFleetUpkeepCents = Math.round(scaleOpexCents(rawFleetUpkeepCents, snapshot.difficulty));
   let myStopCount = 0;
+  let rawStopsUpkeepCents = 0;
   for (const s of snapshot.stops) {
-    if (s.companyId === snapshot.companyId) myStopCount += 1;
+    if (s.companyId === snapshot.companyId) {
+      myStopCount += 1;
+      rawStopsUpkeepCents +=
+        s.stopKind === 'tram' ? ECONOMY_CONFIG.tramStopDailyUpkeepCents : STOP_DAILY_UPKEEP_CENTS;
+    }
   }
   const scaledStopUpkeepCents = Math.round(
     scaleOpexCents(STOP_DAILY_UPKEEP_CENTS, snapshot.difficulty)
   );
-  const dailyStopsUpkeepCents = Math.round(
-    scaleOpexCents(myStopCount * STOP_DAILY_UPKEEP_CENTS, snapshot.difficulty)
-  );
+  const dailyStopsUpkeepCents = Math.round(scaleOpexCents(rawStopsUpkeepCents, snapshot.difficulty));
 
   // Elapsed simulated time in the current day (Day 1 begins at 07:30)
   const daySec = ((snapshot.simTimeSec % 86400) + 86400) % 86400;
@@ -139,11 +143,24 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
               Выручка с билетов ({activeLedger.passengersCarried} пас.)
               <InfoTip
                 align="left"
-                text="Деньги, которые пассажиры заплатили при посадке на ваши маршруты."
+                text="Оплата пассажиров при высадке пропорционально прямой дистанции поездки по тарифу за км."
               />
             </span>
             <span className="font-mono tabular-nums text-emerald-400">
               {fmtEuroExact(activeLedger.fareRevenueCents, true)}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1">
+              Субсидия города ({(activeLedger.totalPaxKm ?? 0).toFixed(1)} пасс·км)
+              <InfoTip
+                align="left"
+                text={`Муниципальная доплата €${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км за каждый прямой пассажиро-километр поездки.`}
+              />
+            </span>
+            <span className="font-mono tabular-nums text-emerald-400">
+              {fmtEuroExact(activeLedger.subsidyRevenueCents ?? 0, true)}
             </span>
           </div>
 
@@ -248,21 +265,21 @@ export const FinancePanel: React.FC<FinancePanelProps> = ({
       <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-800 space-y-2">
         <div className="flex items-center justify-between">
           <span className="font-semibold text-white flex items-center gap-1">
-            Единый тариф билета
+            Единый тариф (за км)
             <InfoTip
               align="left"
-              text="Устанавливает одинаковую цену на всех линиях сразу. Чем выше цена выше €1.80, тем меньше горожан готовы ехать."
+              text={`Устанавливает одинаковый тариф за км прямой дистанции на всех линиях. Базовая цена €${(ECONOMY_CONFIG.defaultFarePerKmCents / 100).toFixed(2)}/км (+€${(ECONOMY_CONFIG.subsidyPerKmCents / 100).toFixed(2)}/км субсидия города).`}
             />
           </span>
           <span className="font-mono tabular-nums text-sky-300 font-bold">
-            €{(globalFareDraft / 100).toFixed(2)}
+            €{(globalFareDraft / 100).toFixed(2)}/км
           </span>
         </div>
         <input
           type="range"
           min={MIN_FARE_CENTS}
           max={MAX_FARE_CENTS}
-          step={10}
+          step={5}
           value={globalFareDraft}
           onChange={(e) => setGlobalFareDraft(Number(e.target.value))}
           className="w-full accent-sky-400 cursor-pointer"

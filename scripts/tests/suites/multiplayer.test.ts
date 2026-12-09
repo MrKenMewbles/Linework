@@ -2,6 +2,7 @@ import {
   buildStitchedRoadGraph,
   CONTRACT_REPLENISH_COOLDOWN_SIM_SEC,
   CoreEngine,
+  ECONOMY_CONFIG,
   evaluateCompanyContracts,
   BUS_MODELS,
   type CityConfig,
@@ -37,7 +38,10 @@ export const multiplayerSuite: SuiteRegistrar = {
       ws.companies['company-1'].name = 'Альфа Транс';
 
       const added = engine.addCompany('company-2', 'Бета Экспресс', '#f97316', false);
-      assert(added.id === 'company-2' && added.cashCents === 1500000, 'Second company starts with €15,000');
+      assert(
+        added.id === 'company-2' && added.cashCents === ECONOMY_CONFIG.startingCashCents,
+        `Second company starts with ${ECONOMY_CONFIG.startingCashCents}c`
+      );
 
       const p1Line = Object.values(ws.lines)[0];
       const p1StopId = p1Line.stopIds[0];
@@ -84,11 +88,18 @@ export const multiplayerSuite: SuiteRegistrar = {
       );
 
       const snap1 = engine.getHudSnapshot('company-1');
+      const snap2 = engine.getHudSnapshot('company-2');
       assert(snap1.companyName === 'Альфа Транс', 'HUD snapshot includes own company name');
       assert(snap1.competitors.length === 2, 'HUD snapshot includes both companies in leaderboard');
       assert(
         snap1.competitors.some((c) => c.id === 'company-2' && c.name === 'Бета Экспресс'),
         'Competitor entry present in leaderboard'
+      );
+      assert(
+        snap1.unlockableNeighbors.length > 0 &&
+          snap2.unlockableNeighbors.length === snap1.unlockableNeighbors.length &&
+          snap1.unlockableNeighbors[0].costCents === snap2.unlockableNeighbors[0].costCents,
+        'Global city tile unlock pricing stays identical across all companies'
       );
     });
 

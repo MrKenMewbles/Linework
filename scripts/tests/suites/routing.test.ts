@@ -1,5 +1,7 @@
 import {
   CoreEngine,
+  DEFAULT_FARE_CENTS,
+  ECONOMY_CONFIG,
   projectPointToRoadGraph,
   type PlannedStopDraft,
 } from '../../../src/core';
@@ -51,11 +53,11 @@ export const routingSuite: SuiteRegistrar = {
       });
       assert(eveningW2H > eveningH2W * 1.35, 'Evening rush flips to favor Work -> Home');
 
-      // Multinomial Logit mode split: Walk vs Private Car vs Public Transit
-      const shortWalkHop = computeTransitModeShare(120, 260, 0, 180);
-      const fastDirectTransit = computeTransitModeShare(1200, 320, 0, 180);
-      const slowTransferExpensive = computeTransitModeShare(1200, 1250, 2, 400);
-      const cheapDirect = computeTransitModeShare(1200, 320, 0, 100);
+      // Multinomial Logit mode split: Walk vs Private Car vs Public Transit (per-km fares: €0.25 base)
+      const shortWalkHop = computeTransitModeShare(120, 260, 0, 25);
+      const fastDirectTransit = computeTransitModeShare(1200, 320, 0, 25);
+      const slowTransferExpensive = computeTransitModeShare(1200, 1250, 2, 70);
+      const cheapDirect = computeTransitModeShare(1200, 320, 0, 15);
 
       assert(shortWalkHop < 0.25, `120m trip should mostly walk, got transit share ${shortWalkHop}`);
       assert(
@@ -118,13 +120,13 @@ export const routingSuite: SuiteRegistrar = {
         type: 'SET_LINE_FARE',
         companyId: 'player-1',
         lineId: baseLine.id,
-        fareCents: 380,
+        fareCents: 75,
       });
       engine.dispatch({
         type: 'SET_LINE_FARE',
         companyId: 'company-2',
         lineId: compLineId,
-        fareCents: 120,
+        fareCents: 15,
       });
 
       const router = new TransitRouter();
@@ -469,9 +471,9 @@ export const routingSuite: SuiteRegistrar = {
         'All three lines configured'
       );
 
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 180 });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1bId, fareCents: 180 });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l2Id, fareCents: 220 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 25 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1bId, fareCents: 25 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l2Id, fareCents: 40 });
 
       const bus1 = ws.buses[
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
@@ -500,7 +502,7 @@ export const routingSuite: SuiteRegistrar = {
         'Intra-company transfer still works when allowInterCompanyTransfers=false'
       );
 
-      // 2. When allowInterCompanyTransfers = true, cross-company route works and Company 2 gets paid!
+      // 2. When allowInterCompanyTransfers = true, cross-company route works and both companies earn distance fare + subsidy on alighting
       ws.allowInterCompanyTransfers = true;
       const crossRoute = router.findRoute(ws, stopA, stopD, false);
       assert(
@@ -513,7 +515,9 @@ export const routingSuite: SuiteRegistrar = {
 
       for (const st of Object.values(ws.stops)) st.waiting = [];
       const rev1Start = ws.companies['company-1'].todayLedger.fareRevenueCents;
+      const sub1Start = ws.companies['company-1'].todayLedger.subsidyRevenueCents;
       const rev2Start = ws.companies['company-2'].todayLedger.fareRevenueCents;
+      const sub2Start = ws.companies['company-2'].todayLedger.subsidyRevenueCents;
 
       // Put passenger at A heading to D via Line 1 -> Line 2
       ws.stops[stopA].waiting.push({
@@ -524,7 +528,7 @@ export const routingSuite: SuiteRegistrar = {
         nextAlighStopId: stopB,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 180,
+        fareCents: 25,
         isTransfer: false,
       });
 
@@ -538,19 +542,28 @@ export const routingSuite: SuiteRegistrar = {
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
 
       assert(
-        ws.companies['company-1'].todayLedger.fareRevenueCents === rev1Start + 180,
-        'Company 1 collected €1.80 on initial boarding'
+        ws.companies['company-1'].todayLedger.fareRevenueCents === rev1Start,
+        'No flat fare collected at boarding under distance-based alighting model'
       );
       assert(
         bus1.passengers.length === 1 && bus1.passengers[0].paidCompanyId === 'company-1',
         'Onboard passenger tracks paidCompanyId = company-1'
       );
 
-      // Bus 1 arrives at B -> passenger alights and queues for Company 2's Line 2
+      // Bus 1 arrives at B -> passenger alights, pays Company 1 for A->B distance, and queues for Company 2's Line 2
       bus1.dwellRemainingSec = 0;
       bus1.distanceOnLeg = ws.lines[l1Id].legs[0].lengthMeters - 0.5;
       stepBuses(ws, 1.0, router, finance, nextId, () => {});
 
+      const distABKm =
+        Math.hypot(ws.stops[stopB].x - ws.stops[stopA].x, ws.stops[stopB].y - ws.stops[stopA].y) / 1000;
+      const expectedFare1 = Math.round(distABKm * 25);
+      const expectedSub1 = Math.round(distABKm * ECONOMY_CONFIG.subsidyPerKmCents);
+      assert(
+        ws.companies['company-1'].todayLedger.fareRevenueCents === rev1Start + expectedFare1 &&
+          ws.companies['company-1'].todayLedger.subsidyRevenueCents === sub1Start + expectedSub1,
+        `Company 1 collected distance fare (${expectedFare1}c) + subsidy (${expectedSub1}c) on alighting at B`
+      );
       assert(ws.stops[stopB].waiting.length === 1, 'Transferred passenger queued at B');
       assert(ws.stops[stopB].waiting[0].nextLineId === l2Id, 'Queued for Company 2 Line 2');
       assert(
@@ -570,13 +583,24 @@ export const routingSuite: SuiteRegistrar = {
         bus2.passengers.length === 1 && bus2.passengers[0].paidCompanyId === 'company-2',
         'Passenger boarded Company 2 bus and updated paidCompanyId = company-2'
       );
+
+      // Company 2 Bus 2 arrives at D -> pays Company 2 for B->D distance!
+      bus2.dwellRemainingSec = 0;
+      bus2.distanceOnLeg = ws.lines[l2Id].legs[0].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+      const distBDKm =
+        Math.hypot(ws.stops[stopD].x - ws.stops[stopB].x, ws.stops[stopD].y - ws.stops[stopB].y) / 1000;
+      const expectedFare2 = Math.round(distBDKm * 40);
+      const expectedSub2 = Math.round(distBDKm * ECONOMY_CONFIG.subsidyPerKmCents);
       assert(
-        ws.companies['company-2'].todayLedger.fareRevenueCents === rev2Start + 220,
-        `Company 2 must collect €2.20 on inter-company transfer, got +${ws.companies['company-2'].todayLedger.fareRevenueCents - rev2Start}`
+        ws.companies['company-2'].todayLedger.fareRevenueCents === rev2Start + expectedFare2 &&
+          ws.companies['company-2'].todayLedger.subsidyRevenueCents === sub2Start + expectedSub2,
+        `Company 2 must collect distance fare (${expectedFare2}c) + subsidy (${expectedSub2}c) on inter-company transfer alighting`
       );
 
-      // 3. Verify intra-company transfer stays FREE (Company 1 -> Company 1 Line 1b)
-      const rev1BeforeFree = ws.companies['company-1'].todayLedger.fareRevenueCents;
+      // 3. Verify intra-company transfer pays ONLY incremental straight-line deltaKm (no double-charge on boarding)
+      const rev1BeforeIntra = ws.companies['company-1'].todayLedger.fareRevenueCents;
       ws.stops[stopB].waiting.push({
         id: 'intra_pax',
         originStopId: stopB,
@@ -585,9 +609,12 @@ export const routingSuite: SuiteRegistrar = {
         nextAlighStopId: stopE,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 180,
+        fareCents: 25,
         isTransfer: true,
         paidCompanyId: 'company-1',
+        journeyOriginX: ws.stops[stopA].x,
+        journeyOriginY: ws.stops[stopA].y,
+        paidStraightKm: distABKm,
       });
       bus1b.direction = -1;
       bus1b.legIndex = ws.lines[l1bId].returnLegs.length - 1;
@@ -598,8 +625,19 @@ export const routingSuite: SuiteRegistrar = {
 
       assert(bus1b.passengers.length === 1, 'Intra-company transfer boarded Line 1b');
       assert(
-        ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeFree,
-        'Intra-company transfer must NOT charge fare twice'
+        ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeIntra,
+        'Intra-company transfer does not charge fare on boarding'
+      );
+
+      bus1b.dwellRemainingSec = 0;
+      bus1b.distanceOnLeg = ws.lines[l1bId].legs[0].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+      const distAEKm =
+        Math.hypot(ws.stops[stopE].x - ws.stops[stopA].x, ws.stops[stopE].y - ws.stops[stopA].y) / 1000;
+      const expectedDeltaFare = Math.round(Math.max(0, distAEKm - distABKm) * 25);
+      assert(
+        ws.companies['company-1'].todayLedger.fareRevenueCents === rev1BeforeIntra + expectedDeltaFare,
+        `Intra-company transfer must only charge incremental deltaKm (${expectedDeltaFare}c), got ${ws.companies['company-1'].todayLedger.fareRevenueCents - rev1BeforeIntra}c`
       );
     });
 
@@ -839,10 +877,10 @@ export const routingSuite: SuiteRegistrar = {
         'Parallel test lines configured'
       );
 
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 180 });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l2Id, fareCents: 200 }); // <= 180 * 1.25 (225)
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l3Id, fareCents: 260 }); // > 225 (too pricey)
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l4Co2Id, fareCents: 180 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l1Id, fareCents: 25 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l2Id, fareCents: 30 }); // <= 25 * 1.25 (31.25)
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: l3Id, fareCents: 45 }); // > 31.25 (too pricey)
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-2', lineId: l4Co2Id, fareCents: 25 });
 
       const bus1 = ws.buses[
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
@@ -872,7 +910,7 @@ export const routingSuite: SuiteRegistrar = {
           nextAlighStopId: stopB,
           waitTimeSec: 0,
           maxPatienceSec: 1800,
-          fareCents: 180,
+          fareCents: 25,
           isTransfer: false,
         },
         {
@@ -883,7 +921,7 @@ export const routingSuite: SuiteRegistrar = {
           nextAlighStopId: stopB,
           waitTimeSec: 0,
           maxPatienceSec: 1800,
-          fareCents: 180,
+          fareCents: 25,
           isTransfer: true,
           paidCompanyId: 'company-1',
         }
@@ -927,7 +965,7 @@ export const routingSuite: SuiteRegistrar = {
         nextAlighStopId: stopB,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 180,
+        fareCents: 25,
         isTransfer: false,
       });
 
@@ -1194,11 +1232,11 @@ export const routingSuite: SuiteRegistrar = {
     // ---------------------------------------------------------------------------
     test('Logit mode-split sums strictly to 100% and responds monotonically to fare, wait time, and congestion', () => {
       const cases: Array<[number, number, number, number, number]> = [
-        [250, 220, 0, 180, 0],
-        [850, 420, 0, 180, 0],
-        [1400, 620, 1, 240, 180],
-        [2600, 900, 2, 420, 320],
-        [1200, 350, 0, 50, 0],
+        [250, 220, 0, 25, 0],
+        [850, 420, 0, 25, 0],
+        [1400, 620, 1, 45, 180],
+        [2600, 900, 2, 75, 320],
+        [1200, 350, 0, 15, 0],
       ];
       for (const [dist, tSec, tr, fare, delay] of cases) {
         const split = computeModeSplitBreakdown(dist, tSec, tr, fare, delay);
@@ -1212,10 +1250,10 @@ export const routingSuite: SuiteRegistrar = {
         );
       }
 
-      const base = computeModeSplitBreakdown(1200, 480, 0, 180, 0);
-      const fasterWait = computeModeSplitBreakdown(1200, 260, 0, 180, 0);
-      const congested = computeModeSplitBreakdown(1200, 480, 0, 180, 240);
-      const pricey = computeModeSplitBreakdown(1200, 480, 0, 420, 0);
+      const base = computeModeSplitBreakdown(1200, 480, 0, 25, 0);
+      const fasterWait = computeModeSplitBreakdown(1200, 260, 0, 25, 0);
+      const congested = computeModeSplitBreakdown(1200, 480, 0, 25, 240);
+      const pricey = computeModeSplitBreakdown(1200, 480, 0, 75, 0);
 
       assert(
         fasterWait.transitPct > base.transitPct,
@@ -1227,7 +1265,7 @@ export const routingSuite: SuiteRegistrar = {
       );
       assert(
         pricey.transitPct < base.transitPct,
-        `Raising fare €1.80 -> €4.20 must reduce transitPct (${base.transitPct}% -> ${pricey.transitPct}%)`
+        `Raising fare €0.25/km -> €0.75/km must reduce transitPct (${base.transitPct}% -> ${pricey.transitPct}%)`
       );
 
       // Stop X-Ray analytics must expose modeSplit + non-empty Russian diagnosis
@@ -1407,5 +1445,204 @@ export const routingSuite: SuiteRegistrar = {
         `Bidirectional terminal line must spawn, board, and carry passengers (carried=${snap2.totalPassengersCarried}, waiting=${snap2.totalWaiting})`
       );
     });
+
+    // ---------------------------------------------------------------------------
+    // 52. Distance-Based Alighting Fare, City Subsidy, <150m Exemption & Triangle Transfer Anti-Exploit
+    // ---------------------------------------------------------------------------
+    test('Distance-based alighting pays (fare + subsidy) * deltaKm, skips <150m hops, and blocks triangle transfer exploit', () => {
+      const tile = makeSyntheticCityTile();
+      const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+      const ws = engine.getState();
+
+      const buildStopAt = (x: number, y: number, name: string): string => {
+        const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false);
+        assert(proj !== null && proj.isValidStopSpot, `Valid road spot for ${name}`);
+        const res = engine.dispatch({
+          type: 'BUILD_STOP',
+          companyId: 'company-1',
+          edgeId: proj!.edgeId,
+          distAlongEdge: proj!.distAlongEdge,
+          snapX: proj!.snapX,
+          snapY: proj!.snapY,
+          name,
+        });
+        assert(res.ok && Boolean(res.createdId), `BUILD_STOP ${name} failed`);
+        return res.createdId!;
+      };
+
+      const sA = buildStopAt(-360, 0, 'Origin West');
+      const sNear = buildStopAt(-260, 0, 'Too Close Hop'); // ~100 m (< 150 m minPaidDistanceKm)
+      const sMid = buildStopAt(-60, 0, 'Backtrack Mid'); // ~300 m from sA
+      const sFar = buildStopAt(320, 0, 'Far East'); // ~680 m from sA
+
+      const distANearKm =
+        Math.hypot(ws.stops[sNear].x - ws.stops[sA].x, ws.stops[sNear].y - ws.stops[sA].y) / 1000;
+      const distAMidKm =
+        Math.hypot(ws.stops[sMid].x - ws.stops[sA].x, ws.stops[sMid].y - ws.stops[sA].y) / 1000;
+      const distAFarKm =
+        Math.hypot(ws.stops[sFar].x - ws.stops[sA].x, ws.stops[sFar].y - ws.stops[sA].y) / 1000;
+
+      assert(
+        distANearKm < ECONOMY_CONFIG.minPaidDistanceKm,
+        `sA->sNear must be < minPaidDistanceKm (${distANearKm.toFixed(3)} km)`
+      );
+      assert(
+        distAFarKm > distAMidKm + 0.2,
+        `sFar must be further from sA than sMid (${distAFarKm.toFixed(3)} > ${distAMidKm.toFixed(3)})`
+      );
+
+      // Line 1: sA -> sNear -> sFar
+      const l1Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+      assert(
+        engine.dispatch({
+          type: 'SET_LINE_STOPS',
+          companyId: 'company-1',
+          lineId: l1Id,
+          stopIds: [sA, sNear, sFar],
+          isLoop: false,
+        }).ok,
+        'Configure Line 1 (sA -> sNear -> sFar)'
+      );
+      // Line 2: sFar -> sMid (backtracking leg within the same company)
+      const l2Id = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
+      assert(
+        engine.dispatch({
+          type: 'SET_LINE_STOPS',
+          companyId: 'company-1',
+          lineId: l2Id,
+          stopIds: [sFar, sMid],
+          isLoop: false,
+        }).ok,
+        'Configure Line 2 (sFar -> sMid)'
+      );
+
+      const bus1 = ws.buses[
+        engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l1Id }).createdId!
+      ];
+      const bus2 = ws.buses[
+        engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: l2Id }).createdId!
+      ];
+
+      const router = new TransitRouter();
+      const finance = new FinanceManager();
+      let seq = 1;
+      const nextId = () => `t52_${seq++}`;
+
+      for (const st of Object.values(ws.stops)) st.waiting = [];
+      const company = ws.companies['company-1'];
+      company.todayLedger.fareRevenueCents = 0;
+      company.todayLedger.subsidyRevenueCents = 0;
+      company.todayLedger.totalPaxKm = 0;
+
+      // 1) Short hop < 150 m (sA -> sNear): must earn 0 fare and 0 subsidy
+      ws.stops[sA].waiting.push({
+        id: 'pax_short',
+        originStopId: sA,
+        destinationStopId: sNear,
+        nextLineId: l1Id,
+        nextAlighStopId: sNear,
+        waitTimeSec: 0,
+        maxPatienceSec: 1800,
+        fareCents: DEFAULT_FARE_CENTS,
+        isTransfer: false,
+      });
+
+      // 2) Triangle trip: sA -> sFar on Line 1, then backtrack sFar -> sMid on Line 2
+      ws.stops[sA].waiting.push({
+        id: 'pax_triangle',
+        originStopId: sA,
+        destinationStopId: sMid,
+        nextLineId: l1Id,
+        nextAlighStopId: sFar,
+        waitTimeSec: 0,
+        maxPatienceSec: 1800,
+        fareCents: DEFAULT_FARE_CENTS,
+        isTransfer: false,
+      });
+
+      // Position bus1 to finish return leg at sA, reverse to forward, and board both passengers
+      const l1 = ws.lines[l1Id];
+      bus1.direction = -1;
+      bus1.legIndex = l1.returnLegs.length - 1;
+      bus1.dwellRemainingSec = 0;
+      bus1.distanceOnLeg = l1.returnLegs[bus1.legIndex].lengthMeters - 0.5;
+      bus2.dwellRemainingSec = 100;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+      assert(bus1.passengers.length === 2, `Both passengers should board at sA (got ${bus1.passengers.length})`);
+      assert(
+        company.todayLedger.fareRevenueCents === 0 && company.todayLedger.subsidyRevenueCents === 0,
+        'No revenue collected on boarding'
+      );
+
+      // Advance bus1 to sNear -> pax_short alights (<150m => 0 revenue)
+      bus1.dwellRemainingSec = 0;
+      bus1.distanceOnLeg = l1.legs[0].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+      assert(bus1.passengers.length === 1, 'Short-hop passenger alighted at sNear');
+      assert(
+        company.todayLedger.fareRevenueCents === 0 &&
+          company.todayLedger.subsidyRevenueCents === 0 &&
+          company.todayLedger.totalPaxKm === 0,
+        `<150m hop must pay 0 fare and 0 subsidy (fare=${company.todayLedger.fareRevenueCents}, sub=${company.todayLedger.subsidyRevenueCents}, km=${company.todayLedger.totalPaxKm})`
+      );
+
+      // Advance bus1 to sFar -> pax_triangle alights and queues for transfer on Line 2 to sMid
+      bus1.dwellRemainingSec = 0;
+      bus1.distanceOnLeg = l1.legs[1].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+
+      const expectedFareAFar = Math.round(distAFarKm * DEFAULT_FARE_CENTS);
+      const expectedSubAFar = Math.round(distAFarKm * ECONOMY_CONFIG.subsidyPerKmCents);
+      assert(
+        company.todayLedger.fareRevenueCents === expectedFareAFar &&
+          company.todayLedger.subsidyRevenueCents === expectedSubAFar,
+        `sA->sFar alighting must pay exact fare=${expectedFareAFar} & sub=${expectedSubAFar}, got fare=${company.todayLedger.fareRevenueCents} & sub=${company.todayLedger.subsidyRevenueCents}`
+      );
+      assert(
+        Math.abs(company.todayLedger.totalPaxKm - distAFarKm) < 1e-4,
+        `totalPaxKm must equal dist(sA, sFar)=${distAFarKm.toFixed(4)}, got ${company.todayLedger.totalPaxKm.toFixed(4)}`
+      );
+
+      // Verify transfer passenger at sFar retains journeyOrigin=sA and paidStraightKm=distAFarKm
+      const transferPax = ws.stops[sFar].waiting.find((p) => p.destinationStopId === sMid);
+      assert(transferPax !== undefined, 'Triangle passenger must queue at sFar for transfer to sMid');
+      assert(
+        transferPax!.isTransfer === true &&
+          transferPax!.paidCompanyId === 'company-1' &&
+          Math.abs((transferPax!.paidStraightKm ?? 0) - distAFarKm) < 1e-4 &&
+          transferPax!.journeyOriginX === ws.stops[sA].x &&
+          transferPax!.journeyOriginY === ws.stops[sA].y,
+        `Transfer passenger must preserve origin sA and paidStraightKm=${distAFarKm.toFixed(4)}`
+      );
+      // Force next leg onto Line 2 (sFar -> sMid)
+      transferPax!.nextLineId = l2Id;
+      transferPax!.nextAlighStopId = sMid;
+
+      // Bus 2 finishes return leg at sFar, boards transferPax, then delivers to sMid (backtracking closer to sA!)
+      const l2 = ws.lines[l2Id];
+      bus1.dwellRemainingSec = 100;
+      bus2.direction = -1;
+      bus2.legIndex = l2.returnLegs.length - 1;
+      bus2.dwellRemainingSec = 0;
+      bus2.distanceOnLeg = l2.returnLegs[bus2.legIndex].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+      assert(bus2.passengers.length === 1, 'Bus 2 boarded transfer passenger at sFar');
+
+      bus2.dwellRemainingSec = 0;
+      bus2.distanceOnLeg = l2.legs[0].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, finance, nextId, () => {});
+      assert(bus2.passengers.length === 0, 'Transfer passenger alighted at sMid');
+
+      // Backtrack sFar -> sMid moves CLOSER to origin sA => deltaKm = max(0, distAMidKm - distAFarKm) = 0 => ZERO extra payment!
+      assert(
+        company.todayLedger.fareRevenueCents === expectedFareAFar &&
+          company.todayLedger.subsidyRevenueCents === expectedSubAFar &&
+          Math.abs(company.todayLedger.totalPaxKm - distAFarKm) < 1e-4,
+        `Triangle backtrack transfer must earn 0 extra fare/subsidy (fare=${company.todayLedger.fareRevenueCents} vs ${expectedFareAFar}, sub=${company.todayLedger.subsidyRevenueCents} vs ${expectedSubAFar})`
+      );
+    });
   },
 };
+

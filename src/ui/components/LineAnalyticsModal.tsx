@@ -111,7 +111,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                 )}
               </div>
               <p className="text-[11px] sm:text-xs text-slate-400 truncate">
-                {modeMeta.name} · Тариф €{(analytics.fareCents / 100).toFixed(2)} ·{' '}
+                {modeMeta.name} · Тариф €{(analytics.fareCents / 100).toFixed(2)}/км ·{' '}
                 {analytics.busCount} ед. на линии
               </p>
             </div>

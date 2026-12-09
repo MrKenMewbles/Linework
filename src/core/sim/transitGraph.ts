@@ -1,6 +1,5 @@
 import {
   BUS_MODELS,
-  BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
   DEMAND_CONFIG,
   getDifficultyPreset,
@@ -278,7 +277,7 @@ export class TransitRouter {
             : 1.0;
       const effectiveSpeedMps = Math.max(
         1.8,
-        (fleet.speedSumMps / fleet.count) * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+        (fleet.speedSumMps / fleet.count) * modeReliabilityBonus
       );
 
       // Compute traffic-adjusted ride seconds for every leg so rush hour slows mixed-traffic buses
@@ -370,7 +369,6 @@ export class TransitRouter {
     }
 
     // 2. Pedestrian transfer edges between distinct nearby stops (<= 150m)
-    const walkSpeedSimMps = WALK_SPEED_MPS * BUS_PHYSICAL_TIME_SCALE;
     const stops = Object.values(state.stops);
     for (let i = 0; i < stops.length; i++) {
       for (let j = i + 1; j < stops.length; j++) {
@@ -378,7 +376,7 @@ export class TransitRouter {
         const b = stops[j];
         const d = Math.hypot(a.x - b.x, a.y - b.y);
         if (d <= MAX_TRANSFER_WALK_METERS) {
-          const pureWalkSec = d / walkSpeedSimMps;
+          const pureWalkSec = d / WALK_SPEED_MPS;
           const walkWeightSec = pureWalkSec + TRANSFER_PENALTY_SEC;
           addEdge(a.id, {
             toStopId: b.id,

@@ -1,6 +1,7 @@
 import type { BusModelId, LoanTierId, SimSpeed, StopKind, TransitMode } from './commands';
 import type { NormalizedTileData, RoadGraph, TileId, TileKey, Vec2 } from './types/map';
 import {
+  ACTION_COST_CENTS,
   BUS_MODELS,
   CONTRACT_CONFIG,
   DEMAND_CONFIG,
@@ -13,10 +14,13 @@ import {
   TRAFFIC_CONFIG,
   VEHICLE_ECONOMICS,
   computeFareDemandFactor,
+  computeVehiclePower,
+  deriveOpexMult,
   deriveVehicleEconomics,
   getDifficultyPreset,
   getStartingCashCents,
   isValidDifficultyId,
+  kmPerRealMinAt2x,
   scaleCapexCents,
   scaleOpexCents,
   type BusModelSpec,
@@ -27,6 +31,7 @@ import {
 } from './config/balance';
 
 export {
+  ACTION_COST_CENTS,
   BUS_MODELS,
   CONTRACT_CONFIG,
   DEMAND_CONFIG,
@@ -39,10 +44,13 @@ export {
   TRAFFIC_CONFIG,
   VEHICLE_ECONOMICS,
   computeFareDemandFactor,
+  computeVehiclePower,
+  deriveOpexMult,
   deriveVehicleEconomics,
   getDifficultyPreset,
   getStartingCashCents,
   isValidDifficultyId,
+  kmPerRealMinAt2x,
   scaleCapexCents,
   scaleOpexCents,
   type BusModelSpec,
@@ -364,6 +372,7 @@ export interface StopDetailedAnalytics {
 
 export type LedgerCategory =
   | 'fareRevenue'
+  | 'subsidyRevenue'
   | 'eventBonus'
   | 'busUpkeep'
   | 'busFuel'
@@ -378,6 +387,8 @@ export type LedgerCategory =
 export interface DailyLedger {
   day: number;
   fareRevenueCents: number;
+  subsidyRevenueCents: number;
+  totalPaxKm: number;
   eventBonusCents: number;
   busUpkeepCents: number;
   busFuelCents: number;
@@ -393,6 +404,8 @@ export interface DailyLedger {
 export interface LinePerformance {
   lineId: string;
   todayRevenueCents: number;
+  todaySubsidyCents?: number;
+  todayPaxKm?: number;
   todayCostCents: number;
   todayBoardings: number;
   todayAbandoned: number;
@@ -427,12 +440,22 @@ export interface StopPassenger {
   isTransfer: boolean;
   /** Company that already collected fare for the current trip leg (free intra-company transfers; inter-company pays again) */
   paidCompanyId?: string;
+  /** World coordinates where this passenger started their current company journey (for straight-line distance fare) */
+  journeyOriginX?: number;
+  journeyOriginY?: number;
+  /** Cumulative straight-line distance (km) already paid to `paidCompanyId` during this journey */
+  paidStraightKm?: number;
 }
 
 export interface BusPassenger {
   destinationStopId: string;
   alightStopId: string;
   paidCompanyId?: string;
+  journeyOriginX?: number;
+  journeyOriginY?: number;
+  paidStraightKm?: number;
+  /** Concert/event bonus captured on boarding stop if boarded during an active event */
+  boardingEventBonusCents?: number;
 }
 
 export interface StopState {

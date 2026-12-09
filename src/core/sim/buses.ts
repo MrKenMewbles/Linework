@@ -3,6 +3,7 @@ import {
   BUS_MODELS,
   BUS_PHYSICAL_TIME_SCALE,
   DEMAND_CONFIG,
+  ECONOMY_CONFIG,
   getDifficultyPreset,
   scaleOpexCents,
   type BusState,
@@ -162,7 +163,10 @@ export function stepBuses(
         if (currentStop) {
           const prevDep = currentStop.lastDepartureByLine[depKey];
           if (prevDep !== undefined && company) {
-            const actualHeadwayMin = Math.max(0.5, (state.simTimeSec - prevDep) / 60);
+            const actualHeadwayMin = Math.max(
+              0.5,
+              ((state.simTimeSec - prevDep) * BUS_PHYSICAL_TIME_SCALE) / 60
+            );
             const perf = finance.ensureLinePerf(company, line.id);
             const smoothed =
               perf.headwayMin === 0
@@ -312,12 +316,40 @@ function handleBusStopArrival(
   const lineStopSet = new Set(line.stopIds);
 
   // 1. Alight passengers whose alightStopId === stopId (or whose alight stop was removed during line editing)
+  //    Pay distance-based fare + city subsidy strictly for positive straight-line progress (`deltaKm`)
   let alightedCount = 0;
+  let fareSumCents = 0;
+  let subsidySumCents = 0;
+  let bonusSumCents = 0;
+  const alightBonusPerPax = getEventBonusFareAt(state, stopId);
   const remainingOnBus = [];
   const newlyTransferredHere: StopPassenger[] = [];
   for (const pax of bus.passengers) {
     if (pax.alightStopId === stopId || !lineStopSet.has(pax.alightStopId)) {
       alightedCount += 1;
+
+      const originX = pax.journeyOriginX ?? stop.x;
+      const originY = pax.journeyOriginY ?? stop.y;
+      const totalDistKm = Math.hypot(stop.x - originX, stop.y - originY) / 1000;
+      const prevPaidKm = pax.paidStraightKm ?? 0;
+      const deltaKm = Math.max(0, totalDistKm - prevPaidKm);
+      let updatedPaidKm = prevPaidKm;
+
+      if (totalDistKm >= ECONOMY_CONFIG.minPaidDistanceKm && deltaKm > 0) {
+        const ticketCents = Math.round(deltaKm * line.fareCents);
+        const subsidyCents = Math.round(deltaKm * ECONOMY_CONFIG.subsidyPerKmCents);
+        fareSumCents += ticketCents;
+        subsidySumCents += subsidyCents;
+        const paxBonus = Math.max(pax.boardingEventBonusCents ?? 0, alightBonusPerPax);
+        if (paxBonus > 0 && prevPaidKm === 0) {
+          bonusSumCents += paxBonus;
+        }
+        if (company) {
+          finance.recordSubsidy(company, line.id, subsidyCents, deltaKm);
+        }
+        updatedPaidKm = prevPaidKm + deltaKm;
+      }
+
       // If passenger has not reached final destination yet, route them to their next leg (including <=150m walk transfers)
       if (pax.destinationStopId !== stopId) {
         const nextRoute = router.findRoute(
@@ -344,6 +376,9 @@ function handleBusStopArrival(
               fareCents: nextRoute.firstFareCents,
               isTransfer: true,
               paidCompanyId: pax.paidCompanyId,
+              journeyOriginX: originX,
+              journeyOriginY: originY,
+              paidStraightKm: updatedPaidKm,
             };
             if (boardStop.id === stopId) {
               // Defer queuing at the current stop until after boarding so the passenger cannot immediately re-board this same bus
@@ -366,7 +401,7 @@ function handleBusStopArrival(
   const cruiseMps = (spec.maxSpeedKmh / 3.6) * 0.72;
   const effectiveSpeedMps = Math.max(
     1.8,
-    cruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+    cruiseMps * modeReliabilityBonus
   );
 
   let upcomingToStopIds: Set<string> | null = null;
@@ -417,9 +452,7 @@ function handleBusStopArrival(
 
   // 2. Board passengers waiting for this line OR any parallel same-direction line reaching their target
   let boardedCount = 0;
-  let fareSumCents = 0;
-  let bonusSumCents = 0;
-  const bonusPerPax = getEventBonusFareAt(state, stopId);
+  const boardBonusPerPax = getEventBonusFareAt(state, stopId);
   const stillWaiting: StopPassenger[] = [];
 
   for (const pax of stop.waiting) {
@@ -484,18 +517,23 @@ function handleBusStopArrival(
     }
 
     if (canBoard) {
-      // Intra-company transfers are included in the ticket; transferring to another company requires paying their fare
-      const mustPayFare = !pax.isTransfer || pax.paidCompanyId !== line.companyId;
+      // Intra-company transfers carry forward journeyOrigin & paidStraightKm; new company journeys reset origin
+      const isNewCompanyJourney = !pax.isTransfer || pax.paidCompanyId !== line.companyId;
+      const hasOrigin = pax.journeyOriginX !== undefined && pax.journeyOriginY !== undefined;
+      const journeyOriginX = isNewCompanyJourney || !hasOrigin ? stop.x : pax.journeyOriginX!;
+      const journeyOriginY = isNewCompanyJourney || !hasOrigin ? stop.y : pax.journeyOriginY!;
+      const paidStraightKm = isNewCompanyJourney || !hasOrigin ? 0 : (pax.paidStraightKm ?? 0);
       bus.passengers.push({
         destinationStopId: pax.destinationStopId,
         alightStopId: chosenAlightStopId,
-        paidCompanyId: mustPayFare ? line.companyId : pax.paidCompanyId,
+        paidCompanyId: isNewCompanyJourney ? line.companyId : pax.paidCompanyId,
+        journeyOriginX,
+        journeyOriginY,
+        paidStraightKm,
+        boardingEventBonusCents:
+          isNewCompanyJourney && boardBonusPerPax > 0 ? boardBonusPerPax : undefined,
       });
       boardedCount += 1;
-      if (mustPayFare) {
-        fareSumCents += line.fareCents;
-        if (bonusPerPax > 0) bonusSumCents += bonusPerPax;
-      }
     } else {
       stillWaiting.push(pax);
     }
@@ -507,6 +545,19 @@ function handleBusStopArrival(
     }
   }
 
+  const revTotal = fareSumCents + subsidySumCents + bonusSumCents;
+  if (revTotal > 0) {
+    bus.todayRevenueCents += revTotal;
+    if (company) {
+      if (fareSumCents > 0) {
+        finance.recordTransaction(company, 'fareRevenue', fareSumCents, line.id);
+      }
+      if (bonusSumCents > 0) {
+        finance.recordTransaction(company, 'eventBonus', bonusSumCents, line.id);
+      }
+    }
+  }
+
   if (alightedCount > 0) {
     stop.todayAlightings += alightedCount;
   }
@@ -515,7 +566,6 @@ function handleBusStopArrival(
     stop.todayBoardings += boardedCount;
     stop.totalBoardings += boardedCount;
     bus.todayBoardings += boardedCount;
-    bus.todayRevenueCents += fareSumCents + bonusSumCents;
     if (company) {
       company.totalPassengersCarried += boardedCount;
       company.todayLedger.passengersCarried += boardedCount;
@@ -525,12 +575,6 @@ function handleBusStopArrival(
         100,
         company.satisfaction + boardedCount * 0.14 * satisfactionGainMult
       );
-      if (fareSumCents > 0) {
-        finance.recordTransaction(company, 'fareRevenue', fareSumCents, line.id);
-      }
-      if (bonusSumCents > 0) {
-        finance.recordTransaction(company, 'eventBonus', bonusSumCents, line.id);
-      }
       const perf = finance.ensureLinePerf(company, line.id);
       perf.todayBoardings += boardedCount;
     }
@@ -538,7 +582,6 @@ function handleBusStopArrival(
 
   // Always emit a crisp 3D popup event when passengers alight or board at a stop
   if (alightedCount > 0 || boardedCount > 0) {
-    const revTotal = fareSumCents + bonusSumCents;
     const parts: string[] = [];
     if (alightedCount > 0) parts.push(`-${alightedCount}`);
     if (boardedCount > 0) parts.push(`+${boardedCount}`);

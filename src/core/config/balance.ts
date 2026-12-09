@@ -7,7 +7,117 @@ import type {
 import type { RoadClass } from "../types/map";
 
 // =============================================================================
-// 1. DIFFICULTY PRESETS (5 levels: Sandbox -> Very Hard / Expert)
+// 1. TIME & SIMULATION PACE (1x = 60 real min/day, 2x = 30 min, 3x = 20 min)
+// =============================================================================
+
+const GAME_DAY_REAL_MINUTES_AT_1X = 60;
+const CRUISE_SPEED = 2;
+const GAME_DAY_REAL_MINUTES_AT_2X = GAME_DAY_REAL_MINUTES_AT_1X / CRUISE_SPEED; // 30 min
+const VISUAL_BUS_SPEEDUP_AT_1X = 5.6;
+const VISUAL_DWELL_SPEEDUP_AT_1X = 6.0;
+const SIM_SECONDS_PER_REAL_SEC = 86400 / (GAME_DAY_REAL_MINUTES_AT_1X * 60); // 24 sim-s / real-s
+
+export const TIME_CONFIG = {
+  /** Fixed real-time simulation step (sec) for deterministic vehicle integration */
+  fixedDtRealSec: 0.05,
+  /** Cruise speed multiplier that anchors the entire economy pace */
+  cruiseSpeed: CRUISE_SPEED,
+  /** Real minutes for 1 full 24h game day at 1x speed (60 min at 1x, 30 min at 2x, 20 min at 3x) */
+  gameDayRealMinutesAt1x: GAME_DAY_REAL_MINUTES_AT_1X,
+  /** Real minutes for 1 full 24h game day at cruise speed 2x (30 min) */
+  gameDayRealMinutesAt2x: GAME_DAY_REAL_MINUTES_AT_2X,
+  /** Visual vehicle speed multiplier on screen at 1x */
+  visualBusSpeedupAt1x: VISUAL_BUS_SPEEDUP_AT_1X,
+  /** Visual stop dwell speed multiplier on screen at 1x */
+  visualDwellSpeedupAt1x: VISUAL_DWELL_SPEEDUP_AT_1X,
+  /** Derived: 86400 / (60 * 60) = 24 sim-seconds per real second at 1x */
+  simSecondsPerRealSec: SIM_SECONDS_PER_REAL_SEC,
+  /** New games start at 07:30 morning rush */
+  startOfDaySec: 7 * 3600 + 30 * 60,
+  /** Derived: 5.6 / 24 = 0.2333... */
+  busPhysicalTimeScale: VISUAL_BUS_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
+  /** Derived: 6.0 / 24 = 0.25 */
+  busDwellTimeScale: VISUAL_DWELL_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
+  /** Allowed simulation speed multipliers */
+  allowedSpeeds: [0, 1, 2, 3] as readonly SimSpeed[],
+} as const;
+
+// =============================================================================
+// 2. REVENUE, YIELD & ACTION_COST ANCHOR (frozen on Normal, in 2x real minutes)
+// =============================================================================
+
+const CIRCUITY = 1.28;
+const COMMERCIAL_SPEED_RATIO = 0.6;
+const DEFAULT_FARE_PER_KM_CENTS = 25; // €0.25 / straight-line km
+const MIN_FARE_PER_KM_CENTS = 10; // €0.10 / km
+const MAX_FARE_PER_KM_CENTS = 80; // €0.80 / km
+const SUBSIDY_PER_KM_CENTS = 30; // €0.30 / straight-line km from city
+const MIN_PAID_DISTANCE_KM = 0.15; // trips shorter than 150 m are unpaid
+
+const YIELD_PER_DRIVEN_PAX_KM_CENTS =
+  (DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS) / CIRCUITY; // 42.96875
+
+const BE_LOAD_24H = 0.28;
+const GOOD_LOAD_24H = 0.48;
+const ACTIONS_PER_REAL_MIN_REF_BUS = 0.06;
+const VEHICLE_COST_ACTIONS = 5.0;
+
+const REF_BUS_CAPACITY = 55;
+const REF_BUS_MAX_SPEED_KMH = 46;
+
+/** Driven km per real minute at 2x cruise speed for a vehicle with given maxSpeedKmh */
+export function kmPerRealMinAt2x(maxSpeedKmh: number): number {
+  return (
+    (maxSpeedKmh *
+      COMMERCIAL_SPEED_RATIO *
+      (VISUAL_BUS_SPEEDUP_AT_1X * CRUISE_SPEED)) /
+    60
+  );
+}
+
+/** Linear transport power relative to the reference 55-seat / 46 km/h diesel bus */
+export function computeVehiclePower(
+  capacity: number,
+  maxSpeedKmh: number,
+): number {
+  return (
+    (Math.max(0, capacity) * Math.max(0, maxSpeedKmh)) /
+    (REF_BUS_CAPACITY * REF_BUS_MAX_SPEED_KMH)
+  );
+}
+
+const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH); // 5.152
+const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN; // 283.36
+const REF_OPEX_PER_REAL_MIN_CENTS =
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H; // 3409.168
+const REF_GROSS_GOOD_PER_REAL_MIN_CENTS =
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H; // 5844.288
+const REF_NET_PER_REAL_MIN_CENTS =
+  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_OPEX_PER_REAL_MIN_CENTS; // 2435.12
+
+/** Universal unit of economic action (frozen on Normal difficulty: 40,585 cents ≈ €405.85) */
+export const ACTION_COST_CENTS = Math.round(
+  REF_NET_PER_REAL_MIN_CENTS / ACTIONS_PER_REAL_MIN_REF_BUS,
+);
+
+function round500(cents: number): number {
+  return Math.round(cents / 500) * 500;
+}
+
+function round1000(cents: number): number {
+  return Math.round(cents / 1000) * 1000;
+}
+
+function round5000(cents: number): number {
+  return Math.round(cents / 5000) * 5000;
+}
+
+function round10000(cents: number): number {
+  return Math.round(cents / 10000) * 10000;
+}
+
+// =============================================================================
+// 3. DIFFICULTY PRESETS (5 levels; opexMult derived from paceMult & capexMult)
 // =============================================================================
 
 export type DifficultyId = "sandbox" | "easy" | "normal" | "hard" | "very_hard";
@@ -22,6 +132,8 @@ export interface DifficultyPreset {
   infiniteCash: boolean;
   /** All vehicle models are unlocked immediately regardless of star rating */
   unlockAllVehicles: boolean;
+  /** Target economic progression speed relative to Normal */
+  paceMult: number;
   startingCashMult: number;
   opexMult: number;
   capexMult: number;
@@ -30,6 +142,19 @@ export interface DifficultyPreset {
   fareSensitivityMult: number;
   contractRewardMult: number;
   crisisGrantEnabled: boolean;
+}
+
+/**
+ * Derives opexMult from desired economic pace and CAPEX multiplier:
+ * opexMult = (goodLoad24h - (goodLoad24h - beLoad24h) * pace * capexMult) / beLoad24h
+ */
+export function deriveOpexMult(pace: number, capexMult: number): number {
+  return Number(
+    (
+      (GOOD_LOAD_24H - (GOOD_LOAD_24H - BE_LOAD_24H) * pace * capexMult) /
+      BE_LOAD_24H
+    ).toFixed(2),
+  );
 }
 
 export const DIFFICULTY_ORDER: readonly DifficultyId[] = [
@@ -50,6 +175,7 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     badgeColor: "#a855f7",
     infiniteCash: true,
     unlockAllVehicles: true,
+    paceMult: 1.0,
     startingCashMult: 1.0,
     opexMult: 1.0,
     capexMult: 1.0,
@@ -68,9 +194,10 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     badgeColor: "#10b981",
     infiniteCash: false,
     unlockAllVehicles: false,
+    paceMult: 1.5,
     startingCashMult: 1.35,
-    opexMult: 0.72,
-    capexMult: 0.82,
+    opexMult: deriveOpexMult(1.5, 0.85), // 0.80
+    capexMult: 0.85,
     demandMult: 1.15,
     patienceMult: 1.3,
     fareSensitivityMult: 0.85,
@@ -82,12 +209,13 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     name: "Стандартный",
     shortName: "Стандарт",
     description:
-      "Сбалансированная экономика: продуманные линии окупаются за 1–2 дня, сеть даёт бонус.",
+      "Сбалансированная экономика: продуманные линии окупаются стабильно, сеть даёт бонус.",
     badgeColor: "#38bdf8",
     infiniteCash: false,
     unlockAllVehicles: false,
+    paceMult: 1.0,
     startingCashMult: 1.0,
-    opexMult: 1.0,
+    opexMult: deriveOpexMult(1.0, 1.0), // 1.00
     capexMult: 1.0,
     demandMult: 1.0,
     patienceMult: 1.0,
@@ -100,12 +228,13 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     name: "Сложный",
     shortName: "Сложный",
     description:
-      "Дороже обслуживание и стройка, требовательные пассажиры, строже цена билета.",
+      "Дороже обслуживание и стройка, требовательные пассажиры, строже цена проезда.",
     badgeColor: "#f59e0b",
     infiniteCash: false,
     unlockAllVehicles: false,
+    paceMult: 0.65,
     startingCashMult: 0.85,
-    opexMult: 1.28,
+    opexMult: deriveOpexMult(0.65, 1.15), // 1.18
     capexMult: 1.15,
     demandMult: 0.92,
     patienceMult: 0.82,
@@ -122,9 +251,10 @@ export const DIFFICULTY_PRESETS: Record<DifficultyId, DifficultyPreset> = {
     badgeColor: "#f43f5e",
     infiniteCash: false,
     unlockAllVehicles: false,
+    paceMult: 0.4,
     startingCashMult: 0.7,
-    opexMult: 1.55,
-    capexMult: 1.3,
+    opexMult: deriveOpexMult(0.4, 1.25), // 1.36
+    capexMult: 1.25,
     demandMult: 0.85,
     patienceMult: 0.72,
     fareSensitivityMult: 1.32,
@@ -147,38 +277,13 @@ export function getDifficultyPreset(
 }
 
 // =============================================================================
-// 2. TIME & SIMULATION PACE (1x = 90 real min/day, 2x = 45 min, 3x = 30 min)
+// 4. PASSENGER DEMAND, LOGIT MODE-SPLIT & ROUTING
 // =============================================================================
 
-const GAME_DAY_REAL_MINUTES_AT_1X = 90;
-const VISUAL_BUS_SPEEDUP_AT_1X = 5.6;
-const VISUAL_DWELL_SPEEDUP_AT_1X = 6.0;
-const SIM_SECONDS_PER_REAL_SEC = 86400 / (GAME_DAY_REAL_MINUTES_AT_1X * 60); // 16 sim-s / real-s
-
-export const TIME_CONFIG = {
-  /** Fixed real-time simulation step (sec) for deterministic vehicle integration */
-  fixedDtRealSec: 0.05,
-  /** Real minutes for 1 full 24h game day at 1x speed (90 min at 1x, 45 min at 2x, 30 min at 3x) */
-  gameDayRealMinutesAt1x: GAME_DAY_REAL_MINUTES_AT_1X,
-  /** Visual vehicle speed multiplier on screen at 1x */
-  visualBusSpeedupAt1x: VISUAL_BUS_SPEEDUP_AT_1X,
-  /** Visual stop dwell speed multiplier on screen at 1x */
-  visualDwellSpeedupAt1x: VISUAL_DWELL_SPEEDUP_AT_1X,
-  /** Derived: 86400 / (90 * 60) = 16 sim-seconds per real second at 1x */
-  simSecondsPerRealSec: SIM_SECONDS_PER_REAL_SEC,
-  /** New games start at 07:30 morning rush */
-  startOfDaySec: 7 * 3600 + 30 * 60,
-  /** Derived: 5.6 / 16 = 0.35 (~12–15 km/h commercial clock speed; 3 km loop in ~15–20 sim min) */
-  busPhysicalTimeScale: VISUAL_BUS_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
-  /** Derived: 6.0 / 16 = 0.375 */
-  busDwellTimeScale: VISUAL_DWELL_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
-  /** Allowed simulation speed multipliers */
-  allowedSpeeds: [0, 1, 2, 3] as readonly SimSpeed[],
-} as const;
-
-// =============================================================================
-// 3. PASSENGER DEMAND, LOGIT MODE-SPLIT & ROUTING
-// =============================================================================
+const TRIPS_PER_PERSON_PER_DAY = 2.25;
+const HOME_TRIP_SHARE = 0.56;
+const WORK_TRIP_SHARE = 0.29;
+const POI_TRIP_SHARE = 0.15;
 
 export const DEMAND_CONFIG = {
   /** Demand heatmap & generation grid cell size (meters) */
@@ -214,11 +319,15 @@ export const DEMAND_CONFIG = {
     poiCellDiminishingStep: 0.45,
   },
 
-  /** Transparent daily trip generation rates (zero opaque flow scalars) */
+  /** Transparent daily trip generation rates (per ECONOMY_DESIGN.md) */
   trips: {
-    tripsPerResidentPerDay: 2.2,
-    tripsPerJobPerDay: 0.8,
-    tripsPerVisitorPerDay: 0.6,
+    tripsPerPersonPerDay: TRIPS_PER_PERSON_PER_DAY,
+    homeShare: HOME_TRIP_SHARE,
+    workShare: WORK_TRIP_SHARE,
+    poiShare: POI_TRIP_SHARE,
+    tripsPerResidentPerDay: TRIPS_PER_PERSON_PER_DAY * HOME_TRIP_SHARE, // 1.26
+    tripsPerJobPerDay: TRIPS_PER_PERSON_PER_DAY * WORK_TRIP_SHARE, // 0.6525
+    tripsPerVisitorPerDay: TRIPS_PER_PERSON_PER_DAY * POI_TRIP_SHARE, // 0.3375
     secondsPerDay: 86400,
   },
 
@@ -252,7 +361,7 @@ export const DEMAND_CONFIG = {
 
   /** Maximum waiting queue per stop before overflow */
   stopMaxQueue: 120,
-  /** Base passenger patience at stops (sim-sec, matched to 0.35 physical time scale) */
+  /** Base passenger patience at stops (sim-sec) */
   basePatienceSec: 1800,
   /** Transfer passenger patience at transfer stops (sim-sec) */
   transferPatienceSec: 1500,
@@ -300,7 +409,8 @@ export const DEMAND_CONFIG = {
     maxTransitHops: 3,
     maxAltRoutes: 3,
     maxAltCostRatio: 1.75,
-    fareUtilityPerCentSec: 0.85,
+    /** Scaled for per-km fare (25c/km default instead of legacy 180c flat ticket) */
+    fareUtilityPerCentSec: 3.5,
     stopDwellEstimateSec: 12,
     minHeadwaySec: 90,
     maxHeadwaySec: 2600,
@@ -311,16 +421,18 @@ export const DEMAND_CONFIG = {
 } as const;
 
 // =============================================================================
-// 4. TRAFFIC & CONGESTION
+// 5. TRAFFIC & CONGESTION
 // =============================================================================
+
+const BUS_LANE_COST_PER_100M_CENTS = round500(0.25 * ACTION_COST_CENTS); // 10,000
 
 export const TRAFFIC_CONFIG = {
   /** Radius (m) around each road edge used to sample nearby demand density */
   cellRadiusMeters: 220,
-  /** Dedicated bus/trolleybus lane CAPEX per 100m (cents) */
-  busLaneCostPer100mCents: 9_500,
+  /** Dedicated bus/trolleybus lane CAPEX per 100m (cents = round500(0.25 * A)) */
+  busLaneCostPer100mCents: BUS_LANE_COST_PER_100M_CENTS,
   /** Minimum charge for painting a short bus lane segment (cents) */
-  busLaneMinCostCents: 5_000,
+  busLaneMinCostCents: round500(0.125 * ACTION_COST_CENTS),
   /** Maximum speed drag for mixed-traffic buses (1 - c * 0.62, floor 0.38) */
   mixedTrafficDrag: 0.62,
   mixedTrafficMinSpeedMult: 0.38,
@@ -340,111 +452,92 @@ export const TRAFFIC_CONFIG = {
 } as const;
 
 // =============================================================================
-// 5. VEHICLES, LOANS, CONTRACTS & ECONOMY (capacity-bound OPEX, normal = 1.0)
+// 6. VEHICLES, LOANS, CONTRACTS & ECONOMY (linear power(v) * ACTION_COST)
 // =============================================================================
 
-const DEFAULT_CITY_FARE_CENTS = 180;
-
 /** Propulsion classes that share a fuel/energy share of total daily OPEX */
-export type VehiclePropulsion =
-  | "diesel"
-  | "diesel_artic"
-  | "electric"
-  | "trolleybus"
-  | "tram";
+export type VehiclePropulsion = "diesel" | "electric" | "trolleybus" | "tram";
 
 /**
- * Single source of truth for EVERY vehicle price and running cost. Nothing is hard-coded per model:
- * purchase price, fixed daily upkeep and per-km fuel/energy cost are all derived from the physical
- * revenue ceiling of the vehicle (`capacity × dailyFullLoadTurnovers × defaultFareCents`).
- * - Normal (`opexMult = 1.0`): break-even at 38% average load factor
- * - Very Hard (`opexMult = 1.55`): break-even at ~59% average load factor
- * - Trams reach roughly half the OPEX per seat of a standard 12 m diesel bus.
+ * Single source of truth for EVERY vehicle price and running cost (per ECONOMY_DESIGN.md).
+ * All models scale strictly linearly by transport power `(capacity * maxSpeedKmh) / (55 * 46)`
+ * anchored to `ACTION_COST_CENTS` on Normal difficulty in 2x real minutes.
  */
 export const VEHICLE_ECONOMICS = {
-  /**
-   * Realistic full-saloon passenger turnovers per vehicle per 24h day at 100% load
-   * (short urban trips on a ~15–20 min loop shaped by the daily demand curve).
-   */
-  dailyFullLoadTurnovers: 26,
-  /** Reference daily distance driven per active vehicle (km/day at busPhysicalTimeScale ≈ 0.35) */
-  referenceDailyKm: 245,
-  /** Average load factor at which a standard vehicle breaks even on Normal (×opexMult on harder presets) */
-  normalBreakEvenLoadFactor: 0.38,
-  /** Purchase price = this many days of the vehicle's maximum daily revenue (× capexModeMult) */
-  capexRevenueCeilingDays: 0.85,
-  /** Rounding granularity for derived prices (cents) */
-  upkeepRoundingCents: 500,
+  circuity: CIRCUITY,
+  commercialSpeedRatio: COMMERCIAL_SPEED_RATIO,
+  defaultFarePerKmCents: DEFAULT_FARE_PER_KM_CENTS,
+  subsidyPerKmCents: SUBSIDY_PER_KM_CENTS,
+  minPaidDistanceKm: MIN_PAID_DISTANCE_KM,
+  yieldPerDrivenPaxKmCents: YIELD_PER_DRIVEN_PAX_KM_CENTS,
+  beLoad24h: BE_LOAD_24H,
+  goodLoad24h: GOOD_LOAD_24H,
+  actionsPerRealMinRefBus: ACTIONS_PER_REAL_MIN_REF_BUS,
+  vehicleCostActions: VEHICLE_COST_ACTIONS,
+  refBusCapacity: REF_BUS_CAPACITY,
+  refBusMaxSpeedKmh: REF_BUS_MAX_SPEED_KMH,
+  refKmPerRealMinAt2x: REF_KM_PER_REAL_MIN,
+  refSeatKmPerRealMin: REF_SEAT_KM_PER_REAL_MIN,
+  refOpexPerRealMinCents: REF_OPEX_PER_REAL_MIN_CENTS,
+  refGrossGoodPerRealMinCents: REF_GROSS_GOOD_PER_REAL_MIN_CENTS,
+  refNetPerRealMinCents: REF_NET_PER_REAL_MIN_CENTS,
+  actionCostCents: ACTION_COST_CENTS,
+  upkeepRoundingCents: 100,
   purchaseRoundingCents: 5_000,
-  /** Share of total daily OPEX spent on per-km fuel / electricity by propulsion class */
+  /** Share of total OPEX spent on per-km fuel / electricity by propulsion class */
   fuelShareByPropulsion: {
     diesel: 0.26,
-    diesel_artic: 0.28,
-    electric: 0.13,
-    trolleybus: 0.13,
+    electric: 0.15,
+    trolleybus: 0.15,
     tram: 0.12,
   } as Record<VehiclePropulsion, number>,
-  /** Purchase price premium/discount relative to revenue ceiling by vehicle class */
-  capexModeMult: {
-    bus: 1.0,
-    electric: 1.15,
-    trolleybus: 1.0,
-    tram: 0.9,
-  },
 } as const;
 
 /** @deprecated Use `VEHICLE_ECONOMICS`. Kept as an alias for backward compatibility. */
 export const OPEX_CALIBRATION = VEHICLE_ECONOMICS;
 
 export interface VehicleEconomics {
-  /** Maximum daily fare revenue at 100% load at the default city fare */
-  dailyRevenueCeilingCents: number;
-  /** Total target daily OPEX at the reference daily distance (Normal difficulty) */
+  /** Relative transport power vs. reference diesel (55 seats * 46 km/h) */
+  power: number;
+  /** Total OPEX per real minute at 2x cruise speed (Normal difficulty) */
+  opexPerRealMinCents: number;
+  /** Total target daily OPEX over 1 game day (30 real min at 2x, Normal difficulty) */
   dailyOpexCents: number;
+  /** Fixed daily upkeep portion (1 - fuelShare), rounded to 100 cents */
   dailyUpkeepCents: number;
+  /** Variable fuel/electricity cost per driven km (cents) */
   perKmCostCents: number;
+  /** Vehicle purchase price (CAPEX), rounded to 5,000 cents */
   purchaseCostCents: number;
 }
 
 /**
- * Derives purchase price and running costs purely from capacity and the model's efficiency factors.
- * @param capacity seats + standing places
- * @param perSeatEfficiency OPEX-per-seat multiplier vs. a standard 12 m diesel bus (lower = cheaper)
- * @param fuelShare share (0..1) of total OPEX that is per-km fuel/energy
- * @param capexModeMult purchase price multiplier by vehicle class
+ * Derives purchase price and running costs strictly linearly from vehicle power
+ * `power(v) = (capacity * maxSpeedKmh) / (55 * 46)` and `ACTION_COST_CENTS`.
  */
 export function deriveVehicleEconomics(
   capacity: number,
-  perSeatEfficiency: number,
+  maxSpeedKmh: number,
   fuelShare: number,
-  capexModeMult: number,
-  fareCents: number = DEFAULT_CITY_FARE_CENTS,
 ): VehicleEconomics {
-  const cfg = VEHICLE_ECONOMICS;
-  const seats = Math.max(0, capacity);
+  const power = computeVehiclePower(capacity, maxSpeedKmh);
   const share = Math.min(1, Math.max(0, fuelShare));
-  const dailyRevenueCeilingCents =
-    seats * cfg.dailyFullLoadTurnovers * Math.max(0, fareCents);
-  const dailyOpexCents =
-    dailyRevenueCeilingCents *
-    cfg.normalBreakEvenLoadFactor *
-    Math.max(0, perSeatEfficiency);
+  const opexPerRealMinCents = REF_OPEX_PER_REAL_MIN_CENTS * power;
+  const dailyOpexCents = opexPerRealMinCents * GAME_DAY_REAL_MINUTES_AT_2X;
   const dailyUpkeepCents =
-    Math.round((dailyOpexCents * (1 - share)) / cfg.upkeepRoundingCents) *
-    cfg.upkeepRoundingCents;
+    Math.round((dailyOpexCents * (1 - share)) / 100) * 100;
+  const dailyDrivenKm =
+    kmPerRealMinAt2x(Math.max(1, maxSpeedKmh)) * GAME_DAY_REAL_MINUTES_AT_2X;
   const perKmCostCents =
     dailyOpexCents > 0
-      ? Math.max(1, Math.round((dailyOpexCents * share) / cfg.referenceDailyKm))
+      ? Math.max(1, Math.round((dailyOpexCents * share) / dailyDrivenKm))
       : 0;
   const purchaseCostCents =
-    Math.round(
-      (dailyRevenueCeilingCents *
-        cfg.capexRevenueCeilingDays *
-        Math.max(0, capexModeMult)) /
-        cfg.purchaseRoundingCents,
-    ) * cfg.purchaseRoundingCents;
+    Math.round((VEHICLE_COST_ACTIONS * power * ACTION_COST_CENTS) / 5_000) *
+    5_000;
   return {
-    dailyRevenueCeilingCents,
+    power,
+    opexPerRealMinCents,
     dailyOpexCents,
     dailyUpkeepCents,
     perKmCostCents,
@@ -452,7 +545,7 @@ export function deriveVehicleEconomics(
   };
 }
 
-/** Physical parameters of a vehicle model; all prices are derived from these. */
+/** Physical parameters of a vehicle model; all prices are derived linearly from these. */
 export interface BusModelPhysicalSpec {
   id: BusModelId;
   mode: TransitMode;
@@ -462,12 +555,8 @@ export interface BusModelPhysicalSpec {
   maxSpeedKmh: number;
   lengthMeters: number;
   unlockStars: number;
-  /** OPEX-per-seat multiplier vs. a standard 12 m diesel bus (lower = cheaper per seat) */
-  perSeatEfficiency: number;
   /** Share of total daily OPEX spent on per-km fuel/energy */
   fuelShare: number;
-  /** Purchase price multiplier by vehicle class */
-  capexModeMult: number;
   description: string;
 }
 
@@ -476,17 +565,11 @@ export interface BusModelSpec extends BusModelPhysicalSpec, VehicleEconomics {}
 function defineBusModel(spec: BusModelPhysicalSpec): BusModelSpec {
   return {
     ...spec,
-    ...deriveVehicleEconomics(
-      spec.capacity,
-      spec.perSeatEfficiency,
-      spec.fuelShare,
-      spec.capexModeMult,
-    ),
+    ...deriveVehicleEconomics(spec.capacity, spec.maxSpeedKmh, spec.fuelShare),
   };
 }
 
 const FUEL = VEHICLE_ECONOMICS.fuelShareByPropulsion;
-const CAPEX = VEHICLE_ECONOMICS.capexModeMult;
 
 export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
   minibus: defineBusModel({
@@ -495,13 +578,11 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Микроавтобус",
     shortName: "Мини",
     capacity: 22,
-    maxSpeedKmh: 52,
+    maxSpeedKmh: 48,
     lengthMeters: 7.4,
     unlockStars: 1,
-    perSeatEfficiency: 1.24,
     fuelShare: FUEL.diesel,
-    capexModeMult: CAPEX.bus,
-    description: "Быстрый и недорогой шаттл для подвоза и узких улиц.",
+    description: "Компактный шаттл для подвоза и узких улиц.",
   }),
   diesel: defineBusModel({
     id: "diesel",
@@ -512,9 +593,7 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     maxSpeedKmh: 46,
     lengthMeters: 12.0,
     unlockStars: 1,
-    perSeatEfficiency: 1.0,
     fuelShare: FUEL.diesel,
-    capexModeMult: CAPEX.bus,
     description:
       "Универсальная рабочая лошадка для любых городских улиц без рельсов.",
   }),
@@ -527,11 +606,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     maxSpeedKmh: 40,
     lengthMeters: 18.0,
     unlockStars: 2,
-    perSeatEfficiency: 0.9,
-    fuelShare: FUEL.diesel_artic,
-    capexModeMult: CAPEX.bus,
+    fuelShare: FUEL.diesel,
     description:
-      "Запуск на любой улице без вложений в рельсы, но стоит в пробках и дороже трамвая на место.",
+      "Высокая вместимость на любой улице без вложений в рельсы, но подвержена пробкам.",
   }),
   electric: defineBusModel({
     id: "electric",
@@ -539,14 +616,12 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Электробус",
     shortName: "Электро",
     capacity: 68,
-    maxSpeedKmh: 48,
+    maxSpeedKmh: 46,
     lengthMeters: 12.6,
     unlockStars: 3,
-    perSeatEfficiency: 0.84,
     fuelShare: FUEL.electric,
-    capexModeMult: CAPEX.electric,
     description:
-      "Минимальный расход энергии на километр и тихий ход в центре без проводов.",
+      "Тихий электротранспорт без проводов с низкой долей затрат на энергию.",
   }),
   trolleybus: defineBusModel({
     id: "trolleybus",
@@ -554,14 +629,12 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Городской троллейбус",
     shortName: "Троллейбус",
     capacity: 74,
-    maxSpeedKmh: 45,
+    maxSpeedKmh: 48,
     lengthMeters: 12.2,
     unlockStars: 1,
-    perSeatEfficiency: 0.8,
     fuelShare: FUEL.trolleybus,
-    capexModeMult: CAPEX.trolleybus,
     description:
-      "Экологичный электротранспорт: дешёвый пробег и повышенный комфорт пассажиров.",
+      "Экологичный электротранспорт с повышенным комфортом пассажиров.",
   }),
   trolleybus_artic: defineBusModel({
     id: "trolleybus_artic",
@@ -572,11 +645,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     maxSpeedKmh: 42,
     lengthMeters: 18.2,
     unlockStars: 2,
-    perSeatEfficiency: 0.74,
     fuelShare: FUEL.trolleybus,
-    capexModeMult: CAPEX.trolleybus,
     description:
-      "Вместительный сочленённый троллейбус с низким расходом энергии для проспектов.",
+      "Вместительный сочленённый троллейбус для загруженных проспектов.",
   }),
   tram_classic: defineBusModel({
     id: "tram_classic",
@@ -587,11 +658,9 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     maxSpeedKmh: 44,
     lengthMeters: 15.8,
     unlockStars: 1,
-    perSeatEfficiency: 0.52,
     fuelShare: FUEL.tram,
-    capexModeMult: CAPEX.tram,
     description:
-      "100% иммунитет к пробкам и низкий OPEX на место, но требует рельсы и трамвайные станции.",
+      "100% иммунитет к автопробкам и высокая провозная способность, требует рельсы и платформы.",
   }),
   tram_modern: defineBusModel({
     id: "tram_modern",
@@ -599,14 +668,12 @@ export const BUS_MODELS: Record<BusModelId, BusModelSpec> = {
     name: "Низкопольный трамвай 15T",
     shortName: "Трамвай 15T",
     capacity: 215,
-    maxSpeedKmh: 50,
+    maxSpeedKmh: 52,
     lengthMeters: 23.5,
     unlockStars: 2,
-    perSeatEfficiency: 0.46,
     fuelShare: FUEL.tram,
-    capexModeMult: CAPEX.tram,
     description:
-      "Трёхсекционный магистральный флагман: минимальная цена места и полная защита от пробок.",
+      "Быстрый трёхсекционный магистральный флагман с полной защитой от пробок.",
   }),
 };
 
@@ -625,7 +692,7 @@ export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
   starter: {
     id: "starter",
     name: "Оборотный кредит",
-    principalCents: 500_000,
+    principalCents: round10000(12.5 * ACTION_COST_CENTS),
     dailyInterestRate: 0.008,
     termDays: 20,
     minStars: 1,
@@ -635,7 +702,7 @@ export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
   expansion: {
     id: "expansion",
     name: "Кредит на расширение",
-    principalCents: 1_500_000,
+    principalCents: round10000(37.0 * ACTION_COST_CENTS),
     dailyInterestRate: 0.0065,
     termDays: 30,
     minStars: 2,
@@ -645,7 +712,7 @@ export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
   municipal: {
     id: "municipal",
     name: "Муниципальный заём",
-    principalCents: 3_500_000,
+    principalCents: round10000(86.0 * ACTION_COST_CENTS),
     dailyInterestRate: 0.0045,
     termDays: 45,
     minStars: 3,
@@ -654,60 +721,79 @@ export const LOAN_OFFERS: Record<LoanTierId, LoanOfferSpec> = {
   },
 };
 
+const BASE_CONTRACT_REWARD_CENTS = round5000(3.0 * ACTION_COST_CENTS); // ~120,000
+
 export const CONTRACT_CONFIG = {
   maxActiveContracts: 3,
   /** Cooldown (12 in-game hours) before a completed contract slot spawns a replacement */
   replenishCooldownSimSec: 12 * 3600,
+  /** Base municipal contract reward derived from 3.0 * ACTION_COST_CENTS */
+  baseRewardCents: BASE_CONTRACT_REWARD_CENTS,
   poiLinkMinDistMeters: 360,
   poiLinkBasePax: 300,
-  poiLinkBaseRewardCents: 100_000,
-  poiLinkMaxRewardCents: 180_000,
+  poiLinkBaseRewardCents: BASE_CONTRACT_REWARD_CENTS,
+  poiLinkMaxRewardCents: round5000(4.5 * ACTION_COST_CENTS),
   poiLinkDurationDays: 5,
   rushHourBasePax: 390,
-  rushHourRewardCents: 110_000,
+  rushHourRewardCents: BASE_CONTRACT_REWARD_CENTS,
   rushHourMinSatisfaction: 80,
   rushHourDurationDays: 4,
   beatTrafficBasePax: 330,
-  beatTrafficRewardCents: 170_000,
+  beatTrafficRewardCents: round5000(3.5 * ACTION_COST_CENTS),
   beatTrafficDurationDays: 6,
-  expansionRewardCents: 160_000,
+  expansionRewardCents: round5000(3.5 * ACTION_COST_CENTS),
   expansionDurationDays: 7,
 } as const;
 
-/** Starting cash on Normal = this many standard diesel buses (rounded to €500) */
-const STARTING_CASH_BASE_BUS_MULTIPLE = 6.8;
-const STARTING_CASH_ROUNDING_CENTS = 50_000;
-
 export const ECONOMY_CONFIG = {
-  /** Base starting cash on Normal difficulty, derived from the diesel bus price (≈ €15,000) */
-  startingCashCents:
-    Math.round(
-      (BUS_MODELS.diesel.purchaseCostCents * STARTING_CASH_BASE_BUS_MULTIPLE) /
-        STARTING_CASH_ROUNDING_CENTS,
-    ) * STARTING_CASH_ROUNDING_CENTS,
-  /** Default single city ticket (€1.80) */
-  defaultFareCents: 180,
-  minFareCents: 50,
-  maxFareCents: 600,
-  /** Infrastructure CAPEX (cents) */
-  stopBuildCostCents: 45_000,
-  tramStopBuildCostCents: 65_000,
-  /** Daily operating upkeep per stop (€14/day) */
-  stopDailyUpkeepCents: 1_400,
+  /** Universal action cost anchor (Normal difficulty, 2x real minutes) */
+  actionCostCents: ACTION_COST_CENTS,
+  /** Starting cash on Normal: round10000(35.0 * A) = 1,420,000 (€14,200) */
+  startingCashCents: round10000(35.0 * ACTION_COST_CENTS),
+  /** Passenger distance fare per straight-line km (€0.25/km) */
+  defaultFarePerKmCents: DEFAULT_FARE_PER_KM_CENTS,
+  /** Backward-compatible alias for defaultFarePerKmCents (25 cents/km) */
+  defaultFareCents: DEFAULT_FARE_PER_KM_CENTS,
+  minFareCents: MIN_FARE_PER_KM_CENTS,
+  maxFareCents: MAX_FARE_PER_KM_CENTS,
+  /** Municipal distance subsidy per straight-line pax-km (€0.30/km) */
+  subsidyPerKmCents: SUBSIDY_PER_KM_CENTS,
+  /** Minimum straight-line journey distance (km) eligible for payment (150 m) */
+  minPaidDistanceKm: MIN_PAID_DISTANCE_KM,
+  /** Average road-to-straight-line circuity ratio */
+  circuity: CIRCUITY,
+  /** Infrastructure CAPEX (strictly derived from ACTION_COST_CENTS) */
+  stopBuildCostCents: round1000(1.0 * ACTION_COST_CENTS), // 41,000
+  tramStopBuildCostCents: round1000(1.6 * ACTION_COST_CENTS), // 65,000
+  busLaneCostPer100mCents: BUS_LANE_COST_PER_100M_CENTS, // 10,000
+  catenaryCostPer100mCents: round500(0.35 * ACTION_COST_CENTS), // 14,000
+  tramTrackCostPer100mCents: round500(0.75 * ACTION_COST_CENTS), // 30,000
+  /** Daily infrastructure upkeep over 1 game day (30 real min at 2x) */
+  stopDailyUpkeepCents: Math.round(
+    0.002 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 2,435
+  tramStopDailyUpkeepCents: Math.round(
+    0.0035 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 4,261
+  busLaneDailyUpkeepPer100mCents: Math.round(
+    0.0005 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 609
+  catenaryDailyUpkeepPer100mCents: Math.round(
+    0.0007 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 852
+  tramTrackDailyUpkeepPer100mCents: Math.round(
+    0.0015 * ACTION_COST_CENTS * GAME_DAY_REAL_MINUTES_AT_2X,
+  ), // 1,826
   /** 50% refund when dismantling a stop */
   stopRefundRatio: 0.5,
   /** 65% refund when selling a vehicle */
   busSaleRefundRatio: 0.65,
-  /** Cost to lay new tram rails on street segments without OSM tracks (cents per 100m) */
-  tramTrackCostPer100mCents: 28_000,
-  /** Dedicated bus lane CAPEX per 100m (cents) */
-  busLaneCostPer100mCents: TRAFFIC_CONFIG.busLaneCostPer100mCents,
-  /** Base district unlock cost (€3800) and exponential growth per bought tile */
-  baseTileUnlockCostCents: 380_000,
-  tileUnlockGrowthFactor: 1.28,
-  /** One-time municipal crisis bailout (€2,500) */
-  crisisGrantCents: 250_000,
-  crisisGrantMaxCashCents: 100_000,
+  /** Base district unlock cost: round5000(10.0 * A) = 405,000 (€4,050) */
+  baseTileUnlockCostCents: round5000(10.0 * ACTION_COST_CENTS),
+  tileUnlockGrowthFactor: 1.22,
+  /** One-time municipal crisis bailout: round5000(5.0 * A) = 205,000 (€2,050) */
+  crisisGrantCents: round5000(5.0 * ACTION_COST_CENTS),
+  crisisGrantMaxCashCents: round5000(2.5 * ACTION_COST_CENTS),
   maxActiveLoans: 3,
   maxLedgerDays: 14,
   busModels: BUS_MODELS,
@@ -716,7 +802,7 @@ export const ECONOMY_CONFIG = {
 } as const;
 
 // =============================================================================
-// 6. SCALING HELPERS & FARE ELASTICITY
+// 7. SCALING HELPERS & FARE ELASTICITY
 // =============================================================================
 
 export function getStartingCashCents(difficulty?: DifficultyId): number {
@@ -749,12 +835,12 @@ export function scaleOpexCents(
 }
 
 /**
- * Realistic transit fare price elasticity:
- *  - €1.80 (fair city price) => 1.00 (100% ridership)
- *  - €0.50 => ~1.49 (149% ridership)
- *  - €2.50 => ~0.72 (72% ridership)
- *  - €3.50 => ~0.36 (36% ridership)
- *  - €5.00+ => <= 0.10 (almost nobody rides)
+ * Transit distance-fare price elasticity (anchored to defaultFareCents = €0.25/km):
+ *  - €0.25/km (fair city price) => 1.00 (100% ridership)
+ *  - €0.10/km => ~1.41 (141% ridership)
+ *  - €0.40/km => ~0.56 (56% ridership)
+ *  - €0.60/km => ~0.18 (18% ridership)
+ *  - €0.80/km => <= 0.05 (almost nobody rides)
  */
 export function computeFareDemandFactor(
   fareCents: number,

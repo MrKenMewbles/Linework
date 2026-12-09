@@ -1,8 +1,8 @@
 import type { StopKind } from '../commands';
 import {
   BUS_MODELS,
-  BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
+  ECONOMY_CONFIG,
   type BusState,
   type CompanyState,
   type CompetitorHudInfo,
@@ -50,9 +50,8 @@ import { isCrisisGrantAvailable } from './handlers/fleetCommands';
 
 export function getUnlockableNeighbors(
   state: WorldState,
-  companyId: string
+  _companyId?: string
 ): UnlockableNeighborTile[] {
-  const company = state.companies[companyId];
   const unlockedCount = Object.keys(state.tiles).length;
   const candidateMap = new Map<TileKey, UnlockableNeighborTile>();
 
@@ -81,8 +80,9 @@ export function getUnlockableNeighbors(
       }
 
       const boundsMeters = tileToLocalBounds(nId, state.city.originLat, state.city.originLon);
+      // Global city unlocked tile count N (fair across all multiplayer companies)
       const costCents = computeTileUnlockCostCents(
-        company ? company.unlockedTileKeys.length : unlockedCount,
+        unlockedCount,
         nKey,
         undefined,
         state.city.difficulty
@@ -390,7 +390,7 @@ export function buildHudSnapshot(
       state.city.difficulty
     );
     let totalDelaySec = 0;
-    const baseEffSpeed = (l.mode === 'tram' ? 9.6 : 9.1) * BUS_PHYSICAL_TIME_SCALE;
+    const baseEffSpeed = l.mode === 'tram' ? 9.6 : 9.1;
     for (const leg of l.legs) {
       totalDelaySec += computeLegTrafficDelaySec(
         state.roadGraph,
@@ -487,7 +487,7 @@ export function buildHudSnapshot(
     unlockableNeighbors,
     unlockedTileKeys: [...company.unlockedTileKeys],
     nextTileBaseCostCents: computeTileUnlockCostCents(
-      company.unlockedTileKeys.length,
+      tiles.length,
       'preview',
       1.0,
       state.city.difficulty
@@ -625,16 +625,28 @@ export function loadSerializedWorld(
   }
   rng.setState(save.rngState);
 
+  const normalizeLedger = (l: CompanyState['todayLedger']): CompanyState['todayLedger'] => ({
+    ...l,
+    subsidyRevenueCents: l.subsidyRevenueCents ?? 0,
+    totalPaxKm: l.totalPaxKm ?? 0,
+  });
+
   const companies: Record<string, CompanyState> = {};
   for (const [cid, c] of Object.entries(save.companies)) {
     const restoredPerf: CompanyState['linePerformance'] = {};
     if (c.linePerformance) {
       for (const [lid, perf] of Object.entries(c.linePerformance)) {
-        restoredPerf[lid] = { ...perf };
+        restoredPerf[lid] = {
+          ...perf,
+          todaySubsidyCents: perf.todaySubsidyCents ?? 0,
+          todayPaxKm: perf.todayPaxKm ?? 0,
+        };
       }
     }
     companies[cid] = {
       ...c,
+      todayLedger: normalizeLedger(c.todayLedger),
+      ledgerHistory: Array.isArray(c.ledgerHistory) ? c.ledgerHistory.map(normalizeLedger) : [],
       linePerformance: restoredPerf,
       contracts: Array.isArray(c.contracts) ? c.contracts.map((ct) => ({ ...ct })) : [],
       contractSlotCooldowns: Array.isArray(c.contractSlotCooldowns)
@@ -713,8 +725,13 @@ export function loadSerializedWorld(
 
   for (const l of save.lines) {
     const validStops = l.stopIds.filter((sid) => Boolean(state.stops[sid]));
+    const migratedFareCents =
+      !Number.isFinite(l.fareCents) || l.fareCents > ECONOMY_CONFIG.maxFareCents
+        ? DEFAULT_FARE_CENTS
+        : Math.max(ECONOMY_CONFIG.minFareCents, Math.round(l.fareCents));
     const line: TransitLineState = {
       ...l,
+      fareCents: migratedFareCents,
       mode: l.mode ?? 'bus',
       stopIds: validStops,
       legs: [],

@@ -374,7 +374,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-400 font-mono tabular-nums">
-                      €{(line.fareCents / 100).toFixed(2)} · {line.busCount} ТС ·{' '}
+                      €{(line.fareCents / 100).toFixed(2)}/км · {line.busCount} ТС ·{' '}
                       {line.performance.todayBoardings} пас/д
                     </div>
                   </div>
@@ -550,7 +550,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                   </strong>
                 </span>
                 <span className="font-mono tabular-nums text-sky-300">
-                  €{(selectedLine.fareCents / 100).toFixed(2)}
+                  €{(selectedLine.fareCents / 100).toFixed(2)}/км
                 </span>
               </div>
             )}
@@ -559,31 +559,41 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
             {isSelectedLineMine && (
               <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700/70">
                 <span className="text-slate-300 flex items-center gap-1">
-                  Билет
+                  Тариф
                   <InfoTip
                     align="left"
-                    text="Базовая справедливая цена €1.80 = 100% спроса. Дешевле — едет больше людей, дороже — пассажиры отказываются от поездок."
+                    text="Базовый справедливый тариф €0.25/км = 100% спроса (+€0.30/км субсидия города). Дешевле — едет больше людей, дороже — пассажиры отказываются от поездок."
                   />
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
-                    onClick={() => onSetLineFare(selectedLine.id, selectedLine.fareCents - 10)}
+                    onClick={() =>
+                      onSetLineFare(
+                        selectedLine.id,
+                        Math.max(MIN_FARE_CENTS, selectedLine.fareCents - 5)
+                      )
+                    }
                     disabled={selectedLine.fareCents <= MIN_FARE_CENTS}
                     className="w-6 h-6 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center justify-center cursor-pointer"
-                    title="Дешевле (-€0.10)"
-                    aria-label="Снизить цену билета"
+                    title="Дешевле (-€0.05/км)"
+                    aria-label="Снизить тариф за км"
                   >
                     <Minus className="w-3 h-3" />
                   </button>
-                  <span className="font-mono tabular-nums text-white font-semibold w-12 text-center">
-                    €{(selectedLine.fareCents / 100).toFixed(2)}
+                  <span className="font-mono tabular-nums text-white font-semibold w-16 text-center">
+                    €{(selectedLine.fareCents / 100).toFixed(2)}/км
                   </span>
                   <button
-                    onClick={() => onSetLineFare(selectedLine.id, selectedLine.fareCents + 10)}
+                    onClick={() =>
+                      onSetLineFare(
+                        selectedLine.id,
+                        Math.min(MAX_FARE_CENTS, selectedLine.fareCents + 5)
+                      )
+                    }
                     disabled={selectedLine.fareCents >= MAX_FARE_CENTS}
                     className="w-6 h-6 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center justify-center cursor-pointer"
-                    title="Дороже (+€0.10)"
-                    aria-label="Повысить цену билета"
+                    title="Дороже (+€0.05/км)"
+                    aria-label="Повысить тариф за км"
                   >
                     <Plus className="w-3 h-3" />
                   </button>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CoreEngine,
+  ECONOMY_CONFIG,
   HttpMvtTileProvider,
   parseTileKey,
   searchMapWorld,
@@ -937,7 +938,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       void sendCommand({ type: 'SET_ALL_FARES', fareCents }).then((res) => {
         if (res.ok) {
           pushToast(
-            `Единый билет €${(fareCents / 100).toFixed(2)} применён ко всем линиям`,
+            `Единый тариф €${(fareCents / 100).toFixed(2)}/км применён ко всем линиям`,
             'success'
           );
         }
@@ -960,7 +961,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       void sendCommand({ type: 'CLAIM_CRISIS_GRANT' }).then((res) => {
         if (res.ok) {
           soundRef.current?.playRouteConnected();
-          pushToast('Муниципальный антикризисный грант +€2 500 зачислен!', 'success');
+          const grantEur = Math.round(ECONOMY_CONFIG.crisisGrantCents / 100).toLocaleString(
+            'ru-RU'
+          );
+          pushToast(`Муниципальный антикризисный грант +€${grantEur} зачислен!`, 'success');
         }
       });
     },

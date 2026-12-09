@@ -53,6 +53,17 @@ export function buildTileGroup(
   group.add(streetLabels.group);
   group.add(poiIcons.group);
 
+  // Bake static world matrices once and disable per-frame matrix recomputation on static geometry
+  group.updateMatrixWorld(true);
+  const freezeStaticSubtree = (root: THREE.Object3D): void => {
+    root.traverse((obj) => {
+      obj.matrixAutoUpdate = false;
+    });
+  };
+  freezeStaticSubtree(landcover.mesh);
+  freezeStaticSubtree(roads.group);
+  freezeStaticSubtree(buildings.group);
+
   const centerX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const centerZ = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
 

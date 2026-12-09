@@ -1,5 +1,7 @@
 import {
   CoreEngine,
+  DEFAULT_FARE_CENTS,
+  ECONOMY_CONFIG,
   projectPointToRoadGraph,
 } from '../../../src/core';
 import {
@@ -383,7 +385,7 @@ export const simulationSuite: SuiteRegistrar = {
       });
       const lConcertId = engine.dispatch({ type: 'CREATE_LINE', companyId: 'company-1', mode: 'bus' }).createdId!;
       engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: lConcertId, stopIds: [sConcert, sA] });
-      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: lConcertId, fareCents: 180 });
+      engine.dispatch({ type: 'SET_LINE_FARE', companyId: 'company-1', lineId: lConcertId, fareCents: DEFAULT_FARE_CENTS });
       const cBusId = engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: lConcertId }).createdId!;
       const cBus = ws.buses[cBusId];
       ws.stops[sConcert].waiting.push({
@@ -394,17 +396,33 @@ export const simulationSuite: SuiteRegistrar = {
         nextAlighStopId: sA,
         waitTimeSec: 0,
         maxPatienceSec: 1800,
-        fareCents: 180,
+        fareCents: DEFAULT_FARE_CENTS,
         isTransfer: false,
       });
+      const concertFinance = new FinanceManager();
       cBus.direction = -1;
       cBus.legIndex = ws.lines[lConcertId].returnLegs.length - 1;
       cBus.dwellRemainingSec = 0;
       cBus.distanceOnLeg = ws.lines[lConcertId].returnLegs[cBus.legIndex].lengthMeters - 0.5;
-      stepBuses(ws, 1.0, router, new FinanceManager(), () => 't34_id', () => {});
+      stepBuses(ws, 1.0, router, concertFinance, () => 't34_id', () => {});
       assert(
-        cBus.todayRevenueCents === 300,
-        `Stop built inside active concert radius must earn 180+120=300c fare, got ${cBus.todayRevenueCents}`
+        cBus.passengers.length === 1 && cBus.passengers[0].boardingEventBonusCents === 120,
+        'Boarding inside active concert radius captures +120c bonus'
+      );
+
+      // Advance bus to alight at sA -> earns distance ticket + city subsidy + 120c concert bonus
+      cBus.dwellRemainingSec = 0;
+      cBus.distanceOnLeg = ws.lines[lConcertId].legs[0].lengthMeters - 0.5;
+      stepBuses(ws, 1.0, router, concertFinance, () => 't34_id2', () => {});
+      const distKm =
+        Math.hypot(ws.stops[sA].x - ws.stops[sConcert].x, ws.stops[sA].y - ws.stops[sConcert].y) / 1000;
+      const expectedTotal =
+        Math.round(distKm * DEFAULT_FARE_CENTS) +
+        Math.round(distKm * ECONOMY_CONFIG.subsidyPerKmCents) +
+        120;
+      assert(
+        cBus.todayRevenueCents === expectedTotal,
+        `Stop built inside active concert radius must earn ticket+subsidy+120c=${expectedTotal}c on alighting, got ${cBus.todayRevenueCents}`
       );
     });
 
@@ -431,11 +449,15 @@ export const simulationSuite: SuiteRegistrar = {
       bus.todayUpkeepCents = 123.5;
       ws.stops[stopId].todayBoardings = 21;
       ws.stops[stopId].todayAlightings = 14;
+      ws.companies['company-2'].todayLedger.subsidyRevenueCents = 4321;
+      ws.companies['company-2'].todayLedger.totalPaxKm = 144.2;
       ws.companies['company-2'].linePerformance[lineId] = {
         lineId,
         todayBoardings: 33,
         todayAbandoned: 0,
         todayRevenueCents: 5940,
+        todaySubsidyCents: 3100,
+        todayPaxKm: 103.3,
         todayCostCents: 1200,
         lastDayRevenueCents: 0,
         lastDayCostCents: 0,
@@ -457,8 +479,31 @@ export const simulationSuite: SuiteRegistrar = {
       assert(Math.abs(rws.buses[busId].todayUpkeepCents - 123.5) < 0.01, 'Bus todayUpkeepCents preserved');
       assert(rws.stops[stopId].todayBoardings === 21 && rws.stops[stopId].todayAlightings === 14, 'Stop daily counters preserved');
       assert(
-        rws.companies['company-2'].linePerformance[lineId]?.todayBoardings === 33,
-        'linePerformance preserved across save/load'
+        rws.companies['company-2'].linePerformance[lineId]?.todayBoardings === 33 &&
+          rws.companies['company-2'].todayLedger.subsidyRevenueCents === 4321 &&
+          Math.abs(rws.companies['company-2'].todayLedger.totalPaxKm - 144.2) < 0.01,
+        'linePerformance, subsidyRevenueCents, and totalPaxKm preserved across save/load'
+      );
+
+      // Legacy save migration: old flat fare (> maxFareCents, e.g. 180c) resets to DEFAULT_FARE_CENTS (25c)
+      const legacySave = structuredClone(save);
+      const legacyLine = legacySave.lines.find((l) => l.id === lineId);
+      const legacyCo = legacySave.companies['company-2'];
+      assert(legacyLine !== undefined && legacyCo !== undefined, 'Serialized save contains line and company');
+      legacyLine!.fareCents = 180;
+      delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).subsidyRevenueCents;
+      delete (legacyCo.todayLedger as Partial<typeof legacyCo.todayLedger>).totalPaxKm;
+      const migrated = new CoreEngine(TEST_CITY, [tile], 'company-2', false);
+      migrated.loadSerialized(legacySave, [tile]);
+      const mws = migrated.getState();
+      assert(
+        mws.lines[lineId].fareCents === DEFAULT_FARE_CENTS,
+        `Legacy flat fare 180c must migrate to DEFAULT_FARE_CENTS (${DEFAULT_FARE_CENTS}c), got ${mws.lines[lineId].fareCents}`
+      );
+      assert(
+        mws.companies['company-2'].todayLedger.subsidyRevenueCents === 0 &&
+          mws.companies['company-2'].todayLedger.totalPaxKm === 0,
+        'Missing subsidyRevenueCents/totalPaxKm in legacy save default cleanly to 0'
       );
     });
   },

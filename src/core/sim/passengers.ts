@@ -1,5 +1,4 @@
 import {
-  BUS_PHYSICAL_TIME_SCALE,
   DEMAND_CONFIG,
   getDifficultyPreset,
   type StopPassenger,
@@ -24,7 +23,7 @@ import type { SeededRng } from './prng';
 export const STOP_MAX_QUEUE = DEMAND_CONFIG.stopMaxQueue;
 const BASE_PATIENCE_SEC = DEMAND_CONFIG.basePatienceSec;
 const MIN_CELL_TO_DEST_METERS = DEMAND_CONFIG.minCellToDestMeters;
-const WALK_SPEED_SIM_MPS = DEMAND_CONFIG.logit.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
+const WALK_SPEED_MPS = DEMAND_CONFIG.logit.walkSpeedMps;
 const CHOICE_LOGIT_BETA = DEMAND_CONFIG.logit.beta;
 const FLOW_CACHE_TTL_SIM_SEC = DEMAND_CONFIG.flowCacheTtlSimSec;
 
@@ -169,7 +168,7 @@ function recomputePassengerFlows(
       const d = Math.hypot(st.x - cell.x, st.y - cell.y);
       if (d <= STOP_CATCHMENT_RADIUS_M) {
         const w = 1.25 - d / STOP_CATCHMENT_RADIUS_M;
-        near.push({ stop: st, dist: d, accessWalkSec: d / WALK_SPEED_SIM_MPS, w });
+        near.push({ stop: st, dist: d, accessWalkSec: d / WALK_SPEED_MPS, w });
         nearWeightSum += w;
       }
     }

@@ -11,11 +11,14 @@ import { integrateDemandCurveSec } from '../sim/demand';
 
 export const MAX_LEDGER_DAYS = ECONOMY_CONFIG.maxLedgerDays;
 export const STOP_DAILY_UPKEEP_CENTS = ECONOMY_CONFIG.stopDailyUpkeepCents;
+export const TRAM_STOP_DAILY_UPKEEP_CENTS = ECONOMY_CONFIG.tramStopDailyUpkeepCents;
 
 export function createEmptyLedger(day: number): DailyLedger {
   return {
     day,
     fareRevenueCents: 0,
+    subsidyRevenueCents: 0,
+    totalPaxKm: 0,
     eventBonusCents: 0,
     busUpkeepCents: 0,
     busFuelCents: 0,
@@ -33,6 +36,8 @@ export function createEmptyLinePerformance(lineId: string): LinePerformance {
   return {
     lineId,
     todayRevenueCents: 0,
+    todaySubsidyCents: 0,
+    todayPaxKm: 0,
     todayCostCents: 0,
     todayBoardings: 0,
     todayAbandoned: 0,
@@ -45,13 +50,92 @@ export function createEmptyLinePerformance(lineId: string): LinePerformance {
 }
 
 export function computeLedgerOperatingSurplusCents(ledger: DailyLedger): number {
-  const revenue = ledger.fareRevenueCents + ledger.eventBonusCents;
+  const revenue =
+    ledger.fareRevenueCents + (ledger.subsidyRevenueCents ?? 0) + ledger.eventBonusCents;
   const opex =
     ledger.busUpkeepCents +
     ledger.busFuelCents +
     ledger.stopUpkeepCents +
     ledger.loanInterestCents;
   return revenue - opex;
+}
+
+/**
+ * Computes daily infrastructure upkeep (cents/day, scaled by difficulty opexMult) per company:
+ * - Regular stops (`stopDailyUpkeepCents`) and tram platforms (`tramStopDailyUpkeepCents`)
+ * - Player-built bus lanes (`busLaneDailyUpkeepPer100mCents`) and player-laid street tram tracks
+ *   (`tramTrackDailyUpkeepPer100mCents`, excluding built-in OSM `roadClass === 'tram'` tracks),
+ *   split across companies whose lines traverse those edges.
+ */
+function computeDailyInfraUpkeepByCompany(state: WorldState): Map<string, number> {
+  const difficulty = state.city.difficulty;
+  const totals = new Map<string, number>();
+  const add = (companyId: string, cents: number) => {
+    totals.set(companyId, (totals.get(companyId) ?? 0) + cents);
+  };
+
+  for (const stop of Object.values(state.stops)) {
+    const baseDaily =
+      stop.stopKind === 'tram'
+        ? ECONOMY_CONFIG.tramStopDailyUpkeepCents
+        : STOP_DAILY_UPKEEP_CENTS;
+    add(stop.companyId, scaleOpexCents(baseDaily, difficulty));
+  }
+
+  // Attribute player-built busLane and non-OSM tramTrack upkeep to companies using those edges
+  const busLaneUsersByEdge = new Map<string, Set<string>>();
+  const tramTrackUsersByEdge = new Map<string, Set<string>>();
+
+  for (const line of Object.values(state.lines)) {
+    if (line.isBroken) continue;
+    const allLegs = line.isLoop ? line.legs : [...line.legs, ...line.returnLegs];
+    for (const leg of allLegs) {
+      for (const eid of leg.edgeIds) {
+        const edge = state.roadGraph.edges[eid];
+        if (!edge) continue;
+        if (edge.busLane) {
+          let users = busLaneUsersByEdge.get(eid);
+          if (!users) {
+            users = new Set<string>();
+            busLaneUsersByEdge.set(eid, users);
+          }
+          users.add(line.companyId);
+        }
+        if (edge.tramTrack && edge.roadClass !== 'tram' && line.mode === 'tram') {
+          let users = tramTrackUsersByEdge.get(eid);
+          if (!users) {
+            users = new Set<string>();
+            tramTrackUsersByEdge.set(eid, users);
+          }
+          users.add(line.companyId);
+        }
+      }
+    }
+  }
+
+  const busLaneRatePer100m = scaleOpexCents(
+    ECONOMY_CONFIG.busLaneDailyUpkeepPer100mCents,
+    difficulty
+  );
+  for (const [eid, users] of busLaneUsersByEdge.entries()) {
+    const edge = state.roadGraph.edges[eid];
+    if (!edge || users.size === 0) continue;
+    const share = ((edge.lengthMeters / 100) * busLaneRatePer100m) / users.size;
+    for (const cid of users) add(cid, share);
+  }
+
+  const tramTrackRatePer100m = scaleOpexCents(
+    ECONOMY_CONFIG.tramTrackDailyUpkeepPer100mCents,
+    difficulty
+  );
+  for (const [eid, users] of tramTrackUsersByEdge.entries()) {
+    const edge = state.roadGraph.edges[eid];
+    if (!edge || users.size === 0) continue;
+    const share = ((edge.lengthMeters / 100) * tramTrackRatePer100m) / users.size;
+    for (const cid of users) add(cid, share);
+  }
+
+  return totals;
 }
 
 export class FinanceManager {
@@ -63,7 +147,7 @@ export class FinanceManager {
 
   /**
    * Accumulates sub-cent costs (continuous upkeep, per-meter fuel) and flushes whole cents
-   * so finances are 100% speed-independent across 1x, 2x, 5x, and 10x.
+   * so finances are 100% speed-independent across 1x, 2x, and 3x.
    */
   recordFractionalTransaction(
     company: CompanyState,
@@ -83,6 +167,29 @@ export class FinanceManager {
     }
   }
 
+  /**
+   * Records municipal distance-based subsidy revenue and straight-line passenger-kilometers.
+   */
+  recordSubsidy(
+    company: CompanyState,
+    lineId: string,
+    amountCents: number,
+    paxKm: number
+  ): void {
+    const safeKm = Number.isFinite(paxKm) && paxKm > 0 ? paxKm : 0;
+    if (safeKm > 0) {
+      company.todayLedger.totalPaxKm = (company.todayLedger.totalPaxKm ?? 0) + safeKm;
+      if (lineId) {
+        const perf = this.ensureLinePerf(company, lineId);
+        perf.todayPaxKm = (perf.todayPaxKm ?? 0) + safeKm;
+      }
+    }
+    const cents = Math.round(amountCents);
+    if (cents > 0) {
+      this.recordTransaction(company, 'subsidyRevenue', cents, lineId);
+    }
+  }
+
   recordTransaction(
     company: CompanyState,
     category: LedgerCategory,
@@ -99,6 +206,15 @@ export class FinanceManager {
         company.cashCents += cents;
         ledger.fareRevenueCents += cents;
         if (lineId) this.ensureLinePerf(company, lineId).todayRevenueCents += cents;
+        break;
+      case 'subsidyRevenue':
+        company.cashCents += cents;
+        ledger.subsidyRevenueCents = (ledger.subsidyRevenueCents ?? 0) + cents;
+        if (lineId) {
+          const perf = this.ensureLinePerf(company, lineId);
+          perf.todayRevenueCents += cents;
+          perf.todaySubsidyCents = (perf.todaySubsidyCents ?? 0) + cents;
+        }
         break;
       case 'eventBonus':
         company.cashCents += cents;
@@ -150,21 +266,18 @@ export class FinanceManager {
   }
 
   /**
-   * Charges smooth continuous operating upkeep (buses + stops) per sim step so cashflow stays realistic.
+   * Charges smooth continuous operating upkeep (buses + stops + bus lanes/tracks) per sim step
+   * so cashflow stays realistic.
    */
   applyContinuousUpkeep(state: WorldState, dtSimSec: number): void {
     const dayFraction = dtSimSec / 86400;
     const difficulty = state.city.difficulty;
+    const infraUpkeepByCompany = computeDailyInfraUpkeepByCompany(state);
 
     for (const company of Object.values(state.companies)) {
-      let stopCount = 0;
-      for (const stop of Object.values(state.stops)) {
-        if (stop.companyId === company.id) stopCount++;
-      }
-      if (stopCount > 0) {
-        const stopCost =
-          stopCount * scaleOpexCents(STOP_DAILY_UPKEEP_CENTS, difficulty) * dayFraction;
-        this.recordFractionalTransaction(company, 'stopUpkeep', stopCost);
+      const dailyInfra = infraUpkeepByCompany.get(company.id) ?? 0;
+      if (dailyInfra > 0) {
+        this.recordFractionalTransaction(company, 'stopUpkeep', dailyInfra * dayFraction);
       }
 
       for (const bus of Object.values(state.buses)) {
@@ -180,7 +293,8 @@ export class FinanceManager {
 
   /**
    * Updates the smooth rolling operating surplus (cents/day and cents/hour).
-   * Accurately reflects real per-passenger ticket revenue minus vehicle upkeep, fuel, stops, and loan interest.
+   * Accurately reflects real per-km ticket + city subsidy revenue minus vehicle upkeep,
+   * fuel, stops/infrastructure, and loan interest.
    */
   updateRollingSurplus(state: WorldState, company: CompanyState): void {
     const START_OF_DAY1_SEC = TIME_CONFIG.startOfDaySec;
@@ -189,13 +303,9 @@ export class FinanceManager {
       state.day === 1 ? START_OF_DAY1_SEC : Math.floor(state.simTimeSec / 86400) * 86400;
     const daySecElapsed = Math.max(60, state.simTimeSec - dayStartSec);
 
-    // Steady fixed daily OPEX baseline
-    let fixedDailyOpex = 0;
-    for (const stop of Object.values(state.stops)) {
-      if (stop.companyId === company.id) {
-        fixedDailyOpex += scaleOpexCents(STOP_DAILY_UPKEEP_CENTS, difficulty);
-      }
-    }
+    // Steady fixed daily OPEX baseline (stops, tram platforms, bus lanes, street tracks, vehicles, loans)
+    const infraUpkeepByCompany = computeDailyInfraUpkeepByCompany(state);
+    let fixedDailyOpex = infraUpkeepByCompany.get(company.id) ?? 0;
     for (const bus of Object.values(state.buses)) {
       if (bus.companyId === company.id) {
         const spec = BUS_MODELS[bus.modelId];
@@ -211,6 +321,10 @@ export class FinanceManager {
     const history = company.ledgerHistory;
     let targetDailySurplus = 0;
     const minProjectionWindowSec = 1800; // 30 in-game minutes soft minimum
+    const todayRevenue =
+      company.todayLedger.fareRevenueCents +
+      (company.todayLedger.subsidyRevenueCents ?? 0) +
+      company.todayLedger.eventBonusCents;
 
     if (history.length > 0) {
       const recent = history.slice(-3);
@@ -223,8 +337,6 @@ export class FinanceManager {
           minProjectionWindowSec,
           integrateDemandCurveSec(dayStartSec, state.simTimeSec)
         );
-        const todayRevenue =
-          company.todayLedger.fareRevenueCents + company.todayLedger.eventBonusCents;
         const projectedDailyRev = (todayRevenue / demandWeightedSec) * 86400;
         const projectedDailyFuel = (company.todayLedger.busFuelCents / daySecElapsed) * 86400;
         todayProjected = projectedDailyRev - fixedDailyOpex - projectedDailyFuel;
@@ -239,8 +351,6 @@ export class FinanceManager {
         integrateDemandCurveSec(dayStartSec, windowEndSec)
       );
       const fuelDenomSec = Math.max(minProjectionWindowSec, daySecElapsed);
-      const todayRevenue =
-        company.todayLedger.fareRevenueCents + company.todayLedger.eventBonusCents;
       const projectedDailyRev = (todayRevenue / demandWeightedSec) * 86400;
       const projectedDailyFuel = (company.todayLedger.busFuelCents / fuelDenomSec) * 86400;
       targetDailySurplus = projectedDailyRev - fixedDailyOpex - projectedDailyFuel;
@@ -271,6 +381,8 @@ export class FinanceManager {
       perf.lastDayCostCents = perf.todayCostCents;
       perf.lastDayBoardings = perf.todayBoardings;
       perf.todayRevenueCents = 0;
+      perf.todaySubsidyCents = 0;
+      perf.todayPaxKm = 0;
       perf.todayCostCents = 0;
       perf.todayBoardings = 0;
       perf.todayAbandoned = 0;

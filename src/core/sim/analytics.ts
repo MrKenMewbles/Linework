@@ -1,6 +1,6 @@
 import {
   BUS_MODELS,
-  BUS_PHYSICAL_TIME_SCALE,
+  DEFAULT_FARE_CENTS,
   DEMAND_CONFIG,
   TIME_CONFIG,
   getDifficultyPreset,
@@ -332,10 +332,10 @@ export function computeLineDetailedAnalytics(
   }
 
   const totalCycleMeters = combinedLegs.reduce((acc, item) => acc + item.leg.lengthMeters, 0);
-  const dwellPerStopSimSec = 10; // avg dwell in sim-sec
+  const dwellPerStopSec = 10; // avg dwell in physical sec
   const cycleSimSec =
-    totalCycleMeters / Math.max(2, avgCruiseMps * BUS_PHYSICAL_TIME_SCALE) +
-    combinedLegs.length * dwellPerStopSimSec;
+    totalCycleMeters / Math.max(2, avgCruiseMps) +
+    combinedLegs.length * dwellPerStopSec;
   const roundTripMinutes = Math.max(0.5, Math.round((cycleSimSec / 60) * 10) / 10);
 
   const theoreticalHeadwayMin =
@@ -363,7 +363,7 @@ export function computeLineDetailedAnalytics(
     line.mode === 'tram' ? 1.12 : line.mode === 'trolleybus' ? 1.04 : 1.0;
   const effectiveSpeedMps = Math.max(
     1.8,
-    avgCruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+    avgCruiseMps * modeReliabilityBonus
   );
   const estHeadwaySec =
     headwayMin > 0
@@ -394,13 +394,13 @@ export function computeLineDetailedAnalytics(
       state.roadGraph,
       leg,
       line.mode,
-      avgCruiseMps * BUS_PHYSICAL_TIME_SCALE,
+      avgCruiseMps,
       state.simTimeSec
     );
     const trafficDelayMin = Math.round((delaySimSec / 60) * 10) / 10;
 
     const moveSimSec =
-      leg.lengthMeters / Math.max(1.2, avgCruiseMps * BUS_PHYSICAL_TIME_SCALE * legTraffic.speedMultiplier);
+      leg.lengthMeters / Math.max(1.2, avgCruiseMps * legTraffic.speedMultiplier);
     const travelTimeMin = Math.max(0.2, Math.round(((moveSimSec + 8) / 60) * 10) / 10);
 
     const observedPaxPerHour =
@@ -866,23 +866,27 @@ export function computeStopDetailedAnalytics(
   // Explainable Logit X-Ray: compare typical 950m urban trip from this stop on active serving lines vs car & walk
   const fareSensitivityMult = getDifficultyPreset(state.city.difficulty).fareSensitivityMult;
   const activeServing = servingLines.filter((sl) => sl.busCount > 0);
-  let modeSplit = computeModeSplitBreakdown(950, 1800, 0, 180, 0, fareSensitivityMult);
+  let modeSplit = computeModeSplitBreakdown(950, 1800, 0, DEFAULT_FARE_CENTS, 0, fareSensitivityMult);
   let modeSplitDiagnosis = 'Нет активного маршрута с транспортом — жители выбирают авто или идут пешком.';
 
   if (activeServing.length > 0) {
     let bestHeadwayMin = Infinity;
     let avgFare = 0;
     let avgTrafficDelaySec = 0;
-    let bestSpeedMps = 3.1;
+    const baseBusSpeedMps = 9.2;
+    let bestSpeedMps = baseBusSpeedMps;
 
     for (const sl of activeServing) {
       const lineObj = state.lines[sl.lineId];
       if (!lineObj) continue;
       avgFare += lineObj.fareCents;
-      const effHeadway = sl.headwayMin > 0 ? sl.headwayMin : Math.max(4, (lineObj.totalLengthMeters * 2) / (3.1 * 60 * Math.max(1, sl.busCount)));
+      const effHeadway =
+        sl.headwayMin > 0
+          ? sl.headwayMin
+          : Math.max(4, (lineObj.totalLengthMeters * 2) / (baseBusSpeedMps * 60 * Math.max(1, sl.busCount)));
       if (effHeadway < bestHeadwayMin) bestHeadwayMin = effHeadway;
       const modeMult = lineObj.mode === 'tram' ? 1.12 : lineObj.mode === 'trolleybus' ? 1.04 : 1.0;
-      bestSpeedMps = Math.max(bestSpeedMps, 9.2 * modeMult * BUS_PHYSICAL_TIME_SCALE);
+      bestSpeedMps = Math.max(bestSpeedMps, 9.2 * modeMult);
 
       // Measure congestion on legs touching this stop
       let legDelaySum = 0;
@@ -920,7 +924,7 @@ export function computeStopDetailedAnalytics(
     } else if (modeSplit.primaryLossReason === 'congestion') {
       modeSplitDiagnosis = `Пробки отнимают до +${(avgTrafficDelaySec / 60).toFixed(1)} мин — выделенная полоса или трамвай переманят водителей авто.`;
     } else if (modeSplit.primaryLossReason === 'high_fare') {
-      modeSplitDiagnosis = `Тариф €${(avgFare / 100).toFixed(2)} выше комфортного — часть пассажиров предпочитает авто или прогулку.`;
+      modeSplitDiagnosis = `Тариф €${(avgFare / 100).toFixed(2)}/км выше комфортного — часть пассажиров предпочитает авто или прогулку.`;
     } else if (modeSplit.primaryLossReason === 'slow_wait') {
       modeSplitDiagnosis = `Долгое ожидание (~${bestHeadwayMin.toFixed(1)} мин) отдаёт ${modeSplit.carPct}% поездок личному авто — добавьте транспорт.`;
     } else {

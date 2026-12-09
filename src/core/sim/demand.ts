@@ -5,6 +5,7 @@ import {
   BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
   DEMAND_CONFIG,
+  ECONOMY_CONFIG,
   STOP_BUILD_COST_CENTS,
   TRAM_STOP_BUILD_COST_CENTS,
   TRAM_TRACK_COST_PER_100M_CENTS,
@@ -106,22 +107,20 @@ export function computeTransitModeShare(
   const usefulRide = computeUsefulRideFactor(Math.min(distMeters, rideMeters ?? distMeters));
   if (usefulRide <= 0) return 0;
 
-  // 1. Walking generalized cost on sim-clock time scale + steep fatigue past 600m
-  const walkSpeedSimMps = L.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
+  // 1. Walking generalized cost in real physical seconds + steep fatigue past 600m
   const walkFatigueSec =
     distMeters > L.walkFatigueStartMeters
       ? Math.pow((distMeters - L.walkFatigueStartMeters) / L.walkFatigueDivisorMeters, L.walkFatigueExponent) *
         L.walkFatigueWeightSec
       : 0;
-  const costWalk = distMeters / walkSpeedSimMps + walkFatigueSec;
+  const costWalk = distMeters / L.walkSpeedMps + walkFatigueSec;
 
-  // 2. Private car generalized cost on sim-clock scale (~26 km/h urban traffic + parking/congestion)
-  const carSpeedSimMps = L.carSpeedMps * BUS_PHYSICAL_TIME_SCALE;
-  const costCar = distMeters / carSpeedSimMps + L.carBaseCostSec;
+  // 2. Private car generalized cost in real physical seconds (~26 km/h urban traffic + parking/congestion)
+  const costCar = distMeters / L.carSpeedMps + L.carBaseCostSec;
 
   // 3. Public transit generalized cost (pure wait+ride+walk + access/egress + transfer friction + fare)
   const transferFrictionSec = transfers * L.transferFrictionSec;
-  const fareRatio = Math.max(40, fareCents) / DEFAULT_FARE_CENTS;
+  const fareRatio = Math.max(ECONOMY_CONFIG.minFareCents, fareCents) / DEFAULT_FARE_CENTS;
   const overBase = Math.max(0, fareRatio - 1);
   const fareTimeEquivSec =
     (fareRatio * L.fareBaseEquivSec + overBase * overBase * L.fareOverBasePenaltySec) *
@@ -189,19 +188,17 @@ export function computeModeSplitBreakdown(
 ): ModeSplitBreakdown {
   const L = DEMAND_CONFIG.logit;
   const safeDist = Math.max(50, distMeters);
-  const walkSpeedSimMps = L.walkSpeedMps * BUS_PHYSICAL_TIME_SCALE;
   const walkFatigueSec =
     safeDist > L.walkFatigueStartMeters
       ? Math.pow((safeDist - L.walkFatigueStartMeters) / L.walkFatigueDivisorMeters, L.walkFatigueExponent) *
         L.walkFatigueWeightSec
       : 0;
-  const costWalk = safeDist / walkSpeedSimMps + walkFatigueSec;
+  const costWalk = safeDist / L.walkSpeedMps + walkFatigueSec;
 
-  const carSpeedSimMps = L.carSpeedMps * BUS_PHYSICAL_TIME_SCALE;
-  const costCar = safeDist / carSpeedSimMps + L.carBaseCostSec;
+  const costCar = safeDist / L.carSpeedMps + L.carBaseCostSec;
 
   const transferFrictionSec = Math.max(0, transfers) * L.transferFrictionSec;
-  const fareRatio = Math.max(40, fareCents) / DEFAULT_FARE_CENTS;
+  const fareRatio = Math.max(ECONOMY_CONFIG.minFareCents, fareCents) / DEFAULT_FARE_CENTS;
   const overBase = Math.max(0, fareRatio - 1);
   const fareTimeEquivSec =
     (fareRatio * L.fareBaseEquivSec + overBase * overBase * L.fareOverBasePenaltySec) *
@@ -1198,7 +1195,7 @@ export function computeBlueprintForecast(
   const baseCruiseMps = mode === 'tram' ? 9.6 : 9.2;
   const effectiveSpeedMps = Math.max(
     1.8,
-    baseCruiseMps * modeReliabilityBonus * BUS_PHYSICAL_TIME_SCALE
+    baseCruiseMps * modeReliabilityBonus
   );
   const cycleLength = Math.max(250, isLoop ? totalLengthMeters : totalLengthMeters * 2);
   const cycleSimSec = cycleLength / effectiveSpeedMps + plannedStops.length * routingCfg.stopDwellEstimateSec;
@@ -1336,7 +1333,15 @@ export function computeBlueprintForecast(
       : 0;
   const totalBuildCostCents = newStopCount * perStopCost + tramRailCost;
   const totalEstimatedDailyRiders = Math.round(totalDailyFromMatrix);
-  const estimatedDailyRevenueCents = totalEstimatedDailyRiders * DEFAULT_FARE_CENTS;
+  const estimatedDailyRevenueCents = Math.round(
+    legs.reduce(
+      (sum, leg) =>
+        sum +
+        ((leg.estimatedDailyRiders * (leg.lengthMeters / 1000)) / ECONOMY_CONFIG.circuity) *
+          (DEFAULT_FARE_CENTS + ECONOMY_CONFIG.subsidyPerKmCents),
+      0
+    )
+  );
 
   return {
     cells,

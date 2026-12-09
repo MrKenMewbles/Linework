@@ -1129,6 +1129,8 @@ export function buildTilePoiIconsGroup(
       const stem = new THREE.Mesh(clusterStemGeo, stemMat);
       stem.scale.set(1, pinH, 1);
       stem.position.set(c.x, c.roofY + pinH * 0.5, c.y);
+      stem.updateMatrix();
+      stem.matrixAutoUpdate = false;
       targetGroup.add(stem);
 
       entries.push({
@@ -1165,6 +1167,8 @@ export function buildTilePoiIconsGroup(
       : null;
   if (individualStemMesh) {
     individualStemMesh.frustumCulled = false;
+    individualStemMesh.updateMatrix();
+    individualStemMesh.matrixAutoUpdate = false;
     individualGroup.add(individualStemMesh);
   }
 
