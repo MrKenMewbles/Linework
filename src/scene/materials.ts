@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import type { BuildingKind } from '../core/types/map';
 
 export interface SceneMaterialLibrary {
   baseVoid: THREE.MeshStandardMaterial;
@@ -15,8 +14,7 @@ export interface SceneMaterialLibrary {
   tramWire: THREE.MeshBasicMaterial;
   catenaryPole: THREE.MeshStandardMaterial;
   catenaryArm: THREE.MeshStandardMaterial;
-  buildingFacades: Record<BuildingKind, THREE.MeshStandardMaterial>;
-  buildingRoofs: Record<BuildingKind, THREE.MeshStandardMaterial>;
+  buildingVertexColor: THREE.MeshStandardMaterial;
   busGlass: THREE.MeshStandardMaterial;
   busRoof: THREE.MeshStandardMaterial;
   busTire: THREE.MeshStandardMaterial;
@@ -126,24 +124,28 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     map: voidTex,
     roughness: 0.96,
     metalness: 0.02,
+    envMapIntensity: 0,
   });
 
   const roadCasing = new THREE.MeshStandardMaterial({
     color: 0x0f1726,
     roughness: 0.94,
     metalness: 0.02,
+    envMapIntensity: 0,
   });
 
   const roadSurfaceVertexColor = new THREE.MeshStandardMaterial({
     vertexColors: true,
     roughness: 0.84,
     metalness: 0.05,
+    envMapIntensity: 0,
   });
 
   const roadFootpath = new THREE.MeshStandardMaterial({
     color: 0x4f4b42,
     roughness: 0.96,
     metalness: 0.0,
+    envMapIntensity: 0,
   });
 
   // High-contrast ice-white directional arrow that stays crisp even through translucent transit ribbons
@@ -158,6 +160,7 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     color: 0x6f87aa,
     roughness: 0.78,
     metalness: 0.08,
+    envMapIntensity: 0,
   });
 
   const roadTunnelDashed = new THREE.MeshBasicMaterial({
@@ -179,6 +182,7 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     color: 0x1e293b,
     roughness: 0.92,
     metalness: 0.08,
+    envMapIntensity: 0,
   });
 
   const trolleyWire = new THREE.MeshBasicMaterial({
@@ -209,36 +213,13 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     metalness: 0.82,
   });
 
-  // Clean, windowless architectural blocks
-  const buildingFacades: Record<BuildingKind, THREE.MeshStandardMaterial> = {
-    commercial: new THREE.MeshStandardMaterial({
-      color: 0x3b4d68,
-      roughness: 0.54,
-      metalness: 0.16,
-    }),
-    residential: new THREE.MeshStandardMaterial({
-      color: 0x4b566a,
-      roughness: 0.78,
-      metalness: 0.05,
-    }),
-    civic: new THREE.MeshStandardMaterial({
-      color: 0x615d55,
-      roughness: 0.7,
-      metalness: 0.08,
-    }),
-    generic: new THREE.MeshStandardMaterial({
-      color: 0x425169,
-      roughness: 0.74,
-      metalness: 0.08,
-    }),
-  };
-
-  const buildingRoofs: Record<BuildingKind, THREE.MeshStandardMaterial> = {
-    commercial: new THREE.MeshStandardMaterial({ color: 0x4f6688, roughness: 0.5, metalness: 0.18 }),
-    residential: new THREE.MeshStandardMaterial({ color: 0x626f86, roughness: 0.74, metalness: 0.04 }),
-    civic: new THREE.MeshStandardMaterial({ color: 0x7b776d, roughness: 0.66, metalness: 0.07 }),
-    generic: new THREE.MeshStandardMaterial({ color: 0x566985, roughness: 0.68, metalness: 0.07 }),
-  };
+  // Single vertex-colored architectural block material for all tile walls & roofs (1 draw call/tile)
+  const buildingVertexColor = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.7,
+    metalness: 0.08,
+    envMapIntensity: 0.25,
+  });
 
   const busGlass = new THREE.MeshStandardMaterial({
     color: 0x162436,
@@ -333,8 +314,7 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     tramWire,
     catenaryPole,
     catenaryArm,
-    ...Object.values(buildingFacades),
-    ...Object.values(buildingRoofs),
+    buildingVertexColor,
     busGlass,
     busRoof,
     busTire,
@@ -363,8 +343,7 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     tramWire,
     catenaryPole,
     catenaryArm,
-    buildingFacades,
-    buildingRoofs,
+    buildingVertexColor,
     busGlass,
     busRoof,
     busTire,

@@ -10,4 +10,5 @@ export {
   type LabelsDetailMode,
   type RenderScaleOption,
   type ScenePerfStats,
+  type ShadowQuality,
 } from './sceneUtils';

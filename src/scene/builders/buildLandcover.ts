@@ -106,6 +106,7 @@ export function buildTileLandcoverMesh(
     map: texture,
     roughness: 0.92,
     metalness: 0.03,
+    envMapIntensity: 0,
   });
 
   const mesh = new THREE.Mesh(geo, mat);

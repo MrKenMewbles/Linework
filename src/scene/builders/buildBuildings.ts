@@ -4,6 +4,35 @@ import type { BuildingFootprint, BuildingKind, Vec2 } from '../../core/types/map
 import type { SceneMaterialLibrary } from '../materials';
 import { freezeStaticSubtree, simplifyPolyline2D } from '../sceneUtils';
 
+const FACADE_HEX: Record<BuildingKind, number> = {
+  commercial: 0x3b4d68,
+  residential: 0x4b566a,
+  civic: 0x615d55,
+  generic: 0x425169,
+};
+
+const ROOF_HEX: Record<BuildingKind, number> = {
+  commercial: 0x4f6688,
+  residential: 0x626f86,
+  civic: 0x7b776d,
+  generic: 0x566985,
+};
+
+const _tmpColor = new THREE.Color();
+
+function paintGeometryVertexColor(geo: THREE.BufferGeometry, hex: number): void {
+  _tmpColor.setHex(hex);
+  const count = geo.getAttribute('position').count;
+  const colors = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const o = i * 3;
+    colors[o] = _tmpColor.r;
+    colors[o + 1] = _tmpColor.g;
+    colors[o + 2] = _tmpColor.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+}
+
 function cleanRing(points: Vec2[]): Vec2[] {
   const out: Vec2[] = [];
   for (const p of points) {
@@ -36,10 +65,6 @@ function signedArea2D(ring: Vec2[]): number {
   return area * 0.5;
 }
 
-/**
- * Generates vertical extruded wall quads for a closed ring.
- * Outer rings use CCW winding (normals facing outward); inner courtyard hole rings use CW winding (normals facing into courtyard).
- */
 function appendWallQuads(
   ring: Vec2[],
   height: number,
@@ -57,7 +82,6 @@ function appendWallQuads(
     const edgeLen = Math.hypot(dx, dz);
     if (edgeLen < 0.15) continue;
 
-    // Right-hand outward normal in XZ plane for CCW-in-(x, -z) / CW-in-(x, z) ring
     const nx = -dz / edgeLen;
     const nz = dx / edgeLen;
 
@@ -79,23 +103,17 @@ function appendWallQuads(
   }
 }
 
-/**
- * Builds clean, windowless 3D architectural walls & roofs for a building footprint,
- * including full OSM multipolygon inner courtyard `holes` (`shape.holes` + inward-facing courtyard walls).
- */
 function buildBuildingParts(
   footprint: BuildingFootprint
 ): { walls: THREE.BufferGeometry; roof: THREE.BufferGeometry } | null {
   const outer = cleanRing(footprint.points);
   if (outer.length < 3) return null;
 
-  // Ensure outer ring has positive area in (x, -y) shape space => negative signedArea2D in (x, y)
   const outerRing = signedArea2D(outer) > 0 ? [...outer].reverse() : outer;
   if (Math.abs(signedArea2D(outerRing)) < 3.5) return null;
 
   const height = Math.max(4.5, Math.min(95, footprint.heightMeters || 12));
 
-  // Roof shape in (x, -z) space so rotateX(-PI/2) maps (x, -z, 0) -> (x, 0, z) with upward +Y normal
   const shape = new THREE.Shape();
   shape.moveTo(outerRing[0].x, -outerRing[0].y);
   for (let i = 1; i < outerRing.length; i++) {
@@ -108,17 +126,14 @@ function buildBuildingParts(
   const wallUv: number[] = [];
   const wallIdx: number[] = [];
 
-  // Outer perimeter walls
   appendWallQuads(outerRing, height, wallPos, wallNorm, wallUv, wallIdx);
 
-  // Inner courtyard holes (e.g., Humboldt-Universität zu Berlin, European block courtyards)
   if (footprint.holes && footprint.holes.length > 0) {
     for (const rawHole of footprint.holes) {
       const cleanedHole = cleanRing(rawHole);
       if (cleanedHole.length < 3) continue;
       if (Math.abs(signedArea2D(cleanedHole)) < 2.5) continue;
 
-      // Holes must have opposite winding from outerRing (positive area in (x, y) => CW in shape space)
       const holeRing = signedArea2D(cleanedHole) < 0 ? [...cleanedHole].reverse() : cleanedHole;
 
       const holePath = new THREE.Path();
@@ -153,12 +168,15 @@ function buildBuildingParts(
   const wallsGeo = rawWalls.toNonIndexed();
   rawWalls.dispose();
 
+  paintGeometryVertexColor(wallsGeo, FACADE_HEX[footprint.kind] ?? FACADE_HEX.generic);
+  paintGeometryVertexColor(roofGeo, ROOF_HEX[footprint.kind] ?? ROOF_HEX.generic);
+
   return { walls: wallsGeo, roof: roofGeo };
 }
 
 /**
- * Batches all 3D buildings of a single MVT tile by architectural category into separate
- * single-material wall and roof merged BufferGeometries (strictly <= 8 draw calls per tile!).
+ * Batches ALL 3D buildings (walls + roofs across all 4 categories) of a single MVT tile
+ * into ONE vertex-colored BufferGeometry mesh (1 draw call + 1 shadow pass = 2 draw calls total!).
  */
 export function buildTileBuildingsGroup(
   buildings: BuildingFootprint[],
@@ -167,54 +185,24 @@ export function buildTileBuildingsGroup(
   const group = new THREE.Group();
   group.name = 'tile_buildings';
 
-  const wallBuckets: Record<BuildingKind, THREE.BufferGeometry[]> = {
-    commercial: [],
-    residential: [],
-    civic: [],
-    generic: [],
-  };
-  const roofBuckets: Record<BuildingKind, THREE.BufferGeometry[]> = {
-    commercial: [],
-    residential: [],
-    civic: [],
-    generic: [],
-  };
+  const partsToMerge: THREE.BufferGeometry[] = [];
 
   for (const b of buildings) {
     const parts = buildBuildingParts(b);
     if (!parts) continue;
-    wallBuckets[b.kind].push(parts.walls);
-    roofBuckets[b.kind].push(parts.roof);
+    partsToMerge.push(parts.walls, parts.roof);
   }
 
-  const mergedGeos: THREE.BufferGeometry[] = [];
-  const kinds: BuildingKind[] = ['commercial', 'residential', 'civic', 'generic'];
-
-  for (const kind of kinds) {
-    const walls = wallBuckets[kind];
-    if (walls.length > 0) {
-      const merged = mergeGeometries(walls, false);
-      for (const g of walls) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, materials.buildingFacades[kind]);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        group.add(mesh);
-        mergedGeos.push(merged);
-      }
-    }
-
-    const roofs = roofBuckets[kind];
-    if (roofs.length > 0) {
-      const merged = mergeGeometries(roofs, false);
-      for (const g of roofs) g.dispose();
-      if (merged) {
-        const mesh = new THREE.Mesh(merged, materials.buildingRoofs[kind]);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        group.add(mesh);
-        mergedGeos.push(merged);
-      }
+  let mergedGeo: THREE.BufferGeometry | null = null;
+  if (partsToMerge.length > 0) {
+    mergedGeo = mergeGeometries(partsToMerge, false);
+    for (const g of partsToMerge) g.dispose();
+    if (mergedGeo) {
+      mergedGeo.computeBoundingSphere();
+      const mesh = new THREE.Mesh(mergedGeo, materials.buildingVertexColor);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      group.add(mesh);
     }
   }
 
@@ -223,7 +211,7 @@ export function buildTileBuildingsGroup(
   return {
     group,
     dispose: () => {
-      for (const g of mergedGeos) g.dispose();
+      mergedGeo?.dispose();
     },
   };
 }

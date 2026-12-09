@@ -7,11 +7,7 @@ import type {
   RawRoadSegment,
   Vec2,
 } from '../../core/types/map';
-import {
-  freezeStaticSubtree,
-  refreshObjectMatrix,
-  type LabelsDetailMode,
-} from '../sceneUtils';
+import { freezeStaticSubtree, type LabelsDetailMode } from '../sceneUtils';
 
 interface IndexedBuilding {
   id: string;
@@ -47,7 +43,7 @@ interface PoiCluster {
 }
 
 interface ClusterVisualEntry {
-  sprite: THREE.Sprite;
+  index: number;
   iconSize: number;
   count: number;
   isMajor: boolean;
@@ -58,81 +54,34 @@ interface ClusterVisualEntry {
 }
 
 interface IndividualPoiEntry {
+  index: number;
   poi: PoiPoint;
   x: number;
   y: number;
   roofY: number;
   pinH: number;
-  baseOrder: number;
-  sprite: THREE.Sprite;
-  iconMat: THREE.SpriteMaterial;
-  detailMat: THREE.SpriteMaterial | null;
-  detailTex: THREE.CanvasTexture | null;
   iconSize: number;
   detailW: number;
   detailH: number;
   isMajor: boolean;
-  showingDetail: boolean;
+  detailSlot: number; // -1 if not currently backed by a slot in the tile detail atlas
   stemVisible: boolean;
+}
+
+export interface UvRect {
+  u0: number;
+  v0: number;
+  uW: number;
+  vH: number;
 }
 
 export interface PoiSharedResourcePool {
   pinStemGeo: THREE.CylinderGeometry;
   clusterStemGeo: THREE.CylinderGeometry;
   instancedStemMat: THREE.MeshBasicMaterial;
-  getIconSpriteMaterial: (kind: PoiKind, count: number) => THREE.SpriteMaterial;
+  billboardMaterial: THREE.ShaderMaterial;
+  getIconUvRect: (kind: PoiKind, count: number) => UvRect;
   dispose: () => void;
-}
-
-export function createPoiSharedResourcePool(): PoiSharedResourcePool {
-  const pinStemGeo = new THREE.CylinderGeometry(0.22, 0.22, 1, 5);
-  const clusterStemGeo = new THREE.CylinderGeometry(0.3, 0.3, 1, 6);
-  const instancedStemMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    opacity: 0.55,
-    depthWrite: false,
-  });
-
-  const texCache = new Map<string, THREE.CanvasTexture>();
-  const matCache = new Map<string, THREE.SpriteMaterial>();
-
-  const getIconSpriteMaterial = (kind: PoiKind, count: number): THREE.SpriteMaterial => {
-    const label = count <= 1 ? '1' : count > 99 ? '99+' : String(count);
-    const key = `${kind}_${label}`;
-    let mat = matCache.get(key);
-    if (!mat) {
-      let tex = texCache.get(key);
-      if (!tex) {
-        tex = createCategoryIconTexture(kind, count, 1);
-        texCache.set(key, tex);
-      }
-      mat = new THREE.SpriteMaterial({
-        map: tex,
-        transparent: true,
-        depthTest: false,
-        depthWrite: false,
-      });
-      matCache.set(key, mat);
-    }
-    return mat;
-  };
-
-  return {
-    pinStemGeo,
-    clusterStemGeo,
-    instancedStemMat,
-    getIconSpriteMaterial,
-    dispose: () => {
-      pinStemGeo.dispose();
-      clusterStemGeo.dispose();
-      instancedStemMat.dispose();
-      for (const m of matCache.values()) m.dispose();
-      matCache.clear();
-      for (const t of texCache.values()) t.dispose();
-      texCache.clear();
-    },
-  };
 }
 
 export interface PoiLodFrameBudget {
@@ -148,13 +97,199 @@ const POI_STYLE: Record<
   shop: { bg: '#7c2d12', border: '#fb923c', stemHex: 0xfb923c, singular: 'Магазин', plural: 'Магазины' },
   food: { bg: '#881337', border: '#fb7185', stemHex: 0xfb7185, singular: 'Кафе / Еда', plural: 'Кафе и еда' },
   school: { bg: '#312e81', border: '#a78bfa', stemHex: 0xa78bfa, singular: 'Учебное заведение', plural: 'Учёба' },
-  hospital: { bg: '#7f1d1d', border: '#f87171', stemHex: 0xf87171, singular: 'Медицина', plural: 'Медицина' },
+  hospital: { bg: '#7f1d1d', border: '#f87185', stemHex: 0xf87171, singular: 'Медицина', plural: 'Медицина' },
   office: { bg: '#064e3b', border: '#34d399', stemHex: 0x34d399, singular: 'Офис / Учреждение', plural: 'Офисы' },
   culture: { bg: '#713f12', border: '#facc15', stemHex: 0xfacc15, singular: 'Культура', plural: 'Культура' },
   hotel: { bg: '#164e63', border: '#22d3ee', stemHex: 0x22d3ee, singular: 'Отель', plural: 'Отели' },
   park: { bg: '#14532d', border: '#4ade80', stemHex: 0x4ade80, singular: 'Парк / Отдых', plural: 'Парки' },
   generic: { bg: '#1e293b', border: '#94a3b8', stemHex: 0x94a3b8, singular: 'Объект', plural: 'Объекты' },
 };
+
+const ALL_POI_KINDS: PoiKind[] = [
+  'station',
+  'shop',
+  'food',
+  'school',
+  'hospital',
+  'office',
+  'culture',
+  'hotel',
+  'park',
+  'generic',
+];
+
+const BILLBOARD_VERTEX_SHADER = /* glsl */ `
+  attribute vec4 aUvRect;
+  varying vec2 vUv;
+
+  void main() {
+    vec3 instCenter = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+    float sx = length(instanceMatrix[0].xyz);
+    float sy = length(instanceMatrix[1].xyz);
+    vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+    vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+    vec3 worldPos = instCenter + camRight * (position.x * sx) + camUp * (position.y * sy);
+    vUv = aUvRect.xy + uv * aUvRect.zw;
+    gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  }
+`;
+
+const BILLBOARD_FRAGMENT_SHADER = /* glsl */ `
+  uniform sampler2D uAtlas;
+  varying vec2 vUv;
+
+  void main() {
+    vec4 tex = texture2D(uAtlas, vUv);
+    if (tex.a < 0.02) discard;
+    gl_FragColor = tex;
+    #include <colorspace_fragment>
+  }
+`;
+
+function createBillboardMaterial(atlasTex: THREE.Texture): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uAtlas: { value: atlasTex },
+    },
+    vertexShader: BILLBOARD_VERTEX_SHADER,
+    fragmentShader: BILLBOARD_FRAGMENT_SHADER,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+}
+
+function createInstancedBillboardGeo(count: number): {
+  geometry: THREE.PlaneGeometry;
+  uvRectAttr: THREE.InstancedBufferAttribute;
+} {
+  const geometry = new THREE.PlaneGeometry(1, 1);
+  const uvRectAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
+  geometry.setAttribute('aUvRect', uvRectAttr);
+  return { geometry, uvRectAttr };
+}
+
+/**
+ * Creates a single shared POI icon & cluster-badge atlas (1024×1024, 64 cells of 128×128)
+ * plus shared instanced billboard shader material & stem geometries.
+ * Replaces ~80-100 separate CanvasTextures and 300+ THREE.Sprites with 1 global texture.
+ */
+export function createPoiSharedResourcePool(): PoiSharedResourcePool {
+  const pinStemGeo = new THREE.CylinderGeometry(0.22, 0.22, 1, 5);
+  const clusterStemGeo = new THREE.CylinderGeometry(0.3, 0.3, 1, 6);
+  const instancedStemMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.55,
+    depthWrite: false,
+  });
+
+  const ATLAS_SIZE = 1024;
+  const CELL_SIZE = 128;
+  const COLS = ATLAS_SIZE / CELL_SIZE; // 8
+  const MAX_SLOTS = COLS * COLS; // 64
+
+  const atlasCanvas = document.createElement('canvas');
+  atlasCanvas.width = ATLAS_SIZE;
+  atlasCanvas.height = ATLAS_SIZE;
+  const atlasCtx = atlasCanvas.getContext('2d')!;
+  atlasCtx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+
+  const atlasTex = new THREE.CanvasTexture(atlasCanvas);
+  atlasTex.colorSpace = THREE.SRGBColorSpace;
+  atlasTex.generateMipmaps = false;
+  atlasTex.minFilter = THREE.LinearFilter;
+  atlasTex.magFilter = THREE.LinearFilter;
+  atlasTex.anisotropy = 1;
+
+  const billboardMaterial = createBillboardMaterial(atlasTex);
+
+  const slotCache = new Map<string, UvRect>();
+  let nextSlot = 0;
+
+  const allocateSlot = (key: string, kind: PoiKind, badgeText: string | null): UvRect => {
+    const existing = slotCache.get(key);
+    if (existing) return existing;
+
+    if (nextSlot >= MAX_SLOTS) {
+      // Fallback to category's base icon if all 64 slots are filled
+      return slotCache.get(`${kind}_1`) ?? { u0: 0, v0: 0, uW: 1 / COLS, vH: 1 / COLS };
+    }
+
+    const slotIdx = nextSlot++;
+    const col = slotIdx % COLS;
+    const row = Math.floor(slotIdx / COLS);
+    const ox = col * CELL_SIZE;
+    const oy = row * CELL_SIZE;
+
+    atlasCtx.save();
+    atlasCtx.clearRect(ox, oy, CELL_SIZE, CELL_SIZE);
+    atlasCtx.beginPath();
+    atlasCtx.rect(ox, oy, CELL_SIZE, CELL_SIZE);
+    atlasCtx.clip();
+    atlasCtx.translate(ox, oy);
+    drawBadgeCircle(
+      atlasCtx,
+      kind,
+      badgeText,
+      badgeText ? 54 : 64,
+      66,
+      28
+    );
+    atlasCtx.restore();
+
+    // Inset by 1px to prevent linear filtering edge bleed between adjacent atlas cells
+    const pad = 1 / ATLAS_SIZE;
+    const cellUv = CELL_SIZE / ATLAS_SIZE;
+    const u0 = col * cellUv + pad;
+    const uW = cellUv - pad * 2;
+    const vTop = 1 - row * cellUv - pad;
+    const vBot = 1 - (row + 1) * cellUv + pad;
+    const rect: UvRect = { u0, v0: vBot, uW, vH: vTop - vBot };
+
+    slotCache.set(key, rect);
+    atlasTex.needsUpdate = true;
+    return rect;
+  };
+
+  // Pre-bake all 10 single-category base icons into slots 0..9
+  for (const kind of ALL_POI_KINDS) {
+    allocateSlot(`${kind}_1`, kind, null);
+  }
+
+  const getIconUvRect = (kind: PoiKind, count: number): UvRect => {
+    if (count <= 1) {
+      return allocateSlot(`${kind}_1`, kind, null);
+    }
+    let label: string;
+    if (count > 99) {
+      label = '99+';
+    } else if (nextSlot >= MAX_SLOTS - 10 && count >= 10) {
+      // Bucket high counts when atlas approaches capacity so every cluster keeps a count badge
+      const bucket = count >= 50 ? '50+' : count >= 20 ? '20+' : '10+';
+      label = bucket;
+    } else {
+      label = `×${count}`;
+    }
+    return allocateSlot(`${kind}_${label}`, kind, label);
+  };
+
+  return {
+    pinStemGeo,
+    clusterStemGeo,
+    instancedStemMat,
+    billboardMaterial,
+    getIconUvRect,
+    dispose: () => {
+      pinStemGeo.dispose();
+      clusterStemGeo.dispose();
+      instancedStemMat.dispose();
+      billboardMaterial.dispose();
+      atlasTex.dispose();
+      slotCache.clear();
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Exact 2D Building & Road Geometry Helpers
@@ -209,7 +344,11 @@ function distSqPointToSegment(
   return { distSq: ox * ox + oy * oy, projX, projY };
 }
 
-function closestPointOnRing(px: number, py: number, ring: Vec2[]): { distSq: number; x: number; y: number } {
+function closestPointOnRing(
+  px: number,
+  py: number,
+  ring: Vec2[]
+): { distSq: number; x: number; y: number } {
   let bestDistSq = Infinity;
   let bestX = ring[0]?.x ?? px;
   let bestY = ring[0]?.y ?? py;
@@ -245,18 +384,12 @@ interface RoadSegmentBox {
   clearanceSq: number;
 }
 
-/**
- * Spatial grid over EVERY road segment in the tile so we can test in O(1)
- * whether any candidate POI coordinate lies over a road or road margin.
- */
 function buildRoadClearanceTester(roads: RawRoadSegment[]): (x: number, y: number) => boolean {
   const CELL = 24;
   const grid = new Map<string, RoadSegmentBox[]>();
 
   for (const r of roads) {
-    // Skip underground tunnels — surface buildings above tunnels are valid roof anchors
     if (r.layer < 0) continue;
-    // Include all surface drivable roads, bridges, tram tracks, service roads, and pedestrian alleys
     const extraMargin =
       r.roadClass === 'pedestrian' || r.roadClass === 'service' ? 0.65 : 1.15;
     const clearance = r.widthMeters * 0.5 + extraMargin;
@@ -299,17 +432,12 @@ function buildRoadClearanceTester(roads: RawRoadSegment[]): (x: number, y: numbe
   };
 }
 
-/**
- * Finds a guaranteed strictly-interior, off-road anchor point on a building roof
- * (works even for concave, L-shaped, U-shaped, and courtyard-hole OSM buildings).
- */
 function computeBuildingRoofAnchor(
   b: Omit<IndexedBuilding, 'anchorX' | 'anchorY'>,
   isOnRoad: (x: number, y: number) => boolean
 ): { x: number; y: number } | null {
   const probe: IndexedBuilding = { ...b, anchorX: 0, anchorY: 0 };
 
-  // 1. Try vertex centroid first (fast path for convex buildings)
   let sx = 0;
   let sy = 0;
   for (const p of b.points) {
@@ -325,8 +453,6 @@ function computeBuildingRoofAnchor(
     }
   }
 
-  // 2. Sample an interior grid across the AABB and pick the off-road roof point
-  //    with maximum clearance from outer walls and courtyard holes (fast pole of inaccessibility)
   const steps = b.holes && b.holes.length > 0 ? 7 : 5;
   let bestX = 0;
   let bestY = 0;
@@ -353,7 +479,6 @@ function computeBuildingRoofAnchor(
     return { x: bestX, y: bestY };
   }
 
-  // 3. Fallback: try slightly inset midpoints of vertices toward centroid
   for (let i = 0; i < b.points.length; i++) {
     const p = b.points[i];
     const q = b.points[(i + 1) % b.points.length];
@@ -369,24 +494,16 @@ function computeBuildingRoofAnchor(
   return null;
 }
 
-/**
- * Given a raw POI coordinate (which might sit on a facade, sidewalk, or road) and its
- * matched building, pulls the coordinate smoothly inside that building's roof so it sits
- * as close as possible to the shop's true facade side while remaining strictly inside the
- * roof polygon and strictly off every road.
- */
 function snapPointInsideBuilding(
   b: IndexedBuilding,
   px: number,
   py: number,
   isOnRoad: (x: number, y: number) => boolean
 ): { x: number; y: number } {
-  // If already cleanly inside roof and off road with a tiny margin from road edge, keep it!
   if (pointInBuilding(px, py, b) && !isOnRoad(px, py)) {
     return { x: px, y: py };
   }
 
-  // Find closest edge point on the building to the POI, then step inward toward anchor
   const edgePt = closestPointOnRing(px, py, b.points);
   const dx = b.anchorX - edgePt.x;
   const dy = b.anchorY - edgePt.y;
@@ -395,7 +512,6 @@ function snapPointInsideBuilding(
   if (dist > 0.5) {
     const ux = dx / dist;
     const uy = dy / dist;
-    // Try stepping 1.8m, 3.2m, 5.0m inward from facade edge toward building anchor
     for (const inset of [1.8, 3.2, 5.0, dist * 0.55]) {
       if (inset > dist) continue;
       const cx = edgePt.x + ux * inset;
@@ -406,7 +522,6 @@ function snapPointInsideBuilding(
     }
   }
 
-  // Guaranteed safe fallback: building's precomputed interior off-road roof anchor
   return { x: b.anchorX, y: b.anchorY };
 }
 
@@ -494,7 +609,6 @@ function buildBuildingSpatialIndex(
         for (const b of bucket) {
           if (seen.has(b.id)) continue;
           seen.add(b.id);
-          // Quick AABB distance reject
           const ax = Math.max(b.minX - px, 0, px - b.maxX);
           const ay = Math.max(b.minY - py, 0, py - b.maxY);
           if (ax * ax + ay * ay <= maxSnapDist * maxSnapDist) {
@@ -506,7 +620,6 @@ function buildBuildingSpatialIndex(
 
     if (candidates.length === 0) return null;
 
-    // 1. Exact containment hit (strictly inside building footprint & outside holes)
     for (const b of candidates) {
       if (pointInBuilding(px, py, b)) {
         const snapped = snapPointInsideBuilding(b, px, py, isOnRoad);
@@ -514,7 +627,6 @@ function buildBuildingSpatialIndex(
       }
     }
 
-    // 2. Nearest building polygon edge within maxSnapDist (for facade / sidewalk entrance nodes)
     let bestB: IndexedBuilding | null = null;
     let bestEdgeDistSq = maxSnapDist * maxSnapDist;
     for (const b of candidates) {
@@ -534,10 +646,15 @@ function buildBuildingSpatialIndex(
 }
 
 // ---------------------------------------------------------------------------
-// Canvas Texture Generators (Category Icons, Clusters, Individual Name Cards)
+// Canvas Atlas Drawing Helpers (Icons, Clusters, Individual Name Cards)
 // ---------------------------------------------------------------------------
 
-function drawCategoryGlyph(ctx: CanvasRenderingContext2D, kind: PoiKind, cx: number, cy: number): void {
+function drawCategoryGlyph(
+  ctx: CanvasRenderingContext2D,
+  kind: PoiKind,
+  cx: number,
+  cy: number
+): void {
   ctx.fillStyle = '#F8FAFC';
   ctx.strokeStyle = '#F8FAFC';
   ctx.lineWidth = 3.2;
@@ -657,13 +774,11 @@ function drawCategoryGlyph(ctx: CanvasRenderingContext2D, kind: PoiKind, cx: num
       break;
     }
     case 'park': {
-      // Rounded deciduous leafy tree silhouette (unmistakably a tree, never an upward arrow)
       ctx.beginPath();
       ctx.arc(cx, cy - 6.5, 7.2, 0, Math.PI * 2);
       ctx.arc(cx - 6.8, cy - 1.5, 6.2, 0, Math.PI * 2);
       ctx.arc(cx + 6.8, cy - 1.5, 6.2, 0, Math.PI * 2);
       ctx.fill();
-      // Short sturdy trunk
       ctx.fillRect(cx - 2.3, cy + 3.5, 4.6, 9.5);
       break;
     }
@@ -678,14 +793,13 @@ function drawCategoryGlyph(ctx: CanvasRenderingContext2D, kind: PoiKind, cx: num
 function drawBadgeCircle(
   ctx: CanvasRenderingContext2D,
   kind: PoiKind,
-  count: number,
+  badgeText: string | null,
   cx: number,
   cy: number,
   r: number
 ): void {
   const style = POI_STYLE[kind] ?? POI_STYLE.generic;
 
-  // Fast faux drop-shadow ring (avoids expensive Canvas2D Gaussian shadowBlur on main thread)
   ctx.beginPath();
   ctx.arc(cx, cy + 2, r + 3.5, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(0, 0, 0, 0.38)';
@@ -704,10 +818,9 @@ function drawBadgeCircle(
 
   drawCategoryGlyph(ctx, kind, cx, cy);
 
-  if (count > 1) {
-    const countTxt = count > 99 ? '99+' : `×${count}`;
+  if (badgeText) {
     ctx.font = '800 18px "JetBrains Mono", monospace';
-    const w = Math.max(36, ctx.measureText(countTxt).width + 14);
+    const w = Math.max(36, ctx.measureText(badgeText).width + 14);
     const h = 24;
     const bx = cx + r - w * 0.42;
     const by = cy - r - 4;
@@ -723,48 +836,36 @@ function drawBadgeCircle(
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#F8FAFC';
-    ctx.fillText(countTxt, bx + w * 0.5, by + h * 0.5 + 0.5);
+    ctx.fillText(badgeText, bx + w * 0.5, by + h * 0.5 + 0.5);
   }
 }
 
-function createCategoryIconTexture(
-  kind: PoiKind,
-  count: number,
-  _maxAnisotropy: number
-): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d')!;
-  ctx.clearRect(0, 0, 128, 128);
-
-  drawBadgeCircle(ctx, kind, count, count > 1 ? 54 : 64, 66, 28);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.generateMipmaps = false;
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = 1;
-  return tex;
-}
-
 /**
- * Renders a crisp individual building-top POI card with its exact original OSM name
- * and Russian category label.
+ * Draws a crisp individual POI name card directly into a cell (`cellW × cellH`)
+ * of the tile's shared Tier-0 dynamic detail atlas.
  */
-function createIndividualDetailTexture(
-  poi: PoiPoint
-): THREE.CanvasTexture {
+function drawDetailCardIntoSlot(
+  ctx: CanvasRenderingContext2D,
+  poi: PoiPoint,
+  ox: number,
+  oy: number,
+  cellW: number,
+  cellH: number
+): void {
   const style = POI_STYLE[poi.kind] ?? POI_STYLE.generic;
-  const canvas = document.createElement('canvas');
-  canvas.width = 384;
-  canvas.height = 136;
-  const ctx = canvas.getContext('2d')!;
-  ctx.clearRect(0, 0, 384, 136);
+  ctx.save();
+  ctx.clearRect(ox, oy, cellW, cellH);
+  ctx.beginPath();
+  ctx.rect(ox, oy, cellW, cellH);
+  ctx.clip();
+  ctx.translate(ox, oy);
+
+  const scaleX = cellW / 384;
+  const scaleY = cellH / 136;
+  ctx.scale(scaleX, scaleY);
 
   const cx = 192;
-  drawBadgeCircle(ctx, poi.kind, 1, cx, 36, 24);
+  drawBadgeCircle(ctx, poi.kind, null, cx, 36, 24);
 
   const rawName = (poi.name ?? '').trim();
   const typeLabel = style.singular;
@@ -805,26 +906,13 @@ function createIndividualDetailTexture(
     ctx.fillText(typeLabel, cx, by + 38.5);
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.generateMipmaps = false;
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.anisotropy = 1;
-  return tex;
+  ctx.restore();
 }
 
 // ---------------------------------------------------------------------------
 // Building-Anchored POI Preparation & Multi-Tier Lossless Category Clustering
 // ---------------------------------------------------------------------------
 
-/**
- * Anchors EVERY named POI strictly onto a real building roof polygon (never over a road!).
- * - Discards nameless POIs so orphan unlabeled icons never appear.
- * - Discards street-only points that have no building within snapping range.
- * - Deduplicates identical POIs from MVT + Overpass.
- * - Fans co-located POIs strictly INSIDE their shared building's roof polygon.
- */
 function prepareAnchoredBuildingPois(
   pois: PoiPoint[],
   buildings: BuildingFootprint[],
@@ -832,7 +920,6 @@ function prepareAnchoredBuildingPois(
 ): AnchoredPoi[] {
   const buildingIndex = buildBuildingSpatialIndex(buildings, isOnRoad);
 
-  // Only keep POIs with a real display name, sorted by urban importance
   const namedSorted = pois
     .filter((p) => Boolean(p.name && p.name.trim().length > 0))
     .sort((a, b) => b.weight - a.weight);
@@ -842,7 +929,6 @@ function prepareAnchoredBuildingPois(
   for (const p of namedSorted) {
     const normName = (p.name ?? '').trim().toLowerCase();
 
-    // Deduplicate same POI coming from both MVT and Overpass (up to 24m apart)
     const isDup = anchored.some((k) => {
       if (k.poi.kind !== p.kind) return false;
       const d = Math.hypot(k.poi.x - p.x, k.poi.y - p.y);
@@ -851,7 +937,6 @@ function prepareAnchoredBuildingPois(
     });
     if (isDup) continue;
 
-    // Guarantee placement strictly inside an actual building polygon & off every road
     const maxSnapDist = p.kind === 'station' ? 24 : 18;
     const match = buildingIndex.findBuildingForPoi(p.x, p.y, maxSnapDist);
     if (!match) continue;
@@ -860,7 +945,6 @@ function prepareAnchoredBuildingPois(
     let placeX = match.x;
     let placeY = match.y;
 
-    // Count existing POIs crowded within 4.5m on the same building
     let overlapCount = 0;
     for (const k of anchored) {
       if (Math.hypot(k.x - placeX, k.y - placeY) < 4.5) {
@@ -868,8 +952,6 @@ function prepareAnchoredBuildingPois(
       }
     }
 
-    // Constrained fanning: ONLY move to a candidate point if it stays strictly inside
-    // THIS building's roof polygon (outside holes) AND strictly off every road!
     if (overlapCount > 0) {
       let placed = false;
       for (let attempt = 0; attempt < 12; attempt++) {
@@ -886,7 +968,6 @@ function prepareAnchoredBuildingPois(
           break;
         }
       }
-      // If the roof is too tiny to spread further, try the building's center anchor
       if (
         !placed &&
         Math.hypot(building.anchorX - placeX, building.anchorY - placeY) > 1.5 &&
@@ -909,15 +990,6 @@ function prepareAnchoredBuildingPois(
   return anchored;
 }
 
-/**
- * Lossless per-category spatial clustering for mid-zoom and far-zoom overviews:
- * - Clusters EVERY category independently (`shop`, `food`, `office`, `culture`, `hotel`,
- *   `school`, `hospital`, `station`, `park`, `generic`) — NO category is ever discarded!
- * - Every cluster pin is anchored strictly on a real building roof from its member POIs
- *   (NEVER averaged into the middle of a street!).
- * - When two clusters of different categories sit very close, gently selects an alternate
- *   member building roof within the cluster so both categories stay legible side-by-side.
- */
 function buildCategoryClusters(
   anchoredPois: AnchoredPoi[],
   clusterRadiusM: number,
@@ -937,7 +1009,6 @@ function buildCategoryClusters(
   const allClusters: PoiCluster[] = [];
 
   for (const [kind, items] of byKind.entries()) {
-    // Seed clusters from highest-importance POIs first
     const sorted = [...items].sort((a, b) => b.poi.weight - a.poi.weight);
     const kindClusters: Array<{
       sumX: number;
@@ -980,7 +1051,6 @@ function buildCategoryClusters(
       }
     }
 
-    // Snap each cluster to its member building closest to the centroid (strictly on a roof!)
     for (const c of kindClusters) {
       const avgX = c.sumX / c.members.length;
       const avgY = c.sumY / c.members.length;
@@ -1007,8 +1077,6 @@ function buildCategoryClusters(
     }
   }
 
-  // Sort by importance so major landmarks claim their primary roof first,
-  // while other categories deconflict cleanly onto alternate member buildings — ZERO drops!
   allClusters.sort(
     (a, b) =>
       b.maxWeight + Math.min(3, b.count * 0.35) - (a.maxWeight + Math.min(3, a.count * 0.35))
@@ -1022,7 +1090,6 @@ function buildCategoryClusters(
 
     if (conflicts(cluster.x, cluster.y)) {
       if (cluster.members.length > 1) {
-        // Pick the member building roof that maximizes clearance from already-placed clusters
         let bestMember = cluster.members[0];
         let bestClearance = -1;
         for (const m of cluster.members) {
@@ -1040,8 +1107,6 @@ function buildCategoryClusters(
         cluster.y = bestMember.y;
         cluster.roofY = bestMember.roofY;
       } else {
-        // Single-member cluster sharing a large building with another category:
-        // try nudging to another strictly-interior off-road point on the SAME building roof
         const b = cluster.members[0].building;
         let bestX = cluster.x;
         let bestY = cluster.y;
@@ -1075,18 +1140,9 @@ function buildCategoryClusters(
 }
 
 // ---------------------------------------------------------------------------
-// 3-Tier 3D POI Builder
+// 3-Tier Instanced-Billboard 3D POI Builder (1–3 Draw Calls per Tile!)
 // ---------------------------------------------------------------------------
 
-/**
- * 3-tier building-anchored 3D POI system:
- *  - Tier 0 (`dist <= 265m`): Individual named POIs strictly on their actual building roofs
- *    (full OSM name cards near focus, clean category badges in periphery).
- *  - Tier 1 (`265m < dist <= 560m`): Block-level per-category clusters (`radius = 52m`)
- *    across ALL categories — every cluster stands on a real member building roof.
- *  - Tier 2 (`dist > 560m`): District-level per-category clusters (`radius = 128m`)
- *    merging nearby blocks into larger `×N` badges so NO category ever vanishes on zoom-out!
- */
 export function buildTilePoiIconsGroup(
   tile: NormalizedTileData,
   _maxAnisotropy: number,
@@ -1117,7 +1173,6 @@ export function buildTilePoiIconsGroup(
   farClusterGroup.name = `poi_far_clusters_${tile.tileKey}`;
   group.add(individualGroup, midClusterGroup, farClusterGroup);
 
-  // Build shared road-clearance spatial index and anchor ALL valid named POIs strictly onto building roofs
   const isOnRoad = buildRoadClearanceTester(tile.roads);
   const anchoredPois = prepareAnchoredBuildingPois(tile.pois, tile.buildings, isOnRoad);
 
@@ -1128,27 +1183,54 @@ export function buildTilePoiIconsGroup(
   const zeroScale = new THREE.Vector3(0, 0, 0);
   const tmpColor = new THREE.Color();
 
-  // Helper to instantiate a cluster tier group with ONE InstancedMesh for all cluster stems
+  const ownedGeos: THREE.BufferGeometry[] = [];
+  const ownedMeshes: THREE.InstancedMesh[] = [];
+
+  // Helper: 1 InstancedMesh for stems + 1 InstancedMesh billboard for all cluster badges
   const populateClusterGroup = (
     targetGroup: THREE.Group,
     clusters: PoiCluster[],
     pinH: number,
     baseSingleSize: number,
     baseGroupSize: number
-  ): { entries: ClusterVisualEntry[]; stemMesh: THREE.InstancedMesh | null } => {
+  ): {
+    entries: ClusterVisualEntry[];
+    stemMesh: THREE.InstancedMesh | null;
+    iconMesh: THREE.InstancedMesh | null;
+  } => {
     const entries: ClusterVisualEntry[] = [];
-    const stemMesh =
-      clusters.length > 0
-        ? new THREE.InstancedMesh(pool.clusterStemGeo, pool.instancedStemMat, clusters.length)
-        : null;
-    if (stemMesh) {
-      stemMesh.frustumCulled = false;
-      targetGroup.add(stemMesh);
+    if (clusters.length === 0) {
+      return { entries, stemMesh: null, iconMesh: null };
     }
 
-    for (let i = 0; i < clusters.length; i++) {
-      const c = clusters[i];
-      const spMat = pool.getIconSpriteMaterial(c.kind, c.count);
+    const stemMesh = new THREE.InstancedMesh(
+      pool.clusterStemGeo,
+      pool.instancedStemMat,
+      clusters.length
+    );
+    stemMesh.frustumCulled = false;
+    targetGroup.add(stemMesh);
+    ownedMeshes.push(stemMesh);
+
+    const { geometry: iconGeo, uvRectAttr } = createInstancedBillboardGeo(clusters.length);
+    ownedGeos.push(iconGeo);
+    const iconMesh = new THREE.InstancedMesh(iconGeo, pool.billboardMaterial, clusters.length);
+    iconMesh.frustumCulled = false;
+    iconMesh.renderOrder = 20;
+    targetGroup.add(iconMesh);
+    ownedMeshes.push(iconMesh);
+
+    // Draw minor icons first and major/multi-count icons last so important badges sit on top
+    const ordered = [...clusters].sort((a, b) => {
+      const pa = a.count > 1 ? 2 : a.kind === 'station' || a.kind === 'hospital' ? 1 : 0;
+      const pb = b.count > 1 ? 2 : b.kind === 'station' || b.kind === 'hospital' ? 1 : 0;
+      return pa - pb;
+    });
+
+    for (let i = 0; i < ordered.length; i++) {
+      const c = ordered[i];
+      const uvRect = pool.getIconUvRect(c.kind, c.count);
+      uvRectAttr.setXYZW(i, uvRect.u0, uvRect.v0, uvRect.uW, uvRect.vH);
 
       const isMajor =
         c.kind === 'station' ||
@@ -1158,23 +1240,20 @@ export function buildTilePoiIconsGroup(
         c.maxWeight >= 2.3;
       const iconSize = c.count > 1 || isMajor ? baseGroupSize : baseSingleSize;
 
-      const sprite = new THREE.Sprite(spMat);
-      sprite.position.set(c.x, c.roofY + pinH + 3.0, c.y);
-      sprite.scale.set(iconSize, iconSize, 1);
-      sprite.renderOrder = c.count > 1 ? 21 : isMajor ? 20 : 19;
-      targetGroup.add(sprite);
+      tmpPos.set(c.x, c.roofY + pinH + 3.0, c.y);
+      tmpScale.set(iconSize, iconSize, 1);
+      tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+      iconMesh.setMatrixAt(i, tmpMatrix);
 
-      if (stemMesh) {
-        tmpPos.set(c.x, c.roofY + pinH * 0.5, c.y);
-        tmpScale.set(1, pinH, 1);
-        tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
-        stemMesh.setMatrixAt(i, tmpMatrix);
-        tmpColor.setHex((POI_STYLE[c.kind] ?? POI_STYLE.generic).stemHex);
-        stemMesh.setColorAt(i, tmpColor);
-      }
+      tmpPos.set(c.x, c.roofY + pinH * 0.5, c.y);
+      tmpScale.set(1, pinH, 1);
+      tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+      stemMesh.setMatrixAt(i, tmpMatrix);
+      tmpColor.setHex((POI_STYLE[c.kind] ?? POI_STYLE.generic).stemHex);
+      stemMesh.setColorAt(i, tmpColor);
 
       entries.push({
-        sprite,
+        index: i,
         iconSize,
         count: c.count,
         isMajor,
@@ -1185,111 +1264,187 @@ export function buildTilePoiIconsGroup(
       });
     }
 
-    if (stemMesh) {
-      stemMesh.instanceMatrix.needsUpdate = true;
-      if (stemMesh.instanceColor) stemMesh.instanceColor.needsUpdate = true;
-    }
+    uvRectAttr.needsUpdate = true;
+    iconMesh.instanceMatrix.needsUpdate = true;
+    stemMesh.instanceMatrix.needsUpdate = true;
+    if (stemMesh.instanceColor) stemMesh.instanceColor.needsUpdate = true;
 
-    return { entries, stemMesh };
+    return { entries, stemMesh, iconMesh };
   };
 
-  // Tier 1: Mid-zoom block clusters (radius 52m, all categories preserved!)
+  // Tier 1: Mid-zoom block clusters (2 draw calls total: 1 stem + 1 icon billboard)
   const midClusters = buildCategoryClusters(anchoredPois, 52, 16, isOnRoad);
-  const { entries: midClusterEntries, stemMesh: midStemMesh } = populateClusterGroup(
-    midClusterGroup,
-    midClusters,
-    10.5,
-    10.5,
-    13.5
-  );
+  const {
+    entries: midClusterEntries,
+    stemMesh: midStemMesh,
+    iconMesh: midIconMesh,
+  } = populateClusterGroup(midClusterGroup, midClusters, 10.5, 10.5, 13.5);
 
-  // Tier 2: Far-zoom district clusters (radius 128m, all categories preserved!)
+  // Tier 2: Far-zoom district clusters (2 draw calls total: 1 stem + 1 icon billboard)
   const farClusters = buildCategoryClusters(anchoredPois, 128, 26, isOnRoad);
-  const { entries: farClusterEntries, stemMesh: farStemMesh } = populateClusterGroup(
-    farClusterGroup,
-    farClusters,
-    14.0,
-    12.5,
-    16.5
-  );
+  const {
+    entries: farClusterEntries,
+    stemMesh: farStemMesh,
+    iconMesh: farIconMesh,
+  } = populateClusterGroup(farClusterGroup, farClusters, 14.0, 12.5, 16.5);
 
-  // Tier 0: Individual per-building POIs (shared SpriteMaterials + single InstancedMesh for all stems)
+  // Tier 0: Individual per-building POIs (1 stem InstancedMesh + 1 icon InstancedMesh + 1 lazy detail-atlas InstancedMesh)
   const individualEntries: IndividualPoiEntry[] = [];
-  const individualStemMesh =
-    anchoredPois.length > 0
-      ? new THREE.InstancedMesh(pool.pinStemGeo, pool.instancedStemMat, anchoredPois.length)
-      : null;
-  if (individualStemMesh) {
+  let individualStemMesh: THREE.InstancedMesh | null = null;
+  let individualIconMesh: THREE.InstancedMesh | null = null;
+
+  if (anchoredPois.length > 0) {
+    individualStemMesh = new THREE.InstancedMesh(
+      pool.pinStemGeo,
+      pool.instancedStemMat,
+      anchoredPois.length
+    );
     individualStemMesh.frustumCulled = false;
     individualGroup.add(individualStemMesh);
-  }
+    ownedMeshes.push(individualStemMesh);
 
-  for (let i = 0; i < anchoredPois.length; i++) {
-    const item = anchoredPois[i];
-    const { poi, x, y, roofY } = item;
-    const iconMat = pool.getIconSpriteMaterial(poi.kind, 1);
+    const { geometry: indGeo, uvRectAttr } = createInstancedBillboardGeo(anchoredPois.length);
+    ownedGeos.push(indGeo);
+    individualIconMesh = new THREE.InstancedMesh(
+      indGeo,
+      pool.billboardMaterial,
+      anchoredPois.length
+    );
+    individualIconMesh.frustumCulled = false;
+    individualIconMesh.renderOrder = 20;
+    individualGroup.add(individualIconMesh);
+    ownedMeshes.push(individualIconMesh);
 
-    const isMajor =
-      poi.kind === 'station' ||
-      poi.kind === 'school' ||
-      poi.kind === 'hospital' ||
-      poi.weight >= 2.3;
+    for (let i = 0; i < anchoredPois.length; i++) {
+      const item = anchoredPois[i];
+      const { poi, x, y, roofY } = item;
+      const uvRect = pool.getIconUvRect(poi.kind, 1);
+      uvRectAttr.setXYZW(i, uvRect.u0, uvRect.v0, uvRect.uW, uvRect.vH);
 
-    const iconSize = isMajor ? 10.2 : 8.0;
-    const detailH = isMajor ? 15.2 : 13.0;
-    const detailW = detailH * (384 / 136);
-    const pinH = isMajor ? 8.2 : 5.8;
-    const baseOrder = isMajor ? 21 : 19;
+      const isMajor =
+        poi.kind === 'station' ||
+        poi.kind === 'school' ||
+        poi.kind === 'hospital' ||
+        poi.weight >= 2.3;
 
-    const sprite = new THREE.Sprite(iconMat);
-    sprite.position.set(x, roofY + pinH + 2.5, y);
-    sprite.scale.set(iconSize, iconSize, 1);
-    sprite.renderOrder = baseOrder;
-    individualGroup.add(sprite);
+      const iconSize = isMajor ? 10.2 : 8.0;
+      const detailH = isMajor ? 15.2 : 13.0;
+      const detailW = detailH * (384 / 136);
+      const pinH = isMajor ? 8.2 : 5.8;
 
-    if (individualStemMesh) {
+      tmpPos.set(x, roofY + pinH + 2.5, y);
+      tmpScale.set(iconSize, iconSize, 1);
+      tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+      individualIconMesh.setMatrixAt(i, tmpMatrix);
+
       tmpPos.set(x, roofY + pinH * 0.5, y);
       tmpScale.set(1, pinH, 1);
       tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
       individualStemMesh.setMatrixAt(i, tmpMatrix);
       tmpColor.setHex((POI_STYLE[poi.kind] ?? POI_STYLE.generic).stemHex);
       individualStemMesh.setColorAt(i, tmpColor);
+
+      individualEntries.push({
+        index: i,
+        poi,
+        x,
+        y,
+        roofY,
+        pinH,
+        iconSize,
+        detailW,
+        detailH,
+        isMajor,
+        detailSlot: -1,
+        stemVisible: true,
+      });
     }
 
-    individualEntries.push({
-      poi,
-      x,
-      y,
-      roofY,
-      pinH,
-      baseOrder,
-      sprite,
-      iconMat,
-      detailMat: null,
-      detailTex: null,
-      iconSize,
-      detailW,
-      detailH,
-      isMajor,
-      showingDetail: false,
-      stemVisible: true,
-    });
-  }
-
-  if (individualStemMesh) {
+    uvRectAttr.needsUpdate = true;
+    individualIconMesh.instanceMatrix.needsUpdate = true;
     individualStemMesh.instanceMatrix.needsUpdate = true;
     if (individualStemMesh.instanceColor) {
       individualStemMesh.instanceColor.needsUpdate = true;
     }
   }
 
-  // Freeze entire POI subtree so Three.js never traverses hundreds of static sprites each frame
+  // Lazy per-tile Tier-0 detail card atlas (1 texture + 1 InstancedMesh for up to 24 desktop / 16 mobile cards)
+  const DETAIL_COLS = 3;
+  const DETAIL_ROWS = isMobile ? 6 : 8;
+  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 16 : 24;
+  const DETAIL_ATLAS_W = 1024;
+  const DETAIL_ATLAS_H = isMobile ? 768 : 1024;
+  const DETAIL_CELL_W = Math.floor(DETAIL_ATLAS_W / DETAIL_COLS); // 341
+  const DETAIL_CELL_H = Math.floor(DETAIL_ATLAS_H / DETAIL_ROWS); // 128
+
+  let detailCanvas: HTMLCanvasElement | null = null;
+  let detailCtx: CanvasRenderingContext2D | null = null;
+  let detailTex: THREE.CanvasTexture | null = null;
+  let detailMat: THREE.ShaderMaterial | null = null;
+  let detailGeo: THREE.PlaneGeometry | null = null;
+  let detailMesh: THREE.InstancedMesh | null = null;
+  const detailSlotOwners: Array<IndividualPoiEntry | null> = new Array(
+    MAX_ACTIVE_DETAIL_PER_TILE
+  ).fill(null);
+
+  const ensureDetailAtlas = (): boolean => {
+    if (detailMesh && detailCtx && detailTex) return true;
+    if (anchoredPois.length === 0) return false;
+
+    detailCanvas = document.createElement('canvas');
+    detailCanvas.width = DETAIL_ATLAS_W;
+    detailCanvas.height = DETAIL_ATLAS_H;
+    detailCtx = detailCanvas.getContext('2d')!;
+    detailCtx.clearRect(0, 0, DETAIL_ATLAS_W, DETAIL_ATLAS_H);
+
+    detailTex = new THREE.CanvasTexture(detailCanvas);
+    detailTex.colorSpace = THREE.SRGBColorSpace;
+    detailTex.generateMipmaps = false;
+    detailTex.minFilter = THREE.LinearFilter;
+    detailTex.magFilter = THREE.LinearFilter;
+    detailTex.anisotropy = 1;
+
+    detailMat = createBillboardMaterial(detailTex);
+    const created = createInstancedBillboardGeo(MAX_ACTIVE_DETAIL_PER_TILE);
+    detailGeo = created.geometry;
+
+    const padX = 1 / DETAIL_ATLAS_W;
+    const padY = 1 / DETAIL_ATLAS_H;
+    for (let s = 0; s < MAX_ACTIVE_DETAIL_PER_TILE; s++) {
+      const col = s % DETAIL_COLS;
+      const row = Math.floor(s / DETAIL_COLS);
+      const u0 = (col * DETAIL_CELL_W) / DETAIL_ATLAS_W + padX;
+      const u1 = ((col + 1) * DETAIL_CELL_W) / DETAIL_ATLAS_W - padX;
+      const vTop = 1 - (row * DETAIL_CELL_H) / DETAIL_ATLAS_H - padY;
+      const vBot = 1 - ((row + 1) * DETAIL_CELL_H) / DETAIL_ATLAS_H + padY;
+      created.uvRectAttr.setXYZW(s, u0, vBot, u1 - u0, vTop - vBot);
+    }
+    created.uvRectAttr.needsUpdate = true;
+
+    detailMesh = new THREE.InstancedMesh(detailGeo, detailMat, MAX_ACTIVE_DETAIL_PER_TILE);
+    detailMesh.frustumCulled = false;
+    detailMesh.renderOrder = 22;
+    detailMesh.visible = false;
+    tmpPos.set(0, 0, 0);
+    tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+    for (let s = 0; s < MAX_ACTIVE_DETAIL_PER_TILE; s++) {
+      detailMesh.setMatrixAt(s, tmpMatrix);
+    }
+    detailMesh.instanceMatrix.needsUpdate = true;
+    detailMesh.updateMatrix();
+    detailMesh.matrixAutoUpdate = false;
+    detailMesh.matrixWorldAutoUpdate = false;
+    individualGroup.add(detailMesh);
+    detailMesh.matrixWorld.multiplyMatrices(individualGroup.matrixWorld, detailMesh.matrix);
+    return true;
+  };
+
+  // Freeze entire POI subtree so Three.js never traverses static groups per frame
   freezeStaticSubtree(group);
 
   const tileCenterX = (tile.boundsMeters.minX + tile.boundsMeters.maxX) * 0.5;
   const tileCenterY = (tile.boundsMeters.minY + tile.boundsMeters.maxY) * 0.5;
 
-  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 24 : 56;
   let activeDetailCount = 0;
   let currentTier: 0 | 1 | 2 = 2;
   let lastDist = -1;
@@ -1320,27 +1475,48 @@ export function buildTilePoiIconsGroup(
     stemMesh.instanceMatrix.needsUpdate = true;
   };
 
-  const evictDetailTexture = (e: IndividualPoiEntry) => {
-    if (!e.detailTex) return;
-    if (e.showingDetail) {
-      e.showingDetail = false;
-      e.sprite.material = e.iconMat;
-      e.sprite.renderOrder = e.baseOrder;
-    }
-    if (e.detailMat) {
-      e.detailMat.dispose();
-      e.detailMat = null;
-    }
-    e.detailTex.dispose();
-    e.detailTex = null;
+  const releaseDetailSlot = (e: IndividualPoiEntry) => {
+    const slot = e.detailSlot;
+    if (slot < 0) return;
+    detailSlotOwners[slot] = null;
+    e.detailSlot = -1;
     activeDetailCount = Math.max(0, activeDetailCount - 1);
+    if (detailMesh) {
+      tmpPos.set(0, 0, 0);
+      tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+      detailMesh.setMatrixAt(slot, tmpMatrix);
+    }
   };
 
-  const evictAllDetailTextures = () => {
-    if (activeDetailCount === 0) return;
-    for (const e of individualEntries) {
-      if (e.detailTex) evictDetailTexture(e);
+  const clearAllDetailSlots = () => {
+    if (activeDetailCount === 0) {
+      if (detailMesh) detailMesh.visible = false;
+      return;
     }
+    for (let s = 0; s < MAX_ACTIVE_DETAIL_PER_TILE; s++) {
+      const owner = detailSlotOwners[s];
+      if (owner) {
+        owner.detailSlot = -1;
+        detailSlotOwners[s] = null;
+      }
+      if (detailMesh) {
+        tmpPos.set(0, 0, 0);
+        tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+        detailMesh.setMatrixAt(s, tmpMatrix);
+      }
+    }
+    activeDetailCount = 0;
+    if (detailMesh) {
+      detailMesh.instanceMatrix.needsUpdate = true;
+      detailMesh.visible = false;
+    }
+  };
+
+  const findFreeDetailSlot = (): number => {
+    for (let s = 0; s < MAX_ACTIVE_DETAIL_PER_TILE; s++) {
+      if (detailSlotOwners[s] === null) return s;
+    }
+    return -1;
   };
 
   const updateForCameraDistance = (
@@ -1355,7 +1531,7 @@ export function buildTilePoiIconsGroup(
         lastDetailMode = 'hidden';
         group.visible = false;
         hasPendingDetails = false;
-        evictAllDetailTextures();
+        clearAllDetailSlots();
       }
       return;
     }
@@ -1368,7 +1544,6 @@ export function buildTilePoiIconsGroup(
       syncClusterStemsForDetail(farClusterEntries, farStemMesh, majorOnly);
     }
 
-    // Hysteresis around tier thresholds prevents thrashing & texture rebuilds on small wheel notches
     let tier: 0 | 1 | 2 = currentTier;
     if (currentTier === 0) {
       if (dist > 585) tier = 2;
@@ -1406,17 +1581,25 @@ export function buildTilePoiIconsGroup(
 
     if (tier === 2) {
       hasPendingDetails = false;
-      evictAllDetailTextures();
+      clearAllDetailSlots();
       const iconScale = THREE.MathUtils.clamp(dist / 420, 1.05, 2.55);
       if (farStemMesh) farStemMesh.visible = dist < 960;
-      for (const c of farClusterEntries) {
-        const vis = !majorOnly || c.isMajor;
-        c.sprite.visible = vis;
-        if (!vis) continue;
-        const sizeBoost = c.count >= 8 ? 1.12 : 1.0;
-        const s = c.iconSize * iconScale * sizeBoost;
-        c.sprite.scale.set(s, s, 1);
-        refreshObjectMatrix(c.sprite);
+      if (farIconMesh) {
+        for (let i = 0; i < farClusterEntries.length; i++) {
+          const c = farClusterEntries[i];
+          const vis = !majorOnly || c.isMajor;
+          tmpPos.set(c.x, c.roofY + c.pinH + 3.0, c.y);
+          if (vis) {
+            const sizeBoost = c.count >= 8 ? 1.12 : 1.0;
+            const s = c.iconSize * iconScale * sizeBoost;
+            tmpScale.set(s, s, 1);
+            tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+          } else {
+            tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+          }
+          farIconMesh.setMatrixAt(i, tmpMatrix);
+        }
+        farIconMesh.instanceMatrix.needsUpdate = true;
       }
       return;
     }
@@ -1424,17 +1607,25 @@ export function buildTilePoiIconsGroup(
     if (tier === 1) {
       hasPendingDetails = false;
       if (dist > 380) {
-        evictAllDetailTextures();
+        clearAllDetailSlots();
       }
       const iconScale = THREE.MathUtils.clamp(dist / 310, 0.88, 1.58);
       if (midStemMesh) midStemMesh.visible = true;
-      for (const c of midClusterEntries) {
-        const vis = !majorOnly || c.isMajor;
-        c.sprite.visible = vis;
-        if (!vis) continue;
-        const s = c.iconSize * iconScale;
-        c.sprite.scale.set(s, s, 1);
-        refreshObjectMatrix(c.sprite);
+      if (midIconMesh) {
+        for (let i = 0; i < midClusterEntries.length; i++) {
+          const c = midClusterEntries[i];
+          const vis = !majorOnly || c.isMajor;
+          tmpPos.set(c.x, c.roofY + c.pinH + 3.0, c.y);
+          if (vis) {
+            const s = c.iconSize * iconScale;
+            tmpScale.set(s, s, 1);
+            tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+          } else {
+            tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+          }
+          midIconMesh.setMatrixAt(i, tmpMatrix);
+        }
+        midIconMesh.instanceMatrix.needsUpdate = true;
       }
       return;
     }
@@ -1446,7 +1637,7 @@ export function buildTilePoiIconsGroup(
     if (tileDx * tileDx + tileDy * tileDy > maxTileDist * maxTileDist) {
       individualGroup.visible = false;
       hasPendingDetails = false;
-      evictAllDetailTextures();
+      clearAllDetailSlots();
       return;
     }
 
@@ -1463,6 +1654,7 @@ export function buildTilePoiIconsGroup(
     const inDetailRange: Array<{ e: IndividualPoiEntry; dfSq: number }> = [];
     const activeEntries: Array<{ e: IndividualPoiEntry; dfSq: number }> = [];
     let stemMatrixDirty = false;
+    let detailTexDirty = false;
 
     for (let i = 0; i < individualEntries.length; i++) {
       const e = individualEntries[i];
@@ -1470,7 +1662,6 @@ export function buildTilePoiIconsGroup(
       const dy = e.y - focusZ;
       const dfSq = dx * dx + dy * dy;
       const visible = (!majorOnly || e.isMajor) && dfSq <= maxIconRadiusSq;
-      e.sprite.visible = visible;
 
       if (e.stemVisible !== visible) {
         e.stemVisible = visible;
@@ -1489,14 +1680,14 @@ export function buildTilePoiIconsGroup(
       }
 
       if (!visible || dfSq > evictRadiusSq) {
-        if (e.detailTex) evictDetailTexture(e);
+        if (e.detailSlot >= 0) releaseDetailSlot(e);
         if (!visible) continue;
       }
 
       if (dfSq <= detailRadiusSq) {
         inDetailRange.push({ e, dfSq });
       }
-      if (e.detailTex) {
+      if (e.detailSlot >= 0) {
         activeEntries.push({ e, dfSq });
       }
     }
@@ -1513,12 +1704,15 @@ export function buildTilePoiIconsGroup(
     for (let i = 0; i < desiredCount; i++) {
       const item = inDetailRange[i];
       desiredSet.add(item.e);
-      if (!item.e.detailTex) {
+      if (item.e.detailSlot < 0) {
         missingDesired.push(item);
       }
     }
 
-    if (missingDesired.length > 0 && activeDetailCount + missingDesired.length > MAX_ACTIVE_DETAIL_PER_TILE) {
+    if (
+      missingDesired.length > 0 &&
+      activeDetailCount + missingDesired.length > MAX_ACTIVE_DETAIL_PER_TILE
+    ) {
       const evictCandidates = activeEntries
         .filter((item) => !desiredSet.has(item.e))
         .sort((a, b) => b.dfSq - a.dfSq);
@@ -1532,9 +1726,7 @@ export function buildTilePoiIconsGroup(
           farthest.dfSq > detailRadiusSq ||
           Math.sqrt(farthest.dfSq) > Math.sqrt(wanted.dfSq) + 10
         ) {
-          evictDetailTexture(farthest.e);
-          farthest.e.sprite.scale.set(farthest.e.iconSize * iconScale, farthest.e.iconSize * iconScale, 1);
-          refreshObjectMatrix(farthest.e.sprite);
+          releaseDetailSlot(farthest.e);
           evictIdx += 1;
         } else {
           break;
@@ -1543,9 +1735,9 @@ export function buildTilePoiIconsGroup(
     }
 
     let remainingMissing = missingDesired.length;
-    if (remainingMissing > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE) {
+    if (remainingMissing > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE && ensureDetailAtlas()) {
       const frameBudget: PoiLodFrameBudget = budget ?? {
-        remainingCreates: isMobile ? 2 : 3,
+        remainingCreates: isMobile ? 2 : 4,
         deadlineMs: performance.now() + (isMobile ? 1.5 : 2.5),
       };
 
@@ -1557,38 +1749,70 @@ export function buildTilePoiIconsGroup(
         ) {
           break;
         }
+        const slot = findFreeDetailSlot();
+        if (slot < 0) break;
         const e = item.e;
-        const tex = createIndividualDetailTexture(e.poi);
-        e.detailTex = tex;
-        e.detailMat = new THREE.SpriteMaterial({
-          map: tex,
-          transparent: true,
-          depthTest: false,
-          depthWrite: false,
-        });
+        const col = slot % DETAIL_COLS;
+        const row = Math.floor(slot / DETAIL_COLS);
+        drawDetailCardIntoSlot(
+          detailCtx!,
+          e.poi,
+          col * DETAIL_CELL_W,
+          row * DETAIL_CELL_H,
+          DETAIL_CELL_W,
+          DETAIL_CELL_H
+        );
+        detailSlotOwners[slot] = e;
+        e.detailSlot = slot;
         activeDetailCount += 1;
         frameBudget.remainingCreates -= 1;
         remainingMissing -= 1;
+        detailTexDirty = true;
       }
+    }
+
+    if (detailTexDirty && detailTex) {
+      detailTex.needsUpdate = true;
     }
 
     hasPendingDetails = remainingMissing > 0 && activeDetailCount < MAX_ACTIVE_DETAIL_PER_TILE;
 
-    for (const e of individualEntries) {
-      if (!e.sprite.visible) continue;
-      const useDetail = e.detailTex !== null && e.detailMat !== null && desiredSet.has(e);
-      if (e.showingDetail !== useDetail) {
-        e.showingDetail = useDetail;
-        e.sprite.material = useDetail ? e.detailMat! : e.iconMat;
-        e.sprite.renderOrder = useDetail ? e.baseOrder + 2 : e.baseOrder;
-      }
+    // Update both InstancedMeshes in a single linear pass
+    let visibleDetails = 0;
+    if (individualIconMesh) {
+      for (let i = 0; i < individualEntries.length; i++) {
+        const e = individualEntries[i];
+        const useDetail = e.stemVisible && e.detailSlot >= 0 && desiredSet.has(e);
+        tmpPos.set(e.x, e.roofY + e.pinH + 2.5, e.y);
 
-      if (useDetail) {
-        e.sprite.scale.set(e.detailW * detailScale, e.detailH * detailScale, 1);
-      } else {
-        e.sprite.scale.set(e.iconSize * iconScale, e.iconSize * iconScale, 1);
+        if (!e.stemVisible || useDetail) {
+          tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+        } else {
+          const s = e.iconSize * iconScale;
+          tmpScale.set(s, s, 1);
+          tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+        }
+        individualIconMesh.setMatrixAt(i, tmpMatrix);
+
+        if (e.detailSlot >= 0 && detailMesh) {
+          if (useDetail) {
+            tmpScale.set(e.detailW * detailScale, e.detailH * detailScale, 1);
+            tmpMatrix.compose(tmpPos, tmpQuat, tmpScale);
+            visibleDetails += 1;
+          } else {
+            tmpMatrix.compose(tmpPos, tmpQuat, zeroScale);
+          }
+          detailMesh.setMatrixAt(e.detailSlot, tmpMatrix);
+        }
       }
-      refreshObjectMatrix(e.sprite);
+      individualIconMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    if (detailMesh) {
+      detailMesh.visible = visibleDetails > 0;
+      if (activeDetailCount > 0 || detailTexDirty) {
+        detailMesh.instanceMatrix.needsUpdate = true;
+      }
     }
   };
 
@@ -1596,10 +1820,13 @@ export function buildTilePoiIconsGroup(
     group,
     updateForCameraDistance,
     dispose: () => {
-      evictAllDetailTextures();
-      individualStemMesh?.dispose();
-      midStemMesh?.dispose();
-      farStemMesh?.dispose();
+      clearAllDetailSlots();
+      for (const m of ownedMeshes) m.dispose();
+      for (const g of ownedGeos) g.dispose();
+      detailMesh?.dispose();
+      detailGeo?.dispose();
+      detailMat?.dispose();
+      detailTex?.dispose();
       if (ownsPool) {
         pool.dispose();
       }

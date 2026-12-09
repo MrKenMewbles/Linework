@@ -10,7 +10,12 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type { GraphicsSettings, LabelsDetailMode, RenderScaleOption } from '../../scene';
+import type {
+  GraphicsSettings,
+  LabelsDetailMode,
+  RenderScaleOption,
+  ShadowQuality,
+} from '../../scene';
 import {
   GRAPHICS_PRESETS,
   RENDER_SCALE_OPTIONS,
@@ -34,18 +39,18 @@ const PRESET_CARDS: Array<{
 }> = [
   {
     id: 'eco',
-    title: 'Эконом (телефоны)',
-    subtitle: '0.75× · без теней · основные подписи · без 3D-дуг',
+    title: 'Эконом (телефоны / встройка)',
+    subtitle: '1.0× · без теней · основные подписи · без 3D-дуг',
   },
   {
     id: 'balanced',
     title: 'Сбалансированный',
-    subtitle: 'до 1.5× · тени · все подписи и эффекты',
+    subtitle: 'до 1.25× · тени 1024 · все подписи и эффекты',
   },
   {
     id: 'high',
     title: 'Высокий',
-    subtitle: 'Макс DPR · тени · полная детализация',
+    subtitle: 'Макс DPR · тени 2048 · полная детализация',
   },
 ];
 
@@ -53,6 +58,12 @@ const LABELS_OPTIONS: Array<{ id: LabelsDetailMode; label: string }> = [
   { id: 'all', label: 'Все' },
   { id: 'major', label: 'Основные' },
   { id: 'hidden', label: 'Скрыть' },
+];
+
+const SHADOW_OPTIONS: Array<{ id: ShadowQuality; label: string }> = [
+  { id: 'off', label: 'Выкл' },
+  { id: 'medium', label: 'Средние (1024)' },
+  { id: 'high', label: 'Высокие (2048)' },
 ];
 
 function formatRenderScale(opt: RenderScaleOption): string {
@@ -233,15 +244,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
+            {/* Shadow quality (3-tier) */}
+            <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 font-medium text-slate-200">
+                    <Sliders className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Качество теней</span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    «Средние» (1024 PCF) оптимальны для встроенной графики; «Выкл» убирает проход теней
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {SHADOW_OPTIONS.map((opt) => {
+                  const active = settings.graphics.shadows === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateGraphics({ shadows: opt.id })}
+                      className={`py-1.5 px-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer border ${
+                        active
+                          ? 'bg-sky-500 border-sky-400 text-slate-950 font-semibold'
+                          : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Toggle switches */}
             <div className="divide-y divide-slate-800/80 rounded-xl bg-slate-900/75 border border-slate-800">
-              <ToggleRow
-                icon={<Sliders className="w-3.5 h-3.5 text-sky-400" />}
-                title="Динамические тени"
-                description="Отключение убирает второй проход рендера карты теней (сильный прирост FPS)"
-                checked={settings.graphics.shadows}
-                onChange={(shadows) => updateGraphics({ shadows })}
-              />
               <ToggleRow
                 icon={<Sparkles className="w-3.5 h-3.5 text-amber-400" />}
                 title="3D-дуги спроса и плавные эффекты"

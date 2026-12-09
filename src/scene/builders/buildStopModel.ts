@@ -261,6 +261,15 @@ export function createStopGeometryPool(materials: SceneMaterialLibrary): StopGeo
   };
 }
 
+export interface StopPairLabelContext {
+  isPaired: boolean;
+  isPrimary: boolean;
+  midCurbX: number;
+  midCurbY: number;
+  combinedWaiting: number;
+  combinedOvercrowded: boolean;
+}
+
 export interface StopModelHandle {
   group: THREE.Group;
   hitProxy: THREE.Mesh;
@@ -270,38 +279,137 @@ export interface StopModelHandle {
     isSelected: boolean,
     timeSec: number,
     camDist?: number,
-    smoothEffects?: boolean
+    smoothEffects?: boolean,
+    pair?: StopPairLabelContext | null
   ) => void;
   dispose: () => void;
 }
 
-function drawBadgeCanvas(
+const LABEL_CANVAS_W = 448;
+const LABEL_CANVAS_H = 68;
+const LABEL_BASE_WORLD_W = 41;
+const LABEL_BASE_WORLD_H = (LABEL_BASE_WORLD_W * LABEL_CANVAS_H) / LABEL_CANVAS_W;
+
+const PAIR_MERGE_ENTER_DIST = 205;
+const PAIR_MERGE_EXIT_DIST = 185;
+
+function stripReverseSuffix(name: string): string {
+  const cleaned = name.replace(/\s*\(обр\.\)\s*$/i, '').trim();
+  return cleaned.length > 0 ? cleaned : name;
+}
+
+function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let end = text.length - 1;
+  while (end > 1 && ctx.measureText(`${text.slice(0, end)}…`).width > maxWidth) {
+    end -= 1;
+  }
+  return `${text.slice(0, Math.max(1, end))}…`;
+}
+
+function drawUnifiedStopLabel(
   ctx: CanvasRenderingContext2D,
+  displayName: string,
   count: number,
   overcrowded: boolean,
   isTram: boolean
 ): void {
-  ctx.clearRect(0, 0, 128, 128);
-  if (count <= 0) return;
+  ctx.clearRect(0, 0, LABEL_CANVAS_W, LABEL_CANVAS_H);
 
+  const prefix = isTram ? 'Тр' : 'А';
+  const accentHex = isTram ? '#F59E0B' : '#38BDF8';
+  const borderCss = overcrowded
+    ? 'rgba(248, 113, 113, 0.96)'
+    : isTram
+      ? 'rgba(245, 158, 11, 0.92)'
+      : 'rgba(56, 189, 248, 0.88)';
+
+  const hasCount = count > 0;
+  const countStr = hasCount ? String(count) : '';
+
+  const padX = 10;
+  const gap = 8;
+  const prefixW = 40;
+
+  let countPillW = 0;
+  if (hasCount) {
+    ctx.font = '700 24px "JetBrains Mono", monospace';
+    const textW = ctx.measureText(countStr).width;
+    countPillW = Math.max(44, Math.ceil(textW + 18));
+  }
+
+  ctx.font = '700 22px "Inter", system-ui, sans-serif';
+  const maxCardW = LABEL_CANVAS_W - 12;
+  const fixedInnerW = padX * 2 + prefixW + gap + (hasCount ? countPillW + gap : 0);
+  const maxNameW = Math.max(80, maxCardW - fixedInnerW);
+  const fittedName = fitCanvasText(ctx, displayName, maxNameW);
+  const nameW = Math.ceil(ctx.measureText(fittedName).width);
+
+  const cardW = Math.min(maxCardW, Math.max(150, fixedInnerW + nameW + 4));
+  const cardH = 54;
+  const cardX = Math.round((LABEL_CANVAS_W - cardW) * 0.5);
+  const cardY = Math.round((LABEL_CANVAS_H - cardH) * 0.5);
+
+  // Outer card background & border
+  ctx.fillStyle = 'rgba(11, 18, 33, 0.94)';
+  ctx.strokeStyle = borderCss;
+  ctx.lineWidth = 3.2;
   ctx.beginPath();
-  ctx.arc(64, 64, 48, 0, Math.PI * 2);
-  ctx.fillStyle = overcrowded ? '#DC2626' : count >= 20 ? '#D97706' : '#0F172A';
+  ctx.roundRect(cardX, cardY, cardW, cardH, 12);
   ctx.fill();
-  ctx.lineWidth = 8;
-  ctx.strokeStyle = overcrowded ? '#FCA5A5' : isTram ? '#F59E0B' : '#38BDF8';
   ctx.stroke();
 
-  ctx.font = 'bold 54px "JetBrains Mono", monospace';
+  let cursorX = cardX + padX;
+  const centerY = LABEL_CANVAS_H * 0.5;
+
+  // 1. Left passenger count pill (when passengers are waiting)
+  if (hasCount) {
+    const pillH = 38;
+    const pillY = centerY - pillH * 0.5;
+    ctx.fillStyle = overcrowded ? '#DC2626' : count >= 20 ? '#D97706' : '#1E293B';
+    ctx.strokeStyle = overcrowded ? '#FCA5A5' : accentHex;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.roundRect(cursorX, pillY, countPillW, pillH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '700 24px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fillText(countStr, cursorX + countPillW * 0.5, centerY + 1);
+
+    cursorX += countPillW + gap;
+  }
+
+  // 2. Mode prefix pill (А / Тр)
+  const prefixH = 36;
+  const prefixY = centerY - prefixH * 0.5;
+  ctx.fillStyle = accentHex;
+  ctx.beginPath();
+  ctx.roundRect(cursorX, prefixY, prefixW, prefixH, 7);
+  ctx.fill();
+
+  ctx.font = '900 20px "Inter", system-ui, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#0B1221';
+  ctx.fillText(prefix, cursorX + prefixW * 0.5, centerY + 1);
+  cursorX += prefixW + gap;
+
+  // 3. Station name
+  ctx.font = '700 22px "Inter", system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
   ctx.fillStyle = '#F8FAFC';
-  ctx.fillText(String(count), 64, 68);
+  ctx.fillText(fittedName, cursorX, centerY + 1);
 }
 
 /**
- * Builds distinct ONE-SIDED roadside station models sharing pooled shelter geometries/materials
- * and using dirty-checked frozen world matrices (zero per-frame matrix work when idle).
+ * Builds distinct ONE-SIDED roadside station models sharing pooled shelter geometries/materials,
+ * unified single-sprite stop labels (count on left + name), zoom-adaptive paired station merging,
+ * and dirty-checked frozen world matrices (zero per-frame matrix work when idle).
  */
 export function buildStopModel(
   stop: StopHudInfo,
@@ -310,7 +418,6 @@ export function buildStopModel(
   const isTram = stop.stopKind === 'tram';
   const tpl = isTram ? pool.tram : pool.bus;
   const accentHex = isTram ? 0xf59e0b : 0x38bdf8;
-  const accentCss = isTram ? 'rgba(245, 158, 11, 0.92)' : 'rgba(56, 189, 248, 0.85)';
 
   const group = new THREE.Group();
   group.position.set(stop.curbX, 0, stop.curbY);
@@ -340,63 +447,28 @@ export function buildStopModel(
   ring.position.y = 0.58;
   group.add(ring);
 
-  // Floating passenger count badge
-  const badgeCanvas = document.createElement('canvas');
-  badgeCanvas.width = 128;
-  badgeCanvas.height = 128;
-  const badgeCtx = badgeCanvas.getContext('2d')!;
-  const badgeTex = new THREE.CanvasTexture(badgeCanvas);
-  badgeTex.colorSpace = THREE.SRGBColorSpace;
-  const badgeMat = new THREE.SpriteMaterial({ map: badgeTex, transparent: true, depthTest: false });
-  const badgeSprite = new THREE.Sprite(badgeMat);
-  badgeSprite.position.set(0, 18.0, 0);
-  badgeSprite.scale.set(11, 11, 1);
-  badgeSprite.renderOrder = 22;
-  group.add(badgeSprite);
+  // Single unified stop label sprite: [count pill] [А/Тр] [Stop Name]
+  const labelCanvas = document.createElement('canvas');
+  labelCanvas.width = LABEL_CANVAS_W;
+  labelCanvas.height = LABEL_CANVAS_H;
+  const labelCtx = labelCanvas.getContext('2d')!;
+  const labelTex = new THREE.CanvasTexture(labelCanvas);
+  labelTex.colorSpace = THREE.SRGBColorSpace;
+  labelTex.generateMipmaps = false;
+  labelTex.minFilter = THREE.LinearFilter;
+  labelTex.magFilter = THREE.LinearFilter;
 
-  // Stop name plate sprite with distinct Bus/Tram prefix pill
-  const prefix = isTram ? 'Тр' : 'А';
-  const displayStopName = stop.name.length > 21 ? `${stop.name.slice(0, 20)}…` : stop.name;
-  const nameCanvas = document.createElement('canvas');
-  nameCanvas.width = 368;
-  nameCanvas.height = 56;
-  const nameCtx = nameCanvas.getContext('2d')!;
-  nameCtx.fillStyle = 'rgba(11, 18, 33, 0.94)';
-  nameCtx.strokeStyle = accentCss;
-  nameCtx.lineWidth = 3.2;
-  nameCtx.beginPath();
-  nameCtx.roundRect(4, 4, 360, 48, 10);
-  nameCtx.fill();
-  nameCtx.stroke();
-
-  nameCtx.fillStyle = isTram ? '#F59E0B' : '#38BDF8';
-  nameCtx.beginPath();
-  nameCtx.roundRect(10, 10, 42, 36, 7);
-  nameCtx.fill();
-  nameCtx.font = '900 20px "Inter", system-ui, sans-serif';
-  nameCtx.textAlign = 'center';
-  nameCtx.textBaseline = 'middle';
-  nameCtx.fillStyle = '#0B1221';
-  nameCtx.fillText(prefix, 31, 29);
-
-  nameCtx.font = '700 21px "Inter", system-ui, sans-serif';
-  nameCtx.textAlign = 'left';
-  nameCtx.fillStyle = '#F8FAFC';
-  nameCtx.fillText(displayStopName, 62, 29);
-
-  const nameTex = new THREE.CanvasTexture(nameCanvas);
-  nameTex.colorSpace = THREE.SRGBColorSpace;
-  const nameMat = new THREE.SpriteMaterial({
-    map: nameTex,
+  const labelMat = new THREE.SpriteMaterial({
+    map: labelTex,
     transparent: true,
     depthTest: false,
     depthWrite: false,
   });
-  const nameSprite = new THREE.Sprite(nameMat);
-  nameSprite.position.set(0, 11.2, 0);
-  nameSprite.scale.set(35, 5.4, 1);
-  nameSprite.renderOrder = 21;
-  group.add(nameSprite);
+  const labelSprite = new THREE.Sprite(labelMat);
+  labelSprite.position.set(0, 12.2, 0);
+  labelSprite.scale.set(LABEL_BASE_WORLD_W, LABEL_BASE_WORLD_H, 1);
+  labelSprite.renderOrder = 22;
+  group.add(labelSprite);
 
   const hitProxy = new THREE.Mesh(pool.hitGeo, pool.hitMat);
   hitProxy.position.set(stop.curbX, 8, stop.curbY);
@@ -409,7 +481,6 @@ export function buildStopModel(
   hitProxy.matrixAutoUpdate = false;
   hitProxy.matrixWorldAutoUpdate = false;
 
-  let lastCount = -1;
   let lastOvercrowded = false;
   let lastCurbX = stop.curbX;
   let lastCurbY = stop.curbY;
@@ -419,29 +490,76 @@ export function buildStopModel(
   let lastCamDist = -999;
   let lastPulseTime = -999;
 
+  // Unified label & paired-merge dirty tracking
+  let isMergedMode = false;
+  let lastLabelVisible = true;
+  let lastLabelX = 0;
+  let lastLabelZ = 0;
+  let lastDrawnName = '';
+  let lastDrawnCount = -1;
+  let lastDrawnOvercrowded = false;
+
   const updateState = (
     nextStop: StopHudInfo,
     isHovered: boolean,
     isSelected: boolean,
     timeSec: number,
     camDist = 260,
-    smoothEffects = true
+    smoothEffects = true,
+    pair: StopPairLabelContext | null = null
   ) => {
     const overcrowded = nextStop.waitingCount >= Math.round(nextStop.capacity * 0.72);
+
+    // Hysteresis for paired-station label merging (medium/far zoom merges, close zoom splits)
+    if (pair?.isPaired) {
+      if (isMergedMode) {
+        if (camDist <= PAIR_MERGE_EXIT_DIST) isMergedMode = false;
+      } else if (camDist >= PAIR_MERGE_ENTER_DIST) {
+        isMergedMode = true;
+      }
+    } else {
+      isMergedMode = false;
+    }
+
+    const desiredVisible = !isMergedMode || (pair?.isPrimary ?? true);
+    const displayName =
+      isMergedMode && pair?.isPaired ? stripReverseSuffix(nextStop.name) : nextStop.name;
+    const displayCount =
+      isMergedMode && pair?.isPaired ? pair.combinedWaiting : nextStop.waitingCount;
+    const displayOvercrowded =
+      isMergedMode && pair?.isPaired ? pair.combinedOvercrowded : overcrowded;
+
+    const desiredLabelX =
+      isMergedMode && pair?.isPaired && pair.isPrimary ? pair.midCurbX - nextStop.curbX : 0;
+    const desiredLabelZ =
+      isMergedMode && pair?.isPaired && pair.isPrimary ? pair.midCurbY - nextStop.curbY : 0;
+
     const posChanged = nextStop.curbX !== lastCurbX || nextStop.curbY !== lastCurbY;
     const headingChanged = nextStop.headingRad !== lastHeadingRad;
-    const countChanged = nextStop.waitingCount !== lastCount || overcrowded !== lastOvercrowded;
+    const ringStateChanged = overcrowded !== lastOvercrowded;
     const focusChanged = isHovered !== lastHovered || isSelected !== lastSelected;
     const camChanged = Math.abs(camDist - lastCamDist) >= 0.4;
+    const visibleChanged = desiredVisible !== lastLabelVisible;
+    const labelContentChanged =
+      desiredVisible &&
+      (displayName !== lastDrawnName ||
+        displayCount !== lastDrawnCount ||
+        displayOvercrowded !== lastDrawnOvercrowded);
+    const labelPosChanged =
+      Math.abs(desiredLabelX - lastLabelX) > 0.05 ||
+      Math.abs(desiredLabelZ - lastLabelZ) > 0.05;
     const pulseInterval = smoothEffects ? 0.065 : 0.22;
     const pulseTick = overcrowded && timeSec - lastPulseTime >= pulseInterval;
 
     if (
       !posChanged &&
       !headingChanged &&
-      !countChanged &&
+      !ringStateChanged &&
       !focusChanged &&
       !camChanged &&
+      !visibleChanged &&
+      !labelContentChanged &&
+      !labelPosChanged &&
       !pulseTick
     ) {
       return;
@@ -465,32 +583,44 @@ export function buildStopModel(
       groupMatrixDirty = true;
     }
 
-    if (countChanged) {
-      lastCount = nextStop.waitingCount;
-      lastOvercrowded = overcrowded;
-      drawBadgeCanvas(badgeCtx, lastCount, overcrowded, isTram);
-      badgeTex.needsUpdate = true;
-      badgeSprite.visible = lastCount > 0;
+    if (visibleChanged) {
+      lastLabelVisible = desiredVisible;
+      labelSprite.visible = desiredVisible;
     }
 
-    if (camChanged) {
+    if (labelContentChanged) {
+      lastDrawnName = displayName;
+      lastDrawnCount = displayCount;
+      lastDrawnOvercrowded = displayOvercrowded;
+      drawUnifiedStopLabel(labelCtx, displayName, displayCount, displayOvercrowded, isTram);
+      labelTex.needsUpdate = true;
+    }
+
+    if (camChanged || labelPosChanged) {
       lastCamDist = camDist;
+      lastLabelX = desiredLabelX;
+      lastLabelZ = desiredLabelZ;
+
       const bodyScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 220) / 760, 1.0, 2.15);
-      const labelScale = THREE.MathUtils.clamp(camDist / 260, 0.85, 3.3);
-      const badgeScale = THREE.MathUtils.clamp(camDist / 260, 0.85, 3.6);
+      const labelScale = THREE.MathUtils.clamp(camDist / 260, 0.85, 3.35);
       const hitScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 240) / 480, 1.0, 2.6);
 
       shelterFrame.scale.setScalar(bodyScale);
-      nameSprite.position.set(0, 6.5 * bodyScale + 4.7 * labelScale, 0);
-      nameSprite.scale.set(35 * labelScale, 5.4 * labelScale, 1);
-      badgeSprite.position.set(0, 6.5 * bodyScale + 11.2 * labelScale, 0);
-      badgeSprite.scale.set(11 * badgeScale, 11 * badgeScale, 1);
-      hitProxy.scale.set(hitScale, 1, hitScale);
+      labelSprite.position.set(lastLabelX, 6.5 * bodyScale + 5.6 * labelScale, lastLabelZ);
+      labelSprite.scale.set(
+        LABEL_BASE_WORLD_W * labelScale,
+        LABEL_BASE_WORLD_H * labelScale,
+        1
+      );
+      if (camChanged) {
+        hitProxy.scale.set(hitScale, 1, hitScale);
+        hitMatrixDirty = true;
+      }
       groupMatrixDirty = true;
-      hitMatrixDirty = true;
     }
 
-    if (countChanged || focusChanged || camChanged || pulseTick) {
+    if (ringStateChanged || focusChanged || camChanged || pulseTick) {
+      lastOvercrowded = overcrowded;
       lastHovered = isHovered;
       lastSelected = isSelected;
       const ringBaseScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 220) / 520, 1.0, 2.5);
@@ -518,8 +648,7 @@ export function buildStopModel(
     if (groupMatrixDirty) {
       // Update local matrices of mutated children then refresh frozen world matrices in one pass
       shelterFrame.updateMatrix();
-      nameSprite.updateMatrix();
-      badgeSprite.updateMatrix();
+      labelSprite.updateMatrix();
       ring.updateMatrix();
       refreshFrozenSubtree(group);
     }
@@ -529,7 +658,7 @@ export function buildStopModel(
     }
   };
 
-  updateState(stop, false, false, 0, 260, true);
+  updateState(stop, false, false, 0, 260, true, null);
 
   return {
     group,
@@ -537,10 +666,8 @@ export function buildStopModel(
     updateState,
     dispose: () => {
       ringMat.dispose();
-      badgeTex.dispose();
-      badgeMat.dispose();
-      nameTex.dispose();
-      nameMat.dispose();
+      labelTex.dispose();
+      labelMat.dispose();
     },
   };
 }

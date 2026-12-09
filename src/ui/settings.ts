@@ -1,4 +1,9 @@
-import type { GraphicsSettings, LabelsDetailMode, RenderScaleOption } from '../scene';
+import type {
+  GraphicsSettings,
+  LabelsDetailMode,
+  RenderScaleOption,
+  ShadowQuality,
+} from '../scene';
 
 export type GraphicsPresetId = 'eco' | 'balanced' | 'high' | 'custom';
 
@@ -54,20 +59,20 @@ export const SETTINGS_STORAGE_KEY = 'linework_settings_v1';
 
 export const GRAPHICS_PRESETS: Record<Exclude<GraphicsPresetId, 'custom'>, GraphicsSettings> = {
   eco: {
-    renderScale: 0.75,
-    shadows: false,
+    renderScale: 1,
+    shadows: 'off',
     labelsDetail: 'major',
     desireArcsAndEffects: false,
   },
   balanced: {
-    renderScale: 1.5,
-    shadows: true,
+    renderScale: 1.25,
+    shadows: 'medium',
     labelsDetail: 'all',
     desireArcsAndEffects: true,
   },
   high: {
     renderScale: 'max',
-    shadows: true,
+    shadows: 'high',
     labelsDetail: 'all',
     desireArcsAndEffects: true,
   },
@@ -131,6 +136,12 @@ function isValidLabelsDetail(val: unknown): val is LabelsDetailMode {
   return val === 'all' || val === 'major' || val === 'hidden';
 }
 
+function parseShadowQuality(val: unknown, fallback: ShadowQuality): ShadowQuality {
+  if (val === 'off' || val === 'medium' || val === 'high') return val;
+  if (typeof val === 'boolean') return val ? 'medium' : 'off';
+  return fallback;
+}
+
 export function loadAppSettings(): AppSettings {
   const fallback = getDefaultAppSettings();
   if (typeof window === 'undefined') return fallback;
@@ -138,12 +149,12 @@ export function loadAppSettings(): AppSettings {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    const rawG = (parsed.graphics ?? {}) as Partial<GraphicsSettings>;
+    const rawG = (parsed.graphics ?? {}) as Partial<Record<keyof GraphicsSettings, unknown>>;
     const graphics: GraphicsSettings = {
       renderScale: isValidRenderScale(rawG.renderScale)
         ? rawG.renderScale
         : fallback.graphics.renderScale,
-      shadows: typeof rawG.shadows === 'boolean' ? rawG.shadows : fallback.graphics.shadows,
+      shadows: parseShadowQuality(rawG.shadows, fallback.graphics.shadows),
       labelsDetail: isValidLabelsDetail(rawG.labelsDetail)
         ? rawG.labelsDetail
         : fallback.graphics.labelsDetail,

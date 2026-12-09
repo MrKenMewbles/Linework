@@ -43,6 +43,7 @@ import {
   createStopGeometryPool,
   type StopGeometryPool,
   type StopModelHandle,
+  type StopPairLabelContext,
 } from './builders/buildStopModel';
 import {
   buildDebugPathProbeGroup,
@@ -66,6 +67,7 @@ import {
   type GraphicsSettings,
   type LabelsDetailMode,
   type ScenePerfStats,
+  type ShadowQuality,
 } from './sceneUtils';
 
 export type InteractionTool =
@@ -223,12 +225,21 @@ export class SceneManager {
   private isMobile = false;
 
   // Live graphics settings (adjustable at runtime without reload)
+  private shadowQuality: ShadowQuality = 'medium';
   private labelsDetail: LabelsDetailMode = 'all';
   private effectsEnabled = true;
   private userDesireArcsVisible = true;
   private lodDirty = true;
   private lastLodUpdateMs = 0;
   private readonly poiBudgetBuf: PoiLodFrameBudget = { remainingCreates: 0, deadlineMs: 0 };
+  private readonly stopPairCtxBuf: StopPairLabelContext = {
+    isPaired: false,
+    isPrimary: true,
+    midCurbX: 0,
+    midCurbY: 0,
+    combinedWaiting: 0,
+    combinedOvercrowded: false,
+  };
 
   // Zero-GC profiler telemetry ring buffer (10s sliding window for min FPS)
   private readonly fpsRingCap = 720;
@@ -292,9 +303,10 @@ export class SceneManager {
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     const gpuStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : '';
     const isSoftware = /SwiftShader|llvmpipe|Software/i.test(gpuStr);
-    const enableShadows = !isSoftware && !this.isMobile;
-    this.renderer.shadowMap.enabled = enableShadows;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    const defaultShadowQuality: ShadowQuality = !isSoftware && !this.isMobile ? 'medium' : 'off';
+    this.shadowQuality = defaultShadowQuality;
+    this.renderer.shadowMap.enabled = defaultShadowQuality !== 'off';
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     container.appendChild(this.renderer.domElement);
 
@@ -340,7 +352,7 @@ export class SceneManager {
     this.voidGeo.rotateX(-Math.PI / 2);
     this.voidMesh = new THREE.Mesh(this.voidGeo, this.materials.baseVoid);
     this.voidMesh.position.y = -0.14;
-    this.voidMesh.receiveShadow = enableShadows;
+    this.voidMesh.receiveShadow = false;
     this.scene.add(this.voidMesh);
 
     const hemi = new THREE.HemisphereLight(0xcbe3ff, 0x162238, 0.85);
@@ -348,9 +360,9 @@ export class SceneManager {
 
     this.sunLight = new THREE.DirectionalLight(0xfff5e4, 1.55);
     this.sunLight.position.set(420, 680, 320);
-    // Always configure shadow frustum upfront so shadows can be toggled live without reload
-    this.sunLight.castShadow = enableShadows;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    // Always configure shadow frustum upfront so shadow tiers can be toggled live without reload
+    this.sunLight.castShadow = defaultShadowQuality !== 'off';
+    this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.camera.near = 60;
     this.sunLight.shadow.camera.far = 2200;
     const d = 900;
@@ -681,10 +693,25 @@ export class SceneManager {
       this.onResize();
     }
 
-    if (this.renderer.shadowMap.enabled !== settings.shadows) {
-      this.renderer.shadowMap.enabled = settings.shadows;
-      this.sunLight.castShadow = settings.shadows;
-      this.voidMesh.receiveShadow = settings.shadows;
+    if (this.shadowQuality !== settings.shadows) {
+      this.shadowQuality = settings.shadows;
+      const enabled = settings.shadows !== 'off';
+      this.renderer.shadowMap.enabled = enabled;
+      this.sunLight.castShadow = enabled;
+      this.voidMesh.receiveShadow = false;
+
+      if (enabled) {
+        const targetMapSize = settings.shadows === 'high' ? 2048 : 1024;
+        this.renderer.shadowMap.type =
+          settings.shadows === 'high' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+        this.sunLight.shadow.mapSize.set(targetMapSize, targetMapSize);
+      }
+
+      if (this.sunLight.shadow.map) {
+        this.sunLight.shadow.map.dispose();
+        this.sunLight.shadow.map = null;
+      }
+
       const touched = new Set<THREE.Material>();
       this.scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh) {
@@ -880,6 +907,30 @@ export class SceneManager {
     refreshFrozenSubtree(this.hoverGhostGroup);
   }
 
+  private computeStopPairContext(
+    stop: GameHudSnapshot['stops'][number]
+  ): StopPairLabelContext | null {
+    if (!stop.pairedStopId) return null;
+    const twin = this.latestStops.get(stop.pairedStopId);
+    if (!twin) return null;
+
+    const selfIsReverse = /\(обр\.\)\s*$/i.test(stop.name);
+    const twinIsReverse = /\(обр\.\)\s*$/i.test(twin.name);
+    const isPrimary =
+      selfIsReverse !== twinIsReverse ? !selfIsReverse : stop.id < twin.id;
+
+    const buf = this.stopPairCtxBuf;
+    buf.isPaired = true;
+    buf.isPrimary = isPrimary;
+    buf.midCurbX = (stop.curbX + twin.curbX) * 0.5;
+    buf.midCurbY = (stop.curbY + twin.curbY) * 0.5;
+    buf.combinedWaiting = stop.waitingCount + twin.waitingCount;
+    buf.combinedOvercrowded =
+      stop.waitingCount >= Math.round(stop.capacity * 0.72) ||
+      twin.waitingCount >= Math.round(twin.capacity * 0.72);
+    return buf;
+  }
+
   private syncStops(snapshot: GameHudSnapshot): void {
     const activeIds = new Set(snapshot.stops.map((s) => s.id));
     for (const [id, handle] of this.stopModels.entries()) {
@@ -892,8 +943,13 @@ export class SceneManager {
       }
     }
 
+    // Populate latestStops first so paired stop lookups see fresh counts & positions for both twins
     for (const stop of snapshot.stops) {
       this.latestStops.set(stop.id, stop);
+    }
+
+    const camDist = this.cameraRig.getDistance();
+    for (const stop of snapshot.stops) {
       let handle = this.stopModels.get(stop.id);
       if (!handle) {
         handle = buildStopModel(stop, this.stopPool);
@@ -906,8 +962,9 @@ export class SceneManager {
         this.hoveredStopId === stop.id,
         this.selectedStopId === stop.id,
         this.elapsedSec,
-        this.cameraRig.getDistance(),
-        this.effectsEnabled
+        camDist,
+        this.effectsEnabled,
+        this.computeStopPairContext(stop)
       );
     }
   }
@@ -923,7 +980,8 @@ export class SceneManager {
         this.selectedStopId === id,
         this.elapsedSec,
         camDist,
-        this.effectsEnabled
+        this.effectsEnabled,
+        this.computeStopPairContext(stop)
       );
     }
   }

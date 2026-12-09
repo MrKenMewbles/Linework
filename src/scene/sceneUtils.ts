@@ -3,10 +3,11 @@ import type { Vec2 } from '../core/types/map';
 
 export type LabelsDetailMode = 'all' | 'major' | 'hidden';
 export type RenderScaleOption = 0.75 | 1 | 1.25 | 1.5 | 'max';
+export type ShadowQuality = 'off' | 'medium' | 'high';
 
 export interface GraphicsSettings {
   renderScale: RenderScaleOption;
-  shadows: boolean;
+  shadows: ShadowQuality;
   labelsDetail: LabelsDetailMode;
   desireArcsAndEffects: boolean;
 }
