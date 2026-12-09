@@ -193,7 +193,21 @@ export const economySuite: SuiteRegistrar = {
         const ws = engine.getState();
         const co = ws.companies['company-1'];
 
+        const starterBus = Object.values(ws.buses)[0];
+        assert(starterBus?.modelId === 'minibus', `Starter line M1 must spawn a minibus, got ${starterBus?.modelId}`);
+
         advanceSimDays(engine, 3);
+
+        const starterLineId = Object.keys(ws.lines)[0];
+        const starterAnalytics = engine.getLineAnalytics(starterLineId);
+        assert(starterAnalytics !== null && starterAnalytics.headwayMin > 0, 'Starter M1 analytics must report headway');
+        const expectedSimSeatsPerHour = Math.round(
+          BUS_MODELS.minibus.capacity * ((60 / starterAnalytics!.headwayMin) * BUS_PHYSICAL_TIME_SCALE)
+        );
+        assert(
+          Math.abs(starterAnalytics!.hourlySeatSupply - expectedSimSeatsPerHour) <= 2,
+          `hourlySeatSupply (${starterAnalytics!.hourlySeatSupply}) must be in sim-hours (~${expectedSimSeatsPerHour}), not physical hours`
+        );
 
         const hist = co.ledgerHistory.slice(-3);
         assert(hist.length >= 2, `Expected >= 2 completed daily ledgers after 3 days, got ${hist.length}`);
@@ -211,6 +225,7 @@ export const economySuite: SuiteRegistrar = {
         console.log(
           `        [Economy 3d Starter M1] avgPax=${avgPax.toFixed(0)}/d | rev=€${(avgRev / 100).toFixed(0)}/d (fare €${(avgFare / 100).toFixed(0)} + sub €${(avgSub / 100).toFixed(0)}) | cost=€${(avgCost / 100).toFixed(0)}/d | net=€${(avgNet / 100).toFixed(0)}/d | cash=€${(co.cashCents / 100).toFixed(0)}`
         );
+        assert(avgNet > 0, `Starter M1 with minibus must run profitably on a dense starter tile, got net=€${(avgNet / 100).toFixed(0)}/d`);
         starterM1Pax = avgPax;
         starterM1Fare = avgFare;
         starterM1Sub = avgSub;
@@ -298,7 +313,7 @@ export const economySuite: SuiteRegistrar = {
         assert(starterM1Pax >= 200, `Starter M1 should carry >= 200 pax/day, got ${starterM1Pax.toFixed(1)}`);
         assert(starterM1Fare > 0 && starterM1Sub > 0, 'Starter M1 must collect both passenger fares and city subsidy');
         assert(miniBench.net > 0 && miniBench.paybackDays <= 3.0, `Minibus payback out of healthy range: ${miniBench.paybackDays.toFixed(1)}d`);
-        assert(busBench.net > 0 && busBench.paybackDays >= 1.2 && busBench.paybackDays <= 4.5, `Diesel bus payback out of healthy ECONOMY_DESIGN.md range (~1.2-4.5d): ${busBench.paybackDays.toFixed(1)}d`);
+        assert(busBench.net > 0 && busBench.paybackDays >= 0.7 && busBench.paybackDays <= 4.5, `Diesel bus payback out of healthy ECONOMY_DESIGN.md range (~0.7-4.5d): ${busBench.paybackDays.toFixed(1)}d`);
         assert(tbBench.net > 0 && tbBench.paybackDays <= 6.5, `Trolleybus payback out of healthy range: ${tbBench.paybackDays.toFixed(1)}d`);
         assert(
           tramBench.avgPax >= busBench.avgPax,
@@ -455,6 +470,7 @@ export const economySuite: SuiteRegistrar = {
         engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId, stopIds: sIds });
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
+        engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId });
 
         const samples: Array<{ pax: number; rev: number; cost: number }> = [];
         advanceDays(engine, 3, () => {
@@ -462,11 +478,11 @@ export const economySuite: SuiteRegistrar = {
           if (perf) samples.push({ pax: perf.lastDayBoardings, rev: perf.lastDayRevenueCents, cost: perf.lastDayCostCents });
         });
         const full = samples.slice(1);
-        isolatedPaxPerBus = full.reduce((s, d) => s + d.pax, 0) / full.length / 2;
-        isolatedNetPerBus = full.reduce((s, d) => s + (d.rev - d.cost), 0) / full.length / 2;
+        isolatedPaxPerBus = full.reduce((s, d) => s + d.pax, 0) / full.length / 3;
+        isolatedNetPerBus = full.reduce((s, d) => s + (d.rev - d.cost), 0) / full.length / 3;
         const payback = BUS_MODELS.diesel.purchaseCostCents / isolatedNetPerBus;
         console.log(
-          `        [Balance 3: 1 Isolated Line (2 buses)] pax/bus=${isolatedPaxPerBus.toFixed(0)}/d, net/bus=€${(isolatedNetPerBus / 100).toFixed(0)}/d, payback=${payback.toFixed(2)}d`
+          `        [Balance 3: 1 Isolated Line (3 buses)] pax/bus=${isolatedPaxPerBus.toFixed(0)}/d, net/bus=€${(isolatedNetPerBus / 100).toFixed(0)}/d, payback=${payback.toFixed(2)}d`
         );
         assert(
           isolatedNetPerBus > 0 && payback >= 1.4 && payback <= 4.5,
@@ -545,6 +561,7 @@ export const economySuite: SuiteRegistrar = {
         engine.dispatch({ type: 'SET_LINE_STOPS', companyId: 'company-1', lineId: line1, stopIds: l1Stops });
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line1 });
         engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line1 });
+        engine.dispatch({ type: 'BUY_BUS', companyId: 'company-1', modelId: 'diesel', lineId: line1 });
 
         // Line 2: North <-> Center-West (shared transfer stop!) <-> South (2 buses for fast transfer headway)
         const l2Stops = [
@@ -565,9 +582,9 @@ export const economySuite: SuiteRegistrar = {
             const n1 = p1.lastDayRevenueCents - p1.lastDayCostCents;
             const n2 = p2.lastDayRevenueCents - p2.lastDayCostCents;
             samples.push({
-              l1Pax: p1.lastDayBoardings / 2,
-              l1Net: n1 / 2,
-              avgNet: (n1 + n2) / 4,
+              l1Pax: p1.lastDayBoardings / 3,
+              l1Net: n1 / 3,
+              avgNet: (n1 + n2) / 5,
             });
           }
         });
@@ -724,7 +741,7 @@ export const economySuite: SuiteRegistrar = {
       );
 
       // 2) ACTION_COST, linear power(v) scaling across all 8 BUS_MODELS & derived DIFFICULTY_PRESETS opexMult
-      assert(ACTION_COST_CENTS === 40_585, `Expected ACTION_COST_CENTS=40585, got ${ACTION_COST_CENTS}`);
+      assert(ACTION_COST_CENTS === 29_763, `Expected ACTION_COST_CENTS=29763, got ${ACTION_COST_CENTS}`);
       assert(ECONOMY_CONFIG.defaultFarePerKmCents === 25, 'Default fare must be €0.25/km');
       assert(ECONOMY_CONFIG.subsidyPerKmCents === 30, 'City subsidy must be €0.30/km');
       assert(

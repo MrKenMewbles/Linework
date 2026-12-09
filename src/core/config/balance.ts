@@ -47,7 +47,7 @@ export const TIME_CONFIG = {
 // =============================================================================
 
 const CIRCUITY = 1.28;
-const COMMERCIAL_SPEED_RATIO = 0.6;
+const COMMERCIAL_SPEED_RATIO = 0.44;
 const DEFAULT_FARE_PER_KM_CENTS = 25; // €0.25 / straight-line km
 const MIN_FARE_PER_KM_CENTS = 10; // €0.10 / km
 const MAX_FARE_PER_KM_CENTS = 80; // €0.80 / km
@@ -86,16 +86,16 @@ export function computeVehiclePower(
   );
 }
 
-const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH); // 5.152
-const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN; // 283.36
+const REF_KM_PER_REAL_MIN = kmPerRealMinAt2x(REF_BUS_MAX_SPEED_KMH); // 3.77813...
+const REF_SEAT_KM_PER_REAL_MIN = REF_BUS_CAPACITY * REF_KM_PER_REAL_MIN; // 207.7973...
 const REF_OPEX_PER_REAL_MIN_CENTS =
-  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H; // 3409.168
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * BE_LOAD_24H; // 2500.056...
 const REF_GROSS_GOOD_PER_REAL_MIN_CENTS =
-  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H; // 5844.288
+  REF_SEAT_KM_PER_REAL_MIN * YIELD_PER_DRIVEN_PAX_KM_CENTS * GOOD_LOAD_24H; // 4285.811...
 const REF_NET_PER_REAL_MIN_CENTS =
-  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_OPEX_PER_REAL_MIN_CENTS; // 2435.12
+  REF_GROSS_GOOD_PER_REAL_MIN_CENTS - REF_OPEX_PER_REAL_MIN_CENTS; // 1785.755...
 
-/** Universal unit of economic action (frozen on Normal difficulty: 40,585 cents ≈ €405.85) */
+/** Universal unit of economic action (frozen on Normal difficulty: 29,763 cents ≈ €297.63) */
 export const ACTION_COST_CENTS = Math.round(
   REF_NET_PER_REAL_MIN_CENTS / ACTIONS_PER_REAL_MIN_REF_BUS,
 );
@@ -338,10 +338,11 @@ export const DEMAND_CONFIG = {
    */
   virtualMetroTileMultiplier: 2.0,
   /**
-   * Michaelis–Menten half-saturation share for network reach: a cell that can reach 18% of the
-   * virtual metropolis generates 50% of its full transit trip potential.
+   * Michaelis–Menten half-saturation share for network reach: a cell that can reach 12% of the
+   * virtual metropolis generates 50% of its full transit trip potential (boosts early 1-tile play
+   * while preserving strict tile-2 unlock invariance via virtualMetroTileMultiplier = 2.0).
    */
-  reachHalfSaturationShare: 0.18,
+  reachHalfSaturationShare: 0.12,
   /** Extra spatial reach synergy per additional distinct transit line reachable from a cell (capped at +3 lines) */
   networkLineSynergyBonus: 0.28,
 

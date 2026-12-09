@@ -847,7 +847,7 @@ export function bootstrapStarterLine(
     state.buses[busId] = {
       id: busId,
       companyId,
-      modelId: 'diesel',
+      modelId: 'minibus',
       lineId,
       direction: 1,
       legIndex: 0,

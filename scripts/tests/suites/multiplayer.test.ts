@@ -1,10 +1,11 @@
 import {
   buildStitchedRoadGraph,
+  BUS_MODELS,
+  BUS_PHYSICAL_TIME_SCALE,
   CONTRACT_REPLENISH_COOLDOWN_SIM_SEC,
   CoreEngine,
   ECONOMY_CONFIG,
   evaluateCompanyContracts,
-  BUS_MODELS,
   type CityConfig,
   type NormalizedTileData,
 } from '../../../src/core';
@@ -449,17 +450,18 @@ export const multiplayerSuite: SuiteRegistrar = {
       evaluateCompanyContracts(ws, compA, router, finance, rng, nextId);
       assert(compA.contracts.length === 3, 'Contract slot replenishes after >= 12h cooldown');
 
-      // 3) hourlySeatSupply reflects measured headwayMin
+      // 3) hourlySeatSupply reflects measured headwayMin in simulated game hours
       const perf = compA.linePerformance[c1Line.id];
-      perf.headwayMin = 12.0; // 5 trips/hour
+      perf.headwayMin = 12.0; // 5 physical trips/h -> 5 * BUS_PHYSICAL_TIME_SCALE sim trips/h
       const lineBuses = Object.values(ws.buses).filter((b) => b.lineId === c1Line.id);
       const avgCap =
         lineBuses.reduce((s, b) => s + (BUS_MODELS[b.modelId]?.capacity ?? 0), 0) /
         Math.max(1, lineBuses.length);
+      const expectedSimSeatsPerHour = Math.round(avgCap * 5 * BUS_PHYSICAL_TIME_SCALE);
       const analytics = engine.getLineAnalytics(c1Line.id)!;
       assert(
-        analytics.headwayMin === 12 && analytics.hourlySeatSupply === Math.round(avgCap * 5),
-        `hourlySeatSupply (${analytics.hourlySeatSupply}) must match measured headwayMin=12 (${Math.round(avgCap * 5)})`
+        analytics.headwayMin === 12 && analytics.hourlySeatSupply === expectedSimSeatsPerHour,
+        `hourlySeatSupply (${analytics.hourlySeatSupply}) must match measured headwayMin=12 in sim-hours (${expectedSimSeatsPerHour})`
       );
 
       // 4) ignoreOneWay forces all stitched edges to oneWay: 'both'

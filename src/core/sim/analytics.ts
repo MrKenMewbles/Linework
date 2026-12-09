@@ -1,5 +1,6 @@
 import {
   BUS_MODELS,
+  BUS_PHYSICAL_TIME_SCALE,
   DEFAULT_FARE_CENTS,
   DEMAND_CONFIG,
   TIME_CONFIG,
@@ -351,10 +352,14 @@ export function computeLineDetailedAnalytics(
       : busCount > 0 && cycleSimSec > 10
         ? cycleSimSec / 60 / busCount
         : 0;
-  const tripsPerHour =
-    busCount > 0 && effectiveHeadwayMin > 0 ? 60 / effectiveHeadwayMin : 0;
+  // effectiveHeadwayMin is on the physical clock, while paxPerHour is measured per simulated game hour.
+  // Scale departures by BUS_PHYSICAL_TIME_SCALE so hourlySeatSupply and loadFactorPct share identical units.
+  const tripsPerSimHour =
+    busCount > 0 && effectiveHeadwayMin > 0
+      ? (60 / effectiveHeadwayMin) * BUS_PHYSICAL_TIME_SCALE
+      : 0;
   const hourlySeatSupply = Math.round(
-    busCount > 0 ? (totalCap / busCount) * tripsPerHour : 0
+    busCount > 0 ? (totalCap / busCount) * tripsPerSimHour : 0
   );
 
   const elapsedHours = getElapsedSimHoursToday(state);
