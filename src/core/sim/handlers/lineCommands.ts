@@ -13,6 +13,7 @@ import {
   normalizeHexColor,
   scaleCapexCents,
   type CompanyState,
+  type StopState,
   type TransitLineState,
 } from '../../state';
 import {
@@ -35,6 +36,74 @@ import {
   recomputeLineGeometry,
   type CommandContext,
 } from '../lineGeometry';
+
+function findSameCurbDuplicateStop(
+  stops: Record<string, StopState>,
+  expectedStopKind: StopKind,
+  proj: { curbX: number; curbY: number; headingRad: number }
+): StopState | undefined {
+  return Object.values(stops).find((s) => {
+    if (s.stopKind !== expectedStopKind) return false;
+    const curbDist = Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY);
+    if (curbDist >= 16) return false;
+    const oppositeHeading = Math.cos(s.headingRad - proj.headingRad) < -0.5;
+    if (oppositeHeading && curbDist >= 5.5) return false;
+    return true;
+  });
+}
+
+function findOppositeUnpairedStop(
+  stops: Record<string, StopState>,
+  expectedStopKind: StopKind,
+  proj: { snapX: number; snapY: number; curbX: number; curbY: number; headingRad: number }
+): StopState | undefined {
+  return Object.values(stops).find((s) => {
+    if (s.stopKind !== expectedStopKind || s.pairedStopId) return false;
+    const curbDist = Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY);
+    const centerDist = Math.hypot(s.x - proj.snapX, s.y - proj.snapY);
+    const oppositeHeading = Math.cos(s.headingRad - proj.headingRad) < -0.5;
+    return oppositeHeading && curbDist >= 5.5 && centerDist < 18;
+  });
+}
+
+function createOppositePairedStop(
+  state: CommandContext['state'],
+  nextId: CommandContext['nextId'],
+  companyId: string,
+  expectedStopKind: StopKind,
+  existing: StopState
+): string {
+  const oppHeading = Math.atan2(
+    -Math.sin(existing.headingRad),
+    -Math.cos(existing.headingRad)
+  );
+  const oppCurbX = existing.x - (existing.curbX - existing.x);
+  const oppCurbY = existing.y - (existing.curbY - existing.y);
+  const pairId = nextId('stop');
+  state.stops[pairId] = {
+    id: pairId,
+    companyId,
+    stopKind: expectedStopKind,
+    roadNodeId: existing.roadNodeId,
+    name: `${existing.name} (обр.)`,
+    x: existing.x,
+    y: existing.y,
+    curbX: oppCurbX,
+    curbY: oppCurbY,
+    headingRad: oppHeading,
+    pairedStopId: existing.id,
+    tileKey: existing.tileKey,
+    waiting: [],
+    capacity: STOP_MAX_QUEUE,
+    todayBoardings: 0,
+    todayAlightings: 0,
+    totalBoardings: 0,
+    totalAbandoned: 0,
+    lastDepartureByLine: {},
+  };
+  existing.pairedStopId = pairId;
+  return pairId;
+}
 
 function pickNextLineColor(
   state: CommandContext['state'],
@@ -147,7 +216,15 @@ export function handleBuildPlannedLine(
     revKey?: string;
   }
   const simEntries: SimDraftEntry[] = [];
-  const plannedNewCurbs: Array<{ key: string; curbX: number; curbY: number; revKey?: string }> = [];
+  const plannedNewCurbs: Array<{
+    key: string;
+    snapX: number;
+    snapY: number;
+    curbX: number;
+    curbY: number;
+    headingRad: number;
+    revKey?: string;
+  }> = [];
   const plannedNewPairForExisting = new Set<string>();
   let plannedStopCapexCents = 0;
 
@@ -204,11 +281,7 @@ export function handleBuildPlannedLine(
       };
     }
 
-    const veryCloseExisting = Object.values(state.stops).find(
-      (s) =>
-        s.stopKind === expectedStopKind &&
-        Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY) < 16
-    );
+    const veryCloseExisting = findSameCurbDuplicateStop(state.stops, expectedStopKind, proj);
     if (veryCloseExisting) {
       simEntries.push({
         fwdKey: veryCloseExisting.id,
@@ -220,9 +293,27 @@ export function handleBuildPlannedLine(
       continue;
     }
 
-    const veryClosePlanned = plannedNewCurbs.find(
-      (p) => Math.hypot(p.curbX - proj.curbX, p.curbY - proj.curbY) < 16
-    );
+    const oppositeUnpairedExisting = findOppositeUnpairedStop(state.stops, expectedStopKind, proj);
+    if (oppositeUnpairedExisting) {
+      const pairKey = `pair:${oppositeUnpairedExisting.id}`;
+      if (!plannedNewPairForExisting.has(oppositeUnpairedExisting.id)) {
+        plannedNewPairForExisting.add(oppositeUnpairedExisting.id);
+        plannedStopCapexCents += stopCost;
+      }
+      simEntries.push({
+        fwdKey: pairKey,
+        revKey: draft.bidirectional && !proj.isOneWay ? oppositeUnpairedExisting.id : undefined,
+      });
+      continue;
+    }
+
+    const veryClosePlanned = plannedNewCurbs.find((p) => {
+      const curbDist = Math.hypot(p.curbX - proj.curbX, p.curbY - proj.curbY);
+      if (curbDist >= 16) return false;
+      const oppositeHeading = Math.cos(p.headingRad - proj.headingRad) < -0.5;
+      if (oppositeHeading && curbDist >= 5.5) return false;
+      return true;
+    });
     if (veryClosePlanned) {
       simEntries.push({
         fwdKey: veryClosePlanned.key,
@@ -231,10 +322,36 @@ export function handleBuildPlannedLine(
       continue;
     }
 
+    const oppositePlanned = plannedNewCurbs.find((p) => {
+      if (p.revKey) return false;
+      const curbDist = Math.hypot(p.curbX - proj.curbX, p.curbY - proj.curbY);
+      const centerDist = Math.hypot(p.snapX - proj.snapX, p.snapY - proj.snapY);
+      const oppositeHeading = Math.cos(p.headingRad - proj.headingRad) < -0.5;
+      return oppositeHeading && curbDist >= 5.5 && centerDist < 18;
+    });
+    if (oppositePlanned) {
+      const pairKey = `pair_planned:${oppositePlanned.key}`;
+      oppositePlanned.revKey = pairKey;
+      plannedStopCapexCents += stopCost;
+      simEntries.push({
+        fwdKey: pairKey,
+        revKey: draft.bidirectional && !proj.isOneWay ? oppositePlanned.key : undefined,
+      });
+      continue;
+    }
+
     const fwdKey = `new:${di}`;
     const revKey = draft.bidirectional && !proj.isOneWay ? `new_rev:${di}` : undefined;
     plannedStopCapexCents += revKey ? stopCost * 2 : stopCost;
-    plannedNewCurbs.push({ key: fwdKey, curbX: proj.curbX, curbY: proj.curbY, revKey });
+    plannedNewCurbs.push({
+      key: fwdKey,
+      snapX: proj.snapX,
+      snapY: proj.snapY,
+      curbX: proj.curbX,
+      curbY: proj.curbY,
+      headingRad: proj.headingRad,
+      revKey,
+    });
     simEntries.push({ fwdKey, revKey });
   }
 
@@ -314,35 +431,10 @@ export function handleBuildPlannedLine(
         if (ex.pairedStopId && state.stops[ex.pairedStopId]) {
           revId = ex.pairedStopId;
         } else {
-          const oppHeading = Math.atan2(-Math.sin(ex.headingRad), -Math.cos(ex.headingRad));
-          const oppCurbX = ex.x - (ex.curbX - ex.x);
-          const oppCurbY = ex.y - (ex.curbY - ex.y);
-          const pairId = nextId('stop');
-          pendingStopCostCents += stopCost;
           modifiedPairedStops.push({ stopId: ex.id, prevPairedStopId: ex.pairedStopId });
+          const pairId = createOppositePairedStop(state, nextId, company.id, expectedStopKind, ex);
+          pendingStopCostCents += stopCost;
           createdStopIds.push(pairId);
-          state.stops[pairId] = {
-            id: pairId,
-            companyId: company.id,
-            stopKind: expectedStopKind,
-            roadNodeId: ex.roadNodeId,
-            name: `${ex.name} (обр.)`,
-            x: ex.x,
-            y: ex.y,
-            curbX: oppCurbX,
-            curbY: oppCurbY,
-            headingRad: oppHeading,
-            pairedStopId: ex.id,
-            tileKey: ex.tileKey,
-            waiting: [],
-            capacity: STOP_MAX_QUEUE,
-            todayBoardings: 0,
-            todayAlightings: 0,
-            totalBoardings: 0,
-            totalAbandoned: 0,
-            lastDepartureByLine: {},
-          };
-          ex.pairedStopId = pairId;
           revId = pairId;
         }
       }
@@ -365,15 +457,33 @@ export function handleBuildPlannedLine(
       };
     }
 
-    const veryClose = Object.values(state.stops).find(
-      (s) =>
-        s.stopKind === expectedStopKind &&
-        Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY) < 16
-    );
+    const veryClose = findSameCurbDuplicateStop(state.stops, expectedStopKind, proj);
     if (veryClose) {
       entries.push({
         fwdId: veryClose.id,
         revId: draft.bidirectional && veryClose.pairedStopId ? veryClose.pairedStopId : undefined,
+      });
+      continue;
+    }
+
+    const oppositeUnpaired = findOppositeUnpairedStop(state.stops, expectedStopKind, proj);
+    if (oppositeUnpaired) {
+      modifiedPairedStops.push({
+        stopId: oppositeUnpaired.id,
+        prevPairedStopId: oppositeUnpaired.pairedStopId,
+      });
+      const pairId = createOppositePairedStop(
+        state,
+        nextId,
+        company.id,
+        expectedStopKind,
+        oppositeUnpaired
+      );
+      pendingStopCostCents += stopCost;
+      createdStopIds.push(pairId);
+      entries.push({
+        fwdId: pairId,
+        revId: draft.bidirectional && !proj.isOneWay ? oppositeUnpaired.id : undefined,
       });
       continue;
     }
@@ -637,6 +747,7 @@ export function handleInsertStopIntoLine(
   let insertedStopId: string | null = null;
   let pendingStopCostCents = 0;
   const createdStopIds: string[] = [];
+  let modifiedPairedStop: { stopId: string; prevPairedStopId?: string } | null = null;
   let roadGraphSnapshot: typeof state.roadGraph | null = null;
 
   if (cmd.existingStopId) {
@@ -684,13 +795,34 @@ export function handleInsertStopIntoLine(
         };
       }
 
-      const veryClose = Object.values(state.stops).find(
-        (s) =>
-          s.stopKind === expectedStopKind &&
-          Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY) < 16
-      );
+      const veryClose = findSameCurbDuplicateStop(state.stops, expectedStopKind, proj);
+      const oppositeUnpaired = veryClose
+        ? undefined
+        : findOppositeUnpairedStop(state.stops, expectedStopKind, proj);
+
       if (veryClose) {
         insertedStopId = veryClose.id;
+      } else if (oppositeUnpaired) {
+        if (!preset.infiniteCash && company.cashCents < stopCost) {
+          return {
+            ok: false,
+            reason: `Недостаточно средств (нужно €${Math.round(stopCost / 100)})`,
+          };
+        }
+        modifiedPairedStop = {
+          stopId: oppositeUnpaired.id,
+          prevPairedStopId: oppositeUnpaired.pairedStopId,
+        };
+        const pairId = createOppositePairedStop(
+          state,
+          nextId,
+          company.id,
+          expectedStopKind,
+          oppositeUnpaired
+        );
+        pendingStopCostCents += stopCost;
+        createdStopIds.push(pairId);
+        insertedStopId = pairId;
       } else {
         const pairNeeded = Boolean(draft.bidirectional && !proj.isOneWay);
         const totalStopCost = stopCost * (pairNeeded ? 2 : 1);
@@ -770,6 +902,10 @@ export function handleInsertStopIntoLine(
       line.isLoop = prevIsLoop;
       for (const sid of createdStopIds) {
         delete state.stops[sid];
+      }
+      if (modifiedPairedStop) {
+        const st = state.stops[modifiedPairedStop.stopId];
+        if (st) st.pairedStopId = modifiedPairedStop.prevPairedStopId;
       }
       if (roadGraphSnapshot) {
         state.roadGraph = roadGraphSnapshot;

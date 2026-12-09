@@ -836,10 +836,18 @@ function rawTimeOfDayDemandTotal(hourFloat: number): number {
   const morningPeak = Math.exp(-Math.pow((hourFloat - 8.4) / 1.45, 2));
   const middayPlateau = Math.exp(-Math.pow((hourFloat - 13.0) / 3.0, 2));
   const eveningPeak = Math.exp(-Math.pow((hourFloat - 17.8) / 1.65, 2));
-  const nightFloor = 0.45;
+  const {
+    nightFloor,
+    morningPeakAmplitude,
+    middayPlateauAmplitude,
+    eveningPeakAmplitude,
+  } = DEMAND_CONFIG.timeOfDayCurve;
   return Math.max(
-    0.4,
-    nightFloor + morningPeak * 0.58 + middayPlateau * 0.45 + eveningPeak * 0.62
+    0.05,
+    nightFloor +
+      morningPeak * morningPeakAmplitude +
+      middayPlateau * middayPlateauAmplitude +
+      eveningPeak * eveningPeakAmplitude
   );
 }
 

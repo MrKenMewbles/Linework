@@ -754,12 +754,12 @@ export const economySuite: SuiteRegistrar = {
         `24h time-of-day demand curve mean must be 1.0 ± 0.01, got ${curveMean.toFixed(4)}`
       );
       assert(
-        nightVal >= 0.52 && nightVal <= 0.72 && curveMin >= 0.50,
-        `Smoothed night demand floor should be ~0.55-0.70x, got 03:00=${nightVal.toFixed(2)}x, min=${curveMin.toFixed(2)}x`
+        nightVal >= 0.45 && nightVal <= 0.65 && curveMin >= 0.45,
+        `Night demand floor should be ~0.48-0.62x with nightFloor=0.3, got 03:00=${nightVal.toFixed(2)}x, min=${curveMin.toFixed(2)}x`
       );
       assert(
-        curveMax >= 1.40 && curveMax <= 1.72,
-        `Smoothed peak demand should be ~1.45-1.68x, got max=${curveMax.toFixed(2)}x`
+        curveMax >= 1.50 && curveMax <= 1.90,
+        `Peak demand should be ~1.60-1.85x with nightFloor=0.3, got max=${curveMax.toFixed(2)}x`
       );
 
       // 2) ACTION_COST, unified 50 km/h ground limit, 92%/8% BE split, linear power(v) scaling & DIFFICULTY_PRESETS

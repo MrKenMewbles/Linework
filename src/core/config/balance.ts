@@ -408,6 +408,15 @@ export const DEMAND_CONFIG = {
     longDecayExponent: 1.15,
   },
 
+  /** 24-hour time-of-day demand curve shape (normalized automatically to mean 1.0) */
+  timeOfDayCurve: {
+    /** Baseline night demand floor before 24h mean normalization */
+    nightFloor: 0.3,
+    morningPeakAmplitude: 0.58,
+    middayPlateauAmplitude: 0.45,
+    eveningPeakAmplitude: 0.62,
+  },
+
   /** Transit graph Dijkstra routing parameters */
   routing: {
     transferPenaltySec: 110,

@@ -1182,5 +1182,226 @@ export const linesCommandsSuite: SuiteRegistrar = {
         );
       }
     });
+
+    // ---------------------------------------------------------------------------
+    // 55. Regression: Opposite-Curb Pairing in INSERT_STOP_INTO_LINE & BUILD_PLANNED_LINE
+    // ---------------------------------------------------------------------------
+    test('Opposite-curb placement across from unpaired stop creates & pairs reverse stop in INSERT_STOP_INTO_LINE and BUILD_PLANNED_LINE', () => {
+      const tile = makeSyntheticCityTile();
+      const engine = new CoreEngine(TEST_CITY, [tile], 'company-1', false);
+      const ws = engine.getState();
+      ws.companies['company-1'].cashCents = 5_000_000;
+
+      const makeDraft = (
+        x: number,
+        y: number,
+        label: string,
+        bidirectional: boolean,
+        tempId: string
+      ): PlannedStopDraft => {
+        const proj = projectPointToRoadGraph(ws.roadGraph, x, y, 60, false)!;
+        assert(proj !== null && proj.isValidStopSpot, `Valid stop spot for ${label}`);
+        return {
+          tempId,
+          stopKind: 'bus',
+          edgeId: proj.edgeId,
+          distAlongEdge: proj.distAlongEdge,
+          snapX: proj.snapX,
+          snapY: proj.snapY,
+          cursorX: x,
+          cursorY: y,
+          curbX: proj.curbX,
+          curbY: proj.curbY,
+          headingRad: proj.headingRad,
+          bidirectional: bidirectional && !proj.isOneWay,
+          isOneWay: proj.isOneWay,
+          oppositeCurbX: proj.oppositeCurbX,
+          oppositeCurbY: proj.oppositeCurbY,
+          oppositeHeadingRad: proj.oppositeHeadingRad,
+          label,
+        };
+      };
+
+      // 1) Build line [A, B, C, B_rev] where C is a one-sided terminal stop (no pair yet)
+      const initialBuild = engine.dispatch({
+        type: 'BUILD_PLANNED_LINE',
+        companyId: 'company-1',
+        mode: 'bus',
+        isLoop: false,
+        stops: [
+          makeDraft(-320, 4, 'Stop A', false, 'a'),
+          makeDraft(-105, 4, 'Stop B', true, 'b'),
+          makeDraft(105, 4, 'Stop C', false, 'c'),
+        ],
+      });
+      assert(initialBuild.ok && initialBuild.createdId, `Initial line failed: ${initialBuild.reason}`);
+      const lineId = initialBuild.createdId!;
+      const line = ws.lines[lineId];
+      assert(line.stopIds.length === 4, `Expected [A, B, C, B_rev], got ${line.stopIds.length} stops`);
+      const [stopAId, stopBId, stopCId, stopBRevId] = line.stopIds;
+      const stopC = ws.stops[stopCId];
+      assert(!stopC.pairedStopId, 'Terminal Stop C starts unpaired');
+
+      // 2) Extend line past C by inserting D at index 3 (between C and B_rev)
+      const draftD = makeDraft(320, 4, 'Stop D', false, 'd');
+      const insD = engine.dispatch({
+        type: 'INSERT_STOP_INTO_LINE',
+        companyId: 'company-1',
+        lineId,
+        insertIndex: 3,
+        roadDraft: draftD,
+      });
+      assert(insD.ok && insD.createdId, `Insert Stop D failed: ${insD.reason}`);
+      const stopDId = insD.createdId!;
+      assert(
+        JSON.stringify(line.stopIds) === JSON.stringify([stopAId, stopBId, stopCId, stopDId, stopBRevId]),
+        'Line stopIds should be [A, B, C, D, B_rev] after inserting D'
+      );
+
+      // 3) Click on the OPPOSITE curb across from unpaired Stop C and insert at index 4 (between D and B_rev)
+      const oppCursorX = stopC.x - (stopC.curbX - stopC.x) * 1.4;
+      const oppCursorY = stopC.y - (stopC.curbY - stopC.y) * 1.4;
+      const oppProj = projectPointToRoadGraph(ws.roadGraph, oppCursorX, oppCursorY, 56, false)!;
+      assert(oppProj !== null && oppProj.isValidStopSpot, 'Opposite curb projection is valid');
+      assert(
+        Math.cos(stopC.headingRad - oppProj.headingRad) < -0.5,
+        'Opposite curb projection must have opposite heading'
+      );
+      const curbDistToC = Math.hypot(stopC.curbX - oppProj.curbX, stopC.curbY - oppProj.curbY);
+      assert(
+        curbDistToC >= 5.5 && curbDistToC < 16,
+        `Expected opposite curb distance in [5.5, 16)m, got ${curbDistToC.toFixed(2)}m`
+      );
+
+      const insCRev = engine.dispatch({
+        type: 'INSERT_STOP_INTO_LINE',
+        companyId: 'company-1',
+        lineId,
+        insertIndex: 4,
+        roadDraft: {
+          tempId: 'c_rev',
+          stopKind: 'bus',
+          edgeId: oppProj.edgeId,
+          distAlongEdge: oppProj.distAlongEdge,
+          snapX: oppProj.snapX,
+          snapY: oppProj.snapY,
+          cursorX: oppCursorX,
+          cursorY: oppCursorY,
+          curbX: oppProj.curbX,
+          curbY: oppProj.curbY,
+          headingRad: oppProj.headingRad,
+          bidirectional: false,
+          isOneWay: oppProj.isOneWay,
+          oppositeCurbX: oppProj.oppositeCurbX,
+          oppositeCurbY: oppProj.oppositeCurbY,
+          oppositeHeadingRad: oppProj.oppositeHeadingRad,
+          label: 'Should become Stop C (обр.)',
+        },
+      });
+      assert(insCRev.ok && insCRev.createdId, `Insert C (обр.) failed: ${insCRev.reason}`);
+      const stopCRevId = insCRev.createdId!;
+      assert(stopCRevId !== stopCId, 'Opposite curb click must NOT substitute existing Stop C');
+
+      const stopCRev = ws.stops[stopCRevId];
+      assert(stopCRev !== undefined, 'New reverse stop exists in state');
+      assert(stopCRev.roadNodeId === stopC.roadNodeId, 'C (обр.) shares exact roadNodeId with C');
+      assert(
+        stopCRev.name === `${stopC.name} (обр.)`,
+        `Expected reverse stop name "${stopC.name} (обр.)", got "${stopCRev.name}"`
+      );
+      assert(
+        stopC.pairedStopId === stopCRevId && stopCRev.pairedStopId === stopCId,
+        'C and C (обр.) must be mutually linked via pairedStopId'
+      );
+      assert(
+        Math.cos(stopC.headingRad - stopCRev.headingRad) < -0.9,
+        'C (обр.) must face opposite direction from C'
+      );
+      assert(
+        JSON.stringify(line.stopIds) ===
+          JSON.stringify([stopAId, stopBId, stopCId, stopDId, stopCRevId, stopBRevId]),
+        'Line stopIds should be [A, B, C, D, C(обр.), B_rev]'
+      );
+      assert(!line.isBroken, 'Extended paired line must remain valid and unbroken');
+
+      // 4) Clicking on the SAME curb as Stop C still deduplicates and reuses Stop C (no duplicate stop)
+      const stopCountBeforeSameCurb = Object.keys(ws.stops).length;
+      const sameProj = projectPointToRoadGraph(ws.roadGraph, stopC.curbX, stopC.curbY, 56, false)!;
+      const insSameCurb = engine.dispatch({
+        type: 'INSERT_STOP_INTO_LINE',
+        companyId: 'company-1',
+        lineId,
+        insertIndex: 2,
+        roadDraft: {
+          tempId: 'c_same',
+          stopKind: 'bus',
+          edgeId: sameProj.edgeId,
+          distAlongEdge: sameProj.distAlongEdge,
+          snapX: sameProj.snapX,
+          snapY: sameProj.snapY,
+          cursorX: stopC.curbX,
+          cursorY: stopC.curbY,
+          curbX: sameProj.curbX,
+          curbY: sameProj.curbY,
+          headingRad: sameProj.headingRad,
+          bidirectional: false,
+          isOneWay: sameProj.isOneWay,
+          oppositeCurbX: sameProj.oppositeCurbX,
+          oppositeCurbY: sameProj.oppositeCurbY,
+          oppositeHeadingRad: sameProj.oppositeHeadingRad,
+          label: 'Dup C',
+        },
+      });
+      assert(insSameCurb.ok && insSameCurb.createdId === stopCId, 'Same-curb click must reuse Stop C');
+      assert(
+        Object.keys(ws.stops).length === stopCountBeforeSameCurb,
+        'Same-curb click must not create a new stop'
+      );
+
+      // 5) BUILD_PLANNED_LINE: placing a new blueprint point opposite an existing unpaired stop creates & pairs reverse stop
+      const soloProj = projectPointToRoadGraph(ws.roadGraph, -105, -206, 56, false)!;
+      const soloBuild = engine.dispatch({
+        type: 'BUILD_STOP',
+        companyId: 'company-1',
+        name: 'Северная',
+        edgeId: soloProj.edgeId,
+        distAlongEdge: soloProj.distAlongEdge,
+        snapX: soloProj.snapX,
+        snapY: soloProj.snapY,
+        cursorX: -105,
+        cursorY: -206,
+      });
+      assert(soloBuild.ok && soloBuild.createdId, `Build solo stop failed: ${soloBuild.reason}`);
+      const soloStop = ws.stops[soloBuild.createdId!];
+      assert(!soloStop.pairedStopId, 'Solo stop starts unpaired');
+
+      const soloOppX = soloStop.x - (soloStop.curbX - soloStop.x) * 1.4;
+      const soloOppY = soloStop.y - (soloStop.curbY - soloStop.y) * 1.4;
+      const soloOppDraft = makeDraft(soloOppX, soloOppY, 'Ignored Name', false, 'solo_opp');
+      const eastDraft = makeDraft(105, -214, 'Восточная', false, 'east');
+
+      const planRes = engine.dispatch({
+        type: 'BUILD_PLANNED_LINE',
+        companyId: 'company-1',
+        mode: 'bus',
+        isLoop: false,
+        stops: [eastDraft, soloOppDraft],
+      });
+      assert(planRes.ok && planRes.createdId, `BUILD_PLANNED_LINE opposite curb failed: ${planRes.reason}`);
+      assert(Boolean(soloStop.pairedStopId), 'Solo stop must now be paired after BUILD_PLANNED_LINE');
+      const soloRev = ws.stops[soloStop.pairedStopId!];
+      assert(soloRev !== undefined, 'Created reverse stop exists');
+      assert(soloRev.roadNodeId === soloStop.roadNodeId, 'Planned reverse stop shares roadNodeId');
+      assert(
+        soloRev.name === 'Северная (обр.)',
+        `Expected planned reverse stop name "Северная (обр.)", got "${soloRev.name}"`
+      );
+      assert(soloRev.pairedStopId === soloStop.id, 'Mutual pairedStopId link set by BUILD_PLANNED_LINE');
+      const plannedLine = ws.lines[planRes.createdId!];
+      assert(
+        plannedLine.stopIds.includes(soloRev.id) && !plannedLine.stopIds.includes(soloStop.id),
+        'Planned line must use newly created opposite-curb reverse stop, not old stop'
+      );
+    });
   },
 };
