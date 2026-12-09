@@ -383,7 +383,7 @@ function recomputePassengerFlows(
 
     // Network synergy: connecting a cell into a multi-line transfer network raises transit adoption
     const effectiveLineCount =
-      reachableLineIds.size + (hasTransferReach && reachableLineIds.size === 1 ? 1 : 0);
+      reachableLineIds.size + (hasTransferReach ? 1 : 0);
     const networkSynergy =
       1 + DEMAND_CONFIG.networkLineSynergyBonus * Math.min(3, Math.max(0, effectiveLineCount - 1));
     const networkReachFactor = computeNetworkReachFactor(

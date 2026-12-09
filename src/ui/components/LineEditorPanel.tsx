@@ -28,6 +28,7 @@ interface LineEditorPanelProps {
   onSetStops: (lineId: string, stopIds: string[], isLoop?: boolean) => void;
   onToggleLoop: (lineId: string) => void;
   onFocusStop: (x: number, y: number) => void;
+  onFocusLine?: () => void;
   onClose: () => void;
 }
 
@@ -40,6 +41,7 @@ export const LineEditorPanel: React.FC<LineEditorPanelProps> = ({
   onSetStops,
   onToggleLoop,
   onFocusStop,
+  onFocusLine,
   onClose,
 }) => {
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
@@ -128,6 +130,17 @@ export const LineEditorPanel: React.FC<LineEditorPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {onFocusLine && (
+            <button
+              type="button"
+              onClick={onFocusLine}
+              title="Показать всю линию на 3D-карте"
+              aria-label="Показать линию на карте"
+              className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 hover:border-sky-400/70 text-sky-300 transition-colors cursor-pointer"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onToggleLoop(line.id)}
@@ -308,6 +321,17 @@ export const LineEditorPanel: React.FC<LineEditorPanelProps> = ({
                   </button>
 
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {st && (
+                      <button
+                        type="button"
+                        onClick={() => onFocusStop(st.x, st.y)}
+                        title="Перейти к этой станции на 3D-карте"
+                        aria-label="Показать на карте"
+                        className="p-1 rounded text-sky-300 hover:text-white hover:bg-sky-500/25 cursor-pointer"
+                      >
+                        <Crosshair className="w-3 h-3" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={idx === 0}

@@ -58,6 +58,7 @@ interface BottomContextBarProps {
   onArmLineInsertAt: (index: number | null) => void;
   onOpenStopStats: (stopId: string | null) => void;
   onRemoveStop: (stopId: string) => void;
+  onFocusPoint?: (x: number, y: number, dist?: number) => void;
 }
 
 export const BottomContextBar: React.FC<BottomContextBarProps> = ({
@@ -93,6 +94,7 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   onArmLineInsertAt,
   onOpenStopStats,
   onRemoveStop,
+  onFocusPoint,
 }) => {
   const myLineIds = myLines.map((l) => l.id);
   const compLineIds = competitorLines.map((l) => l.id);
@@ -637,6 +639,17 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
               <EyeOff className="w-3.5 h-3.5 text-slate-500" />
             )}
           </button>
+          {onFocusPoint && (
+            <button
+              onClick={() => onFocusPoint(selectedStop.x, selectedStop.y, 240)}
+              title="Центрировать камеру на этой остановке"
+              aria-label="Показать остановку на карте"
+              className="flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-sky-500/25 border border-slate-700 hover:border-sky-400/70 text-sky-300 font-medium transition-colors cursor-pointer"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">На карте</span>
+            </button>
+          )}
           <button
             onClick={() => onOpenStopStats(selectedStop.id)}
             title="Подробная статистика остановки и выбор транспорта"

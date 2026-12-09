@@ -34,6 +34,7 @@ interface LineAnalyticsModalProps {
   onToggleLoadMap: (lineId: string) => void;
   onBuildBusLane?: (lineId: string) => void;
   onSelectStop: (stopId: string) => void;
+  onFocusLine?: (lineId: string) => void;
   onFocusStop?: (stopId: string) => void;
 }
 
@@ -61,6 +62,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
   onToggleLoadMap,
   onBuildBusLane,
   onSelectStop,
+  onFocusLine,
   onFocusStop,
 }) => {
   if (!open || !analytics) return null;
@@ -76,26 +78,28 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/75"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-2xl bg-[#0D1628] border border-slate-700/90 text-slate-100 shadow-2xl overflow-hidden"
+        className="w-full max-w-4xl max-h-[92dvh] sm:max-h-[88dvh] flex flex-col rounded-2xl bg-[#0D1628] border border-slate-700/90 text-slate-100 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800 bg-slate-900/80 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 sm:px-5 py-2.5 sm:py-3.5 landscape:py-2.5 border-b border-slate-800 bg-slate-900/80 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
             <span
-              className="w-9 h-9 rounded-xl flex items-center justify-center text-slate-950 font-mono font-bold text-sm shrink-0"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl flex items-center justify-center text-slate-950 font-mono font-bold text-xs sm:text-sm shrink-0"
               style={{ backgroundColor: analytics.color }}
             >
               {analytics.code}
             </span>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <ModeGlyph mode={analytics.mode} className="w-4 h-4 text-sky-300 shrink-0" />
-                <h2 className="text-base font-bold text-white truncate">{analytics.name}</h2>
+                <h2 className="text-sm sm:text-base font-bold text-white truncate">
+                  {analytics.name}
+                </h2>
                 {analytics.isLoop && (
                   <span
                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[10px] font-medium text-sky-300 shrink-0"
@@ -106,20 +110,31 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-slate-400">
+              <p className="text-[11px] sm:text-xs text-slate-400 truncate">
                 {modeMeta.name} · Тариф €{(analytics.fareCents / 100).toFixed(2)} ·{' '}
                 {analytics.busCount} ед. на линии
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+            {onFocusLine && (
+              <button
+                type="button"
+                onClick={() => onFocusLine(analytics.lineId)}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/60 text-sky-200 text-xs font-semibold transition-colors cursor-pointer"
+                title="Перейти к этой линии на 3D-карте"
+              >
+                <Crosshair className="w-3.5 h-3.5 text-sky-300" />
+                <span>На карте</span>
+              </button>
+            )}
             <button
               onClick={() => {
                 onToggleLoadMap(analytics.lineId);
                 if (!isLoadMapActive) onClose();
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
                 isLoadMapActive
                   ? 'bg-emerald-500 text-slate-950 border-emerald-400'
                   : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
@@ -127,7 +142,12 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
               title="Показать пассажиропоток (пас/ч) по каждому участку этой линии на 3D-карте"
             >
               <Activity className="w-3.5 h-3.5" />
-              {isLoadMapActive ? 'Нагрузка на карте: ВКЛ' : 'Показать на карте (пас/ч)'}
+              <span className="hidden sm:inline">
+                {isLoadMapActive ? 'Нагрузка на карте: ВКЛ' : 'Поток на карте (пас/ч)'}
+              </span>
+              <span className="sm:hidden">
+                {isLoadMapActive ? 'Поток: ВКЛ' : 'Поток (пас/ч)'}
+              </span>
             </button>
             <button
               onClick={onClose}
@@ -140,7 +160,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 landscape:p-3.5 space-y-3.5 sm:space-y-4">
           {/* Broken line conflict alert */}
           {analytics.isBroken && analytics.issues.length > 0 && (
             <div className="p-3 rounded-xl bg-rose-950/70 border border-rose-500/70 space-y-1">
@@ -179,14 +199,14 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
             </div>
           )}
 
-          {/* Top KPI Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-800">
+          {/* Top KPI Strip: 2x2 in portrait phone, 4-in-a-row in landscape phone & tablet/PC */}
+          <div className="grid grid-cols-2 landscape:grid-cols-4 sm:grid-cols-4 gap-2 sm:gap-2.5">
+            <div className="p-2.5 sm:p-3 rounded-xl bg-slate-900/85 border border-slate-800">
               <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                <Route className="w-3.5 h-3.5 text-sky-400" />
-                Длина / полный круг
+                <Route className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span className="truncate">Длина / круг</span>
               </div>
-              <div className="mt-1 font-mono tabular-nums text-base font-bold text-white">
+              <div className="mt-1 font-mono tabular-nums text-sm sm:text-base font-bold text-white">
                 {fmtDist(analytics.totalLengthMeters)}
               </div>
               <div className="text-[11px] text-slate-400 font-mono tabular-nums">
@@ -194,12 +214,12 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-800">
+            <div className="p-2.5 sm:p-3 rounded-xl bg-slate-900/85 border border-slate-800">
               <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                <Clock className="w-3.5 h-3.5 text-amber-400" />
-                Интервал / провозная
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">Интервал / места</span>
               </div>
-              <div className="mt-1 font-mono tabular-nums text-base font-bold text-white">
+              <div className="mt-1 font-mono tabular-nums text-sm sm:text-base font-bold text-white">
                 {analytics.headwayMin > 0 ? `${analytics.headwayMin.toFixed(1)} мин` : 'Нет машин'}
               </div>
               <div className="text-[11px] text-slate-400 font-mono tabular-nums">
@@ -207,33 +227,33 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-800">
+            <div className="p-2.5 sm:p-3 rounded-xl bg-slate-900/85 border border-slate-800">
               <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                <Users className="w-3.5 h-3.5 text-emerald-400" />
-                Поток линии
+                <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">Поток линии</span>
               </div>
-              <div className="mt-1 font-mono tabular-nums text-base font-bold text-sky-300">
+              <div className="mt-1 font-mono tabular-nums text-sm sm:text-base font-bold text-sky-300">
                 {analytics.totalPaxPerHour} пас/ч
               </div>
-              <div className="text-[11px] text-slate-400 font-mono tabular-nums">
-                Пик перегона: {analytics.peakLegPaxPerHour} пас/ч · {analytics.avgOccupancyPct}% салон
+              <div className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
+                Пик: {analytics.peakLegPaxPerHour} п/ч · {analytics.avgOccupancyPct}% салон
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-900/85 border border-slate-800">
+            <div className="p-2.5 sm:p-3 rounded-xl bg-slate-900/85 border border-slate-800">
               <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                <BarChart3 className="w-3.5 h-3.5 text-violet-400" />
-                Сегодня
+                <BarChart3 className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                <span className="truncate">Сегодня</span>
               </div>
               <div
-                className={`mt-1 font-mono tabular-nums text-base font-bold ${
+                className={`mt-1 font-mono tabular-nums text-sm sm:text-base font-bold ${
                   netCents >= 0 ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
                 {fmtEuroExact(netCents, true)}
               </div>
-              <div className="text-[11px] text-slate-400 font-mono tabular-nums">
-                {analytics.todayBoardings} посадок · выр. {fmtEuroExact(analytics.todayRevenueCents)}
+              <div className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
+                {analytics.todayBoardings} пос. · выр. {fmtEuroExact(analytics.todayRevenueCents)}
               </div>
             </div>
           </div>
@@ -242,7 +262,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
           {(analytics.bottleneckTip ||
             (analytics.mode !== 'tram' && analytics.busLaneCostCents > 0) ||
             analytics.hasBusLaneCoveragePct > 0) && (
-            <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-white">
                   <Gauge className="w-4 h-4 text-amber-400 shrink-0" />
@@ -260,16 +280,42 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                 {analytics.bottleneckTip && (
                   <p className="text-xs text-slate-300 leading-snug">{analytics.bottleneckTip}</p>
                 )}
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400 font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
                   {peakLeg && (
-                    <span>
-                      Пик: {peakLeg.fromStopName} → {peakLeg.toStopName} ({peakLeg.loadFactorPct}%)
+                    <span className="inline-flex flex-wrap items-center gap-1.5">
+                      <span>
+                        Пик: {peakLeg.fromStopName} → {peakLeg.toStopName} ({peakLeg.loadFactorPct}%)
+                      </span>
+                      {onFocusStop && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusStop(peakLeg.fromStopId)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-sky-500/25 border border-slate-700 hover:border-sky-400/70 text-sky-300 font-sans text-[10px] cursor-pointer"
+                          title="Показать этот перегон на карте"
+                        >
+                          <Crosshair className="w-2.5 h-2.5" />
+                          На карте
+                        </button>
+                      )}
                     </span>
                   )}
                   {trafficLeg && trafficLeg.trafficDelayMin >= 0.3 && (
-                    <span className="text-amber-300">
-                      Пробки: +{trafficLeg.trafficDelayMin.toFixed(1)} мин на {trafficLeg.fromStopName} →{' '}
-                      {trafficLeg.toStopName}
+                    <span className="inline-flex flex-wrap items-center gap-1.5 text-amber-300">
+                      <span>
+                        Пробки: +{trafficLeg.trafficDelayMin.toFixed(1)} мин на {trafficLeg.fromStopName} →{' '}
+                        {trafficLeg.toStopName}
+                      </span>
+                      {onFocusStop && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusStop(trafficLeg.fromStopId)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-200 font-sans text-[10px] cursor-pointer"
+                          title="Показать участок с пробкой на карте"
+                        >
+                          <Crosshair className="w-2.5 h-2.5" />
+                          На карте
+                        </button>
+                      )}
                     </span>
                   )}
                 </div>
@@ -291,19 +337,19 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
             </div>
           )}
 
-          {/* Main 2-column content */}
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+          {/* Main content: 1 column in portrait phone, 2 columns (3/5 + 2/5) in landscape phone & desktop */}
+          <div className="grid grid-cols-1 landscape:grid-cols-5 lg:grid-cols-5 gap-3.5 sm:gap-4">
             {/* Left 3 columns: Route legs & stops */}
-            <div className="lg:col-span-3 space-y-4">
+            <div className="landscape:col-span-3 lg:col-span-3 space-y-3.5 sm:space-y-4">
               {/* Segment-by-segment timeline */}
-              <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3.5">
-                <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3 sm:p-3.5">
+                <div className="flex items-center justify-between gap-2 mb-2.5 sm:mb-3">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <Route className="w-4 h-4 text-sky-400" />
-                    Перегоны, время в пути и нагрузка (пас/ч)
+                    <Route className="w-4 h-4 text-sky-400 shrink-0" />
+                    <span>Перегоны, время в пути и нагрузка</span>
                     <InfoTip text="Время между остановками с учётом средней скорости, светофоров и посадки. Полоса показывает загрузку перегона относительно провозной способности линии (мест/ч)." />
                   </div>
-                  <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                  <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">
                     {analytics.legs.length} уч.
                   </span>
                 </div>
@@ -313,14 +359,14 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                     Добавьте минимум 2 остановки для расчёта перегонов.
                   </div>
                 ) : (
-                  <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
+                  <div className="space-y-2 lg:max-h-[300px] lg:overflow-y-auto lg:pr-1">
                     {analytics.legs.map((leg) => (
                       <div
                         key={`${leg.direction}-${leg.legIndex}`}
                         className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800/90 space-y-1.5"
                       >
                         <div className="flex items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                             <span
                               className={`px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 ${
                                 analytics.isLoop
@@ -353,13 +399,26 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                             </button>
                           </div>
 
-                          <span
-                            className={`font-mono tabular-nums font-bold text-xs shrink-0 ${loadTextColor(
-                              leg.loadFactorPct
-                            )}`}
-                          >
-                            {leg.paxPerHour} пас/ч
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`font-mono tabular-nums font-bold text-xs ${loadTextColor(
+                                leg.loadFactorPct
+                              )}`}
+                            >
+                              {leg.paxPerHour} пас/ч
+                            </span>
+                            {onFocusStop && (
+                              <button
+                                type="button"
+                                onClick={() => onFocusStop(leg.fromStopId)}
+                                title="Показать начало перегона на 3D-карте"
+                                aria-label="Показать перегон на карте"
+                                className="p-1 rounded bg-slate-800 hover:bg-sky-500/25 border border-slate-700 hover:border-sky-400/70 text-sky-300 transition-colors cursor-pointer"
+                              >
+                                <Crosshair className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         <div className="flex items-center gap-2.5">
@@ -392,19 +451,19 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                 )}
               </div>
 
-              {/* Per-stop table */}
-              <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3.5">
-                <div className="flex items-center justify-between mb-2.5">
+              {/* Per-stop table: 2 rows per stop in portrait phone, 1 wide row in landscape phone & tablet/PC */}
+              <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3 sm:p-3.5">
+                <div className="flex items-center justify-between gap-2 mb-2.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                    <MapPin className="w-4 h-4 text-emerald-400" />
-                    Остановки маршрута (клик — статистика остановки)
+                    <MapPin className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>Остановки маршрута (клик — статистика остановки)</span>
                   </div>
-                  <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                  <span className="text-[11px] text-slate-400 font-mono tabular-nums shrink-0">
                     {analytics.stops.length} ост.
                   </span>
                 </div>
 
-                <div className="space-y-1.5 max-h-[210px] overflow-y-auto pr-1">
+                <div className="space-y-2 lg:max-h-[260px] lg:overflow-y-auto lg:pr-1">
                   {analytics.stops.map((st) => (
                     <div
                       key={`${st.orderIndex}-${st.stopId}`}
@@ -417,62 +476,104 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                           onSelectStop(st.stopId);
                         }
                       }}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800/80 border border-slate-800/90 hover:border-sky-500/60 text-xs transition-colors cursor-pointer text-left"
+                      className="w-full flex flex-col landscape:flex-row md:flex-row landscape:items-center md:items-center justify-between gap-1.5 landscape:gap-3 md:gap-3 px-2.5 py-2 rounded-lg bg-slate-950/70 hover:bg-slate-800/80 border border-slate-800/90 hover:border-sky-500/60 text-xs transition-colors cursor-pointer text-left"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-5 h-5 rounded-md bg-slate-800 text-slate-300 font-mono text-[10px] font-bold flex items-center justify-center shrink-0">
-                          {st.orderIndex + 1}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-medium text-white truncate">{st.stopName}</span>
-                            {st.isPaired && (
-                              <span
-                                className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px] shrink-0"
-                                title="Парная двусторонняя остановка"
-                              >
-                                ⇄
-                              </span>
-                            )}
+                      {/* Top row in portrait / Left block in landscape & desktop */}
+                      <div className="flex items-center justify-between landscape:justify-start md:justify-start gap-2 min-w-0 flex-1">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <span className="w-5 h-5 rounded-md bg-slate-800 text-slate-300 font-mono text-[10px] font-bold flex items-center justify-center shrink-0">
+                            {st.orderIndex + 1}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-medium text-white truncate">{st.stopName}</span>
+                              {st.isPaired && (
+                                <span
+                                  className="px-1 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px] shrink-0"
+                                  title="Парная двусторонняя остановка"
+                                >
+                                  ⇄
+                                </span>
+                              )}
+                            </div>
+                            {/* Shown inline under stop name in landscape / tablet / PC */}
+                            <div className="hidden landscape:block md:block text-[10px] text-slate-400 font-mono tabular-nums truncate mt-0.5">
+                              ~{st.estimatedResidents} жит. · ~{st.estimatedJobs} раб. · {st.poiCount} POI
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
-                            ~{st.estimatedResidents} жит. · ~{st.estimatedJobs} раб. · {st.poiCount} POI
-                          </div>
+                        </div>
+
+                        {/* In portrait mode: show pax/h & 'На карте' button on the right of Row 1 */}
+                        <div className="flex items-center gap-1.5 shrink-0 landscape:hidden md:hidden">
+                          <span className="font-mono tabular-nums text-slate-200 font-semibold text-[11px]">
+                            {st.paxPerHour} п/ч
+                          </span>
+                          {onFocusStop && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onFocusStop(st.stopId);
+                              }}
+                              title="Показать остановку на карте"
+                              aria-label="Показать на карте"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-sky-500/25 border border-slate-700 hover:border-sky-400/70 text-sky-300 font-sans text-[10px] font-medium transition-colors cursor-pointer"
+                            >
+                              <Crosshair className="w-3 h-3" />
+                              <span>На карте</span>
+                            </button>
+                          )}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2.5 font-mono tabular-nums text-[11px] shrink-0">
-                        <span className="text-slate-400" title="Ждут на остановке (из них на эту линию)">
-                          Очер:{' '}
-                          <strong className="text-sky-300">{st.waitingForLine}</strong>
-                          {st.waitingCount > st.waitingForLine ? `/${st.waitingCount}` : ''}
+                      {/* Bottom row in portrait / Right block in landscape & desktop */}
+                      <div className="flex items-center justify-between landscape:justify-end md:justify-end gap-2 pl-7 landscape:pl-0 md:pl-0 font-mono tabular-nums text-[11px] shrink-0">
+                        {/* Demographics shown on Row 2 left in portrait mode */}
+                        <span className="landscape:hidden md:hidden text-[10px] text-slate-400 truncate">
+                          ~{st.estimatedResidents} жит. · ~{st.estimatedJobs} раб. · {st.poiCount} POI
                         </span>
-                        <span className="text-emerald-400 inline-flex items-center" title="Посадок сегодня">
-                          <ArrowUpRight className="w-3 h-3" />
-                          {st.todayBoardings}
-                        </span>
-                        <span className="text-amber-300 inline-flex items-center" title="Высадок сегодня">
-                          <ArrowDownLeft className="w-3 h-3" />
-                          {st.todayAlightings}
-                        </span>
-                        <span className="text-slate-200 font-semibold w-14 text-right">
-                          {st.paxPerHour} п/ч
-                        </span>
-                        {onFocusStop && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onFocusStop(st.stopId);
-                            }}
-                            title="Показать остановку на карте"
-                            aria-label="Показать на карте"
-                            className="inline-flex items-center gap-1 px-1.5 py-1 rounded bg-slate-800 hover:bg-sky-500/25 border border-slate-700 hover:border-sky-400/70 text-sky-300 font-sans text-[10px] font-medium transition-colors cursor-pointer"
+
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <span
+                            className="text-slate-400"
+                            title="Ждут на остановке (из них на эту линию)"
                           >
-                            <Crosshair className="w-3 h-3" />
-                            <span className="hidden sm:inline">На карте</span>
-                          </button>
-                        )}
+                            Очер: <strong className="text-sky-300">{st.waitingForLine}</strong>
+                            {st.waitingCount > st.waitingForLine ? `/${st.waitingCount}` : ''}
+                          </span>
+                          <span
+                            className="text-emerald-400 inline-flex items-center"
+                            title="Посадок сегодня"
+                          >
+                            <ArrowUpRight className="w-3 h-3" />
+                            {st.todayBoardings}
+                          </span>
+                          <span
+                            className="text-amber-300 inline-flex items-center"
+                            title="Высадок сегодня"
+                          >
+                            <ArrowDownLeft className="w-3 h-3" />
+                            {st.todayAlightings}
+                          </span>
+                          <span className="hidden landscape:inline-block md:inline-block text-slate-200 font-semibold w-14 text-right">
+                            {st.paxPerHour} п/ч
+                          </span>
+                          {onFocusStop && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onFocusStop(st.stopId);
+                              }}
+                              title="Показать остановку на карте"
+                              aria-label="Показать на карте"
+                              className="hidden landscape:inline-flex md:inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-sky-500/25 border border-slate-700 hover:border-sky-400/70 text-sky-300 font-sans text-[10px] font-medium transition-colors cursor-pointer"
+                            >
+                              <Crosshair className="w-3 h-3" />
+                              <span>На карте</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -481,7 +582,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
             </div>
 
             {/* Right 2 columns: City Accessibility & Nearby Named POIs */}
-            <div className="lg:col-span-2 space-y-4">
+            <div className="landscape:col-span-2 lg:col-span-2 space-y-3.5 sm:space-y-4">
               {/* City Access Card */}
               <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3.5 space-y-3">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-white">

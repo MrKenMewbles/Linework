@@ -96,11 +96,13 @@ export default function App() {
       )}
 
       {phase === 'loading' && (
-        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center bg-[#0B1221] text-slate-100 gap-3">
-          <Loader2 className="w-8 h-8 text-sky-400 animate-spin" />
-          <p className="text-sm font-medium text-slate-200">{loadingStatus}</p>
-          <p className="text-xs text-slate-500">
-            OpenFreeMap Vector Tiles · Сшивка дорожного графа и 3D-геометрии
+        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center bg-[#0B1221] text-slate-100 gap-3 px-6 text-center">
+          <Loader2 className="w-8 h-8 text-sky-400 animate-spin shrink-0" />
+          <p className="text-sm sm:text-base font-medium text-slate-200 max-w-md leading-relaxed text-balance">
+            {loadingStatus}
+          </p>
+          <p className="text-xs text-slate-500 max-w-md leading-relaxed text-balance">
+            OpenFreeMap Vector Tiles (OpenStreetMap) · Сшивка дорожного графа и 3D-геометрии
           </p>
         </div>
       )}
@@ -157,6 +159,33 @@ export default function App() {
           selectStop(stopId);
           actions.openStopStats(stopId);
         }}
+        onFocusLine={(lineId) => {
+          const line = snapshot?.lines.find((l) => l.id === lineId);
+          actions.openLineStats(null);
+          selectLine(lineId);
+          if (line && snapshot) {
+            const stops = line.stopIds
+              .map((sid) => snapshot.stops.find((s) => s.id === sid))
+              .filter((s): s is NonNullable<typeof s> => Boolean(s));
+            if (stops.length > 0) {
+              let minX = Infinity;
+              let maxX = -Infinity;
+              let minY = Infinity;
+              let maxY = -Infinity;
+              for (const st of stops) {
+                if (st.x < minX) minX = st.x;
+                if (st.x > maxX) maxX = st.x;
+                if (st.y < minY) minY = st.y;
+                if (st.y > maxY) maxY = st.y;
+              }
+              const cx = (minX + maxX) * 0.5;
+              const cy = (minY + maxY) * 0.5;
+              const span = Math.hypot(maxX - minX, maxY - minY);
+              const dist = Math.max(280, Math.min(1350, span * 0.95));
+              actions.focusPoint(cx, cy, dist);
+            }
+          }
+        }}
         onFocusStop={(stopId) => {
           const st = snapshot?.stops.find((s) => s.id === stopId);
           actions.openLineStats(null);
@@ -178,6 +207,41 @@ export default function App() {
         onSelectStop={(stopId) => {
           selectStop(stopId);
           actions.openStopStats(stopId);
+        }}
+        onFocusStop={(stopId) => {
+          const st = snapshot?.stops.find((s) => s.id === stopId);
+          actions.openStopStats(null);
+          selectStop(stopId);
+          if (st) {
+            actions.focusPoint(st.x, st.y, 240);
+          }
+        }}
+        onFocusLine={(lineId) => {
+          const line = snapshot?.lines.find((l) => l.id === lineId);
+          actions.openStopStats(null);
+          selectLine(lineId);
+          if (line && snapshot) {
+            const stops = line.stopIds
+              .map((sid) => snapshot.stops.find((s) => s.id === sid))
+              .filter((s): s is NonNullable<typeof s> => Boolean(s));
+            if (stops.length > 0) {
+              let minX = Infinity;
+              let maxX = -Infinity;
+              let minY = Infinity;
+              let maxY = -Infinity;
+              for (const st of stops) {
+                if (st.x < minX) minX = st.x;
+                if (st.x > maxX) maxX = st.x;
+                if (st.y < minY) minY = st.y;
+                if (st.y > maxY) maxY = st.y;
+              }
+              const cx = (minX + maxX) * 0.5;
+              const cy = (minY + maxY) * 0.5;
+              const span = Math.hypot(maxX - minX, maxY - minY);
+              const dist = Math.max(280, Math.min(1350, span * 0.95));
+              actions.focusPoint(cx, cy, dist);
+            }
+          }
         }}
       />
 

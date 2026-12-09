@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   BarChart3,
   Clock,
+  Crosshair,
   Eye,
   EyeOff,
   GitCommitHorizontal,
@@ -104,6 +105,29 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   const compLineIds = competitorLines.map((l) => l.id);
   const anyMyVisible = myLines.some((l) => !hiddenLineIds.has(l.id));
   const anyCompVisible = competitorLines.some((l) => !hiddenLineIds.has(l.id));
+
+  const focusLineOnMap = (line: GameHudSnapshot['lines'][number]) => {
+    selectLine(line.id);
+    const stops = line.stopIds
+      .map((sid) => stopsById[sid])
+      .filter((s): s is StopHudInfo => Boolean(s));
+    if (stops.length === 0) return;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const st of stops) {
+      if (st.x < minX) minX = st.x;
+      if (st.x > maxX) maxX = st.x;
+      if (st.y < minY) minY = st.y;
+      if (st.y > maxY) maxY = st.y;
+    }
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const span = Math.hypot(maxX - minX, maxY - minY);
+    const dist = Math.max(280, Math.min(1350, span * 0.95));
+    onFocusPoint(cx, cy, dist);
+  };
 
   return (
     <>
@@ -261,14 +285,26 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1 shrink-0">
                   <span
-                    className={`font-mono tabular-nums font-semibold ${
+                    className={`font-mono tabular-nums font-semibold mr-0.5 ${
                       profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
                     }`}
                   >
                     {fmtEuro(profit, true)}
                   </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      focusLineOnMap(line);
+                    }}
+                    title="Перейти к этой линии на 3D-карте"
+                    aria-label="Показать линию на карте"
+                    className="p-1 rounded-lg text-sky-300 hover:text-white hover:bg-sky-500/25 transition-colors cursor-pointer"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={(e) => {
@@ -343,22 +379,36 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     </div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleLineVisibility(line.id);
-                  }}
-                  title={isHidden ? 'Показать линию на карте' : 'Скрыть линию на карте'}
-                  aria-label={isHidden ? 'Показать линию' : 'Скрыть линию'}
-                  className={`p-1 rounded-lg transition-colors cursor-pointer shrink-0 ${
-                    isHidden
-                      ? 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
-                      : 'text-slate-300 hover:text-white hover:bg-slate-700/80'
-                  }`}
-                >
-                  {isHidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      focusLineOnMap(line);
+                    }}
+                    title="Перейти к этой линии на 3D-карте"
+                    aria-label="Показать линию на карте"
+                    className="p-1 rounded-lg text-sky-300 hover:text-white hover:bg-sky-500/25 transition-colors cursor-pointer"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleLineVisibility(line.id);
+                    }}
+                    title={isHidden ? 'Показать линию на карте' : 'Скрыть линию на карте'}
+                    aria-label={isHidden ? 'Показать линию' : 'Скрыть линию'}
+                    className={`p-1 rounded-lg transition-colors cursor-pointer ${
+                      isHidden
+                        ? 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-700/80'
+                    }`}
+                  >
+                    {isHidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
               </div>
             );
           })}
@@ -376,6 +426,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
           onSetStops={onSetLineStops}
           onToggleLoop={onToggleLineLoop}
           onFocusStop={(x, y) => onFocusPoint(x, y, 260)}
+          onFocusLine={() => focusLineOnMap(editingLine)}
           onClose={onCloseLineEditor}
         />
       ) : (
@@ -399,9 +450,21 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                 <ModeGlyph mode={selectedLine.mode} className="w-4 h-4 text-sky-300 shrink-0" />
                 <span className="font-semibold text-white truncate">{selectedLine.name}</span>
               </div>
-              <span className="font-mono tabular-nums text-slate-400 shrink-0">
-                {(selectedLine.totalLengthMeters / 1000).toFixed(2)} км
-              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="font-mono tabular-nums text-slate-400">
+                  {(selectedLine.totalLengthMeters / 1000).toFixed(2)} км
+                </span>
+                <button
+                  type="button"
+                  onClick={() => focusLineOnMap(selectedLine)}
+                  title="Перейти к этой линии на 3D-карте"
+                  aria-label="Перейти к линии на карте"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/50 text-sky-200 text-[10px] font-semibold transition-colors cursor-pointer"
+                >
+                  <Crosshair className="w-3 h-3 text-sky-300" />
+                  <span>На карте</span>
+                </button>
+              </div>
             </div>
 
             {selectedLine.isBroken && selectedLine.issues.length > 0 && (
@@ -561,7 +624,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                 title="Показать пассажиропоток (пас/ч) по участкам этой линии на карте"
               >
                 <Activity className="w-3.5 h-3.5" />
-                На карте (пас/ч)
+                Поток (пас/ч)
               </button>
             </div>
 

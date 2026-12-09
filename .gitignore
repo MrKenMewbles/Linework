@@ -45,6 +45,7 @@ ui-debug.log*
 
 # AI Studio internal workspace artifacts
 .aistudio/
+public/
 
 # Logs
 logs/

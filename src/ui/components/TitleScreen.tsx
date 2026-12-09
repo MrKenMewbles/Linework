@@ -228,30 +228,30 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   return (
     <div className="fixed inset-0 z-30 flex flex-col justify-between bg-[#0B1221] text-slate-100 overflow-y-auto">
       {/* Top minimal architectural bar */}
-      <header className="flex items-center justify-between px-8 py-5 border-b border-slate-800/80 shrink-0 gap-4">
-        <div className="flex items-center gap-3">
-          <Compass className="w-6 h-6 text-sky-400 shrink-0" />
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-slate-50">
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between px-4 sm:px-8 py-3.5 sm:py-5 border-b border-slate-800/80 shrink-0 gap-3">
+        <div className="flex items-start sm:items-center gap-3 min-w-0">
+          <Compass className="w-6 h-6 text-sky-400 shrink-0 mt-0.5 sm:mt-0" />
+          <div className="min-w-0">
+            <h1 className="text-base sm:text-lg font-semibold tracking-tight text-slate-50 leading-tight">
               City Transit Manager
             </h1>
-            <p className="text-xs text-slate-400">
+            <p className="text-[11px] sm:text-xs text-slate-400 leading-snug mt-0.5">
               Реальные векторные карты OpenStreetMap · 3D-симуляция маршрутной сети
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           {hasSavedGame && (
             <button
               onClick={onContinueSave}
-              className="flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Play className="w-4 h-4" />
               Продолжить
             </button>
           )}
-          <label className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm cursor-pointer transition-colors whitespace-nowrap shrink-0">
+          <label className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs sm:text-sm cursor-pointer transition-colors whitespace-nowrap shrink-0">
             <FolderOpen className="w-4 h-4 text-slate-400" />
             Импорт JSON
             <input
@@ -266,7 +266,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           </label>
           <button
             onClick={onOpenArchitecture}
-            className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-200 text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:border-slate-500 text-slate-200 text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Layers className="w-4 h-4 text-sky-400" />
             Архитектура
@@ -275,7 +275,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       </header>
 
       {/* Main 2-column city + starting tile selector */}
-      <main className="max-w-6xl w-full mx-auto px-8 py-6 flex-1 flex flex-col justify-center gap-5">
+      <main className="max-w-6xl w-full mx-auto px-4 sm:px-8 py-4 sm:py-6 flex-1 flex flex-col justify-start lg:justify-center gap-5">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white">
@@ -600,9 +600,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         </div>
       </main>
 
-      <footer className="px-8 py-4 border-t border-slate-800/70 flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2 shrink-0">
-        <span>Управление камерой: ЛКМ — перемещение · ПКМ / Shift — поворот · Колесо — зум · WASD · Пробел — пауза · G — граф</span>
-        <span>OpenFreeMap Vector Tiles · Pure TS Core · WebSocket Multiplayer</span>
+      <footer className="px-4 sm:px-8 py-3 sm:py-4 border-t border-slate-800/70 flex flex-wrap items-center justify-between text-[11px] sm:text-xs text-slate-500 gap-2 shrink-0">
+        <span>Управление камерой: 1 палец / ЛКМ — панорама · 2 пальца / ПКМ — поворот и зум · Пробел — пауза</span>
+        <span>OpenFreeMap Vector Tiles (OSM) · Pure TS Core · WebSocket Multiplayer</span>
       </footer>
     </div>
   );

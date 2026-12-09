@@ -1587,6 +1587,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           onArmLineInsertAt={actions.armLineInsertAt}
           onOpenStopStats={actions.openStopStats}
           onRemoveStop={actions.removeStop}
+          onFocusPoint={actions.focusPoint}
         />
       </div>
 

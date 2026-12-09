@@ -169,9 +169,10 @@ export function computeNetworkReachFactor(
   virtualMetroAttraction: number,
   synergy = 1
 ): number {
-  const f = Math.max(0, (reachableAttraction * synergy) / Math.max(1, virtualMetroAttraction));
+  const f = Math.max(0, reachableAttraction / Math.max(1, virtualMetroAttraction));
   if (!Number.isFinite(f)) return 0;
-  return Math.min(1.0, f / (f + DEMAND_CONFIG.reachHalfSaturationShare));
+  const baseReach = f / (f + DEMAND_CONFIG.reachHalfSaturationShare);
+  return Math.min(1.0, baseReach * Math.max(0, synergy));
 }
 
 /**
