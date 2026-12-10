@@ -178,8 +178,11 @@ export function createSceneMaterialLibrary(
     color: 0xe2e8f0,
     emissive: 0x334155,
     emissiveIntensity: 0.3,
-    roughness: 0.22,
-    metalness: 0.92,
+    roughness: 0.55,
+    metalness: 0.45,
+    transparent: true,
+    depthWrite: false,
+    opacity: 1,
     envMap,
     envMapIntensity: 0.55,
   });

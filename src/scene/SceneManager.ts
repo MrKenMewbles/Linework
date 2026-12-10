@@ -255,6 +255,7 @@ export class SceneManager {
   private userDesireArcsVisible = true;
   private lodDirty = true;
   private lastLodUpdateMs = 0;
+  private lastDetailFadeDist = -999;
   private readonly poiBudgetBuf: PoiLodFrameBudget = { remainingCreates: 0, deadlineMs: 0 };
   private readonly stopPairCtxBuf: StopPairLabelContext = {
     isPaired: false,
@@ -349,7 +350,7 @@ export class SceneManager {
         (typeof window !== 'undefined' && window.innerWidth < 768));
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: false,
+      antialias: !this.isMobile,
       powerPreference: 'high-performance',
     });
     // Strict 1.0 DPR by default (avoids fractional OS scaling overhead like 1.40625x on Intel/Mesa)
@@ -2370,6 +2371,21 @@ export class SceneManager {
           this.labelsDetail
         );
       }
+    }
+
+    if (Math.abs(camDist - this.lastDetailFadeDist) > 2) {
+      this.lastDetailFadeDist = camDist;
+      const railOp = THREE.MathUtils.clamp((760 - camDist) / 340, 0, 1);
+      this.materials.roadTramRail.opacity = railOp;
+      this.materials.roadTramRail.visible = railOp > 0.01;
+
+      const trolleyOp = THREE.MathUtils.clamp((980 - camDist) / 360, 0, 0.94);
+      this.materials.trolleyWire.opacity = trolleyOp;
+      this.materials.trolleyWire.visible = trolleyOp > 0.01;
+
+      const tramWireOp = THREE.MathUtils.clamp((980 - camDist) / 360, 0, 0.88);
+      this.materials.tramWire.opacity = tramWireOp;
+      this.materials.tramWire.visible = tramWireOp > 0.01;
     }
 
     if (zoomBandChanged) {

@@ -64,6 +64,17 @@ export interface ProfilerTelemetrySnapshot {
 
 export const SETTINGS_STORAGE_KEY = 'linework_settings_v1';
 
+export function isLikelyMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarsePointer =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const narrowScreen = window.innerWidth < 768;
+  const uaMobile =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  return coarsePointer || narrowScreen || uaMobile;
+}
+
 export const GRAPHICS_PRESETS: Record<Exclude<GraphicsPresetId, 'custom'>, GraphicsSettings> = {
   eco: {
     renderScale: 1,
@@ -72,7 +83,7 @@ export const GRAPHICS_PRESETS: Record<Exclude<GraphicsPresetId, 'custom'>, Graph
     desireArcsAndEffects: false,
   },
   balanced: {
-    renderScale: 1,
+    renderScale: isLikelyMobileDevice() ? 1 : 1.5,
     shadows: 'medium',
     labelsDetail: 'all',
     desireArcsAndEffects: true,
@@ -86,17 +97,6 @@ export const GRAPHICS_PRESETS: Record<Exclude<GraphicsPresetId, 'custom'>, Graph
 };
 
 export const RENDER_SCALE_OPTIONS: readonly RenderScaleOption[] = [0.75, 1, 1.25, 1.5, 'max'];
-
-export function isLikelyMobileDevice(): boolean {
-  if (typeof window === 'undefined') return false;
-  const coarsePointer =
-    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
-  const narrowScreen = window.innerWidth < 768;
-  const uaMobile =
-    typeof navigator !== 'undefined' &&
-    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-  return coarsePointer || narrowScreen || uaMobile;
-}
 
 export function detectPresetFromGraphics(g: GraphicsSettings): GraphicsPresetId {
   for (const id of ['eco', 'balanced', 'high'] as const) {
@@ -159,7 +159,7 @@ export function loadAppSettings(): AppSettings {
     const rawG = (parsed.graphics ?? {}) as Partial<Record<keyof GraphicsSettings, unknown>>;
     const wasDefaultBalanced =
       parsed.graphicsPreset === 'balanced' &&
-      (rawG.renderScale === 1.25 || rawG.renderScale === 1.5);
+      (rawG.renderScale === 1 || rawG.renderScale === 1.25 || rawG.renderScale === 1.5);
     const graphics: GraphicsSettings = {
       renderScale: wasDefaultBalanced
         ? GRAPHICS_PRESETS.balanced.renderScale
