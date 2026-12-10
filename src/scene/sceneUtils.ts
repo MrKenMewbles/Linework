@@ -12,6 +12,23 @@ export interface GraphicsSettings {
   desireArcsAndEffects: boolean;
 }
 
+export interface CpuStageTiming {
+  avg: number;
+  p95: number;
+}
+
+export interface SceneCpuBreakdown {
+  cameraMs: CpuStageTiming;
+  shadowFrustumMs: CpuStageTiming;
+  lodMs: CpuStageTiming;
+  overlaysMs: CpuStageTiming;
+  stopsMs: CpuStageTiming;
+  busesMs: CpuStageTiming;
+  popupsMs: CpuStageTiming;
+  renderSubmitMs: CpuStageTiming;
+  totalCpuMs: CpuStageTiming;
+}
+
 export interface ScenePerfStats {
   fps: number;
   minFps10s: number;
@@ -19,11 +36,126 @@ export interface ScenePerfStats {
   avgFps: number;
   frameMs: number;
   renderMs: number;
+  gpuMs: number | null;
+  frameP50Ms: number;
+  frameP95Ms: number;
+  frameP99Ms: number;
+  spikesOver33ms: number;
+  cpuBreakdown: SceneCpuBreakdown;
   drawCalls: number;
   triangles: number;
   geometries: number;
   textures: number;
   pixelRatio: number;
+}
+
+export interface LayerBreakdownEntry {
+  visibleMeshes: number;
+  instancedMeshes: number;
+  sprites: number;
+  triangles: number;
+  shadowCasters: number;
+  transparentCount: number;
+}
+
+export interface ScenePerfReport {
+  timestamp: string;
+  env: {
+    gpuRenderer: string;
+    viewport: { w: number; h: number };
+    canvas: { w: number; h: number };
+    nativeDpr: number;
+    effectiveDpr: number;
+    antialias: boolean;
+    shadowQuality: ShadowQuality;
+    shadowMapSize: number;
+    shadowAutoUpdate: boolean;
+    isMobile: boolean;
+    isIntegratedGpu: boolean;
+    cameraDist: number;
+    cameraPitch: number;
+  };
+  timings: {
+    fps: number;
+    avgFps: number;
+    minFps10s: number;
+    frameMs: number;
+    frameP50Ms: number;
+    frameP95Ms: number;
+    frameP99Ms: number;
+    spikesOver33ms: number;
+    gpuMs: number | null;
+    totalCpuMs: number;
+    totalCpuP95Ms: number;
+    cameraMs: CpuStageTiming;
+    shadowFrustumMs: CpuStageTiming;
+    lodMs: CpuStageTiming;
+    overlaysMs: CpuStageTiming;
+    stopsMs: CpuStageTiming;
+    busesMs: CpuStageTiming;
+    popupsMs: CpuStageTiming;
+    renderSubmitMs: CpuStageTiming;
+  };
+  rendererInfo: {
+    drawCalls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+    jsHeapMb: number | null;
+  };
+  layerBreakdown: {
+    tilesRoot: LayerBreakdownEntry;
+    stopsRoot: LayerBreakdownEntry;
+    busesRoot: LayerBreakdownEntry;
+    lineLayer: LayerBreakdownEntry;
+    overlaysLayer: LayerBreakdownEntry;
+    popupLayer: LayerBreakdownEntry;
+    voidMesh: LayerBreakdownEntry;
+  };
+}
+
+export interface BenchmarkStageResult {
+  stage: string;
+  avgFps: number;
+  p95FrameMs: number;
+  totalCpuMs: number;
+  gpuMs: number | null;
+  drawCalls: number;
+  triangles: number;
+}
+
+export interface AutoBenchmarkResult {
+  report: ScenePerfReport;
+  benchmark: BenchmarkStageResult[];
+}
+
+export function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+export function computeWindowAvg(buf: Float32Array, count: number): number {
+  if (count <= 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    sum += buf[i];
+  }
+  return sum / count;
+}
+
+export function computeWindowPercentile(
+  buf: Float32Array,
+  scratch: Float32Array,
+  count: number,
+  percentile: number
+): number {
+  if (count <= 0) return 0;
+  for (let i = 0; i < count; i++) {
+    scratch[i] = buf[i];
+  }
+  const view = scratch.subarray(0, count);
+  view.sort();
+  const idx = Math.min(count - 1, Math.max(0, Math.ceil((percentile / 100) * count) - 1));
+  return view[idx];
 }
 
 /**

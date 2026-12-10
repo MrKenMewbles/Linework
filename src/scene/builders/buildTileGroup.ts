@@ -80,6 +80,7 @@ export function buildTileGroup(
       poiBudget?: PoiLodFrameBudget,
       labelsDetail: LabelsDetailMode = 'all'
     ) => {
+      roads.setDetailVisible(cameraDistance <= 850);
       streetLabels.updateForCameraDistance(cameraDistance, cameraYaw, labelsDetail);
       poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ, poiBudget, labelsDetail);
     },

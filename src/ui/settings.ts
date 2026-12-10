@@ -2,6 +2,7 @@ import type {
   GraphicsSettings,
   LabelsDetailMode,
   RenderScaleOption,
+  SceneCpuBreakdown,
   ShadowQuality,
 } from '../scene';
 
@@ -38,6 +39,12 @@ export interface ProfilerTelemetrySnapshot {
   avgFps: number;
   frameMs: number;
   renderMs: number;
+  gpuMs: number | null;
+  frameP50Ms: number;
+  frameP95Ms: number;
+  frameP99Ms: number;
+  spikesOver33ms: number;
+  cpuBreakdown: SceneCpuBreakdown;
   simTickMs: number;
   drawCalls: number;
   triangles: number;

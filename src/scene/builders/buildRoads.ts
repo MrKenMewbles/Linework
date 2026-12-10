@@ -396,10 +396,13 @@ export function buildTileRoadsGroup(
   tile: NormalizedTileData,
   materials: SceneMaterialLibrary,
   ignoreOneWay = false
-): { group: THREE.Group; dispose: () => void } {
+): { group: THREE.Group; setDetailVisible: (visible: boolean) => void; dispose: () => void } {
   const group = new THREE.Group();
   group.name = `roads_${tile.tileKey}`;
   const disposables: THREE.BufferGeometry[] = [];
+  let tramSleeperMesh: THREE.Mesh | null = null;
+  let oneWayArrowMesh: THREE.Mesh | null = null;
+  let detailVisible = true;
 
   const footpathGeos: THREE.BufferGeometry[] = [];
   const casingGeos: THREE.BufferGeometry[] = [];
@@ -588,6 +591,7 @@ export function buildTileRoadsGroup(
     if (merged) {
       const mesh = new THREE.Mesh(merged, materials.roadTramSleeper);
       mesh.renderOrder = 3;
+      tramSleeperMesh = mesh;
       group.add(mesh);
       disposables.push(merged);
     }
@@ -611,6 +615,7 @@ export function buildTileRoadsGroup(
     const arrowMesh = new THREE.Mesh(arrowGeo, materials.roadOneWayArrow);
     // Render arrows cleanly ON TOP of translucent transit ribbons so one-way direction is always legible!
     arrowMesh.renderOrder = 15;
+    oneWayArrowMesh = arrowMesh;
     group.add(arrowMesh);
     disposables.push(arrowGeo);
   }
@@ -619,6 +624,12 @@ export function buildTileRoadsGroup(
 
   return {
     group,
+    setDetailVisible: (visible: boolean) => {
+      if (detailVisible === visible) return;
+      detailVisible = visible;
+      if (tramSleeperMesh) tramSleeperMesh.visible = visible;
+      if (oneWayArrowMesh) oneWayArrowMesh.visible = visible;
+    },
     dispose: () => {
       for (const g of disposables) g.dispose();
     },

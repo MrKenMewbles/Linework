@@ -132,6 +132,9 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     roughness: 0.94,
     metalness: 0.02,
     envMapIntensity: 0,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -2,
   });
 
   const roadSurfaceVertexColor = new THREE.MeshStandardMaterial({
@@ -139,6 +142,9 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     roughness: 0.84,
     metalness: 0.05,
     envMapIntensity: 0,
+    polygonOffset: true,
+    polygonOffsetFactor: -1.5,
+    polygonOffsetUnits: -3,
   });
 
   const roadFootpath = new THREE.MeshStandardMaterial({
@@ -146,6 +152,9 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     roughness: 0.96,
     metalness: 0.0,
     envMapIntensity: 0,
+    polygonOffset: true,
+    polygonOffsetFactor: -0.5,
+    polygonOffsetUnits: -1,
   });
 
   // High-contrast ice-white directional arrow that stays crisp even through translucent transit ribbons
@@ -161,6 +170,9 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     roughness: 0.78,
     metalness: 0.08,
     envMapIntensity: 0,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -4,
   });
 
   const roadTunnelDashed = new THREE.MeshBasicMaterial({

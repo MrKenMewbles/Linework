@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   CornerDownLeft,
+  Gauge,
   GitFork,
   GripHorizontal,
   Move,
@@ -26,10 +29,38 @@ interface DevToolsProfilerProps {
   onChangeFpsBadgePos: (pos: ScreenPosition | null) => void;
   onCloseDevTools: () => void;
   getTelemetry: () => ProfilerTelemetrySnapshot | null;
+  onCollectPerfReport: () => unknown | null;
+  onRunBenchmark: (
+    onStage?: (stage: string, index: number, total: number) => void
+  ) => Promise<unknown | null>;
   onResetMinMax: () => void;
   debugGraphVisible: boolean;
   onToggleDebugGraph: () => void;
   onRebuildOverlay: () => void;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.className = 'fixed -left-[9999px] top-0 opacity-0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function fpsToneClass(fps: number): string {
@@ -56,6 +87,8 @@ export const DevToolsProfiler: React.FC<DevToolsProfilerProps> = ({
   onChangeFpsBadgePos,
   onCloseDevTools,
   getTelemetry,
+  onCollectPerfReport,
+  onRunBenchmark,
   onResetMinMax,
   debugGraphVisible,
   onToggleDebugGraph,
@@ -63,6 +96,10 @@ export const DevToolsProfiler: React.FC<DevToolsProfilerProps> = ({
 }) => {
   const [telemetry, setTelemetry] = useState<ProfilerTelemetrySnapshot | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [cpuBreakdownOpen, setCpuBreakdownOpen] = useState(false);
+  const [benchStageLabel, setBenchStageLabel] = useState<string | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   // Floating DevTools window position (null = default top-right below HUD)
   const [windowPos, setWindowPos] = useState<ScreenPosition | null>(null);
@@ -127,7 +164,55 @@ export const DevToolsProfiler: React.FC<DevToolsProfilerProps> = ({
     return () => window.removeEventListener('resize', onResize);
   }, [open, fpsBadgeEnabled, windowPos, liveBadgePos, onChangeFpsBadgePos]);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   if (!open && !fpsBadgeEnabled) return null;
+
+  const triggerCopiedNotice = () => {
+    setCopiedNotice(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedNotice(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
+
+  const handleExportReport = async () => {
+    const payload = onCollectPerfReport();
+    if (!payload) return;
+    const json = JSON.stringify(payload);
+    console.log('[Linework Perf]', json);
+    await copyTextToClipboard(json);
+    triggerCopiedNotice();
+  };
+
+  const handleRunBenchmark = async () => {
+    if (benchStageLabel !== null) return;
+    setBenchStageLabel('Тест 1/6: baseline...');
+    try {
+      const payload = await onRunBenchmark((stage, index, total) => {
+        setBenchStageLabel(`Тест ${index + 1}/${total}: ${stage}...`);
+      });
+      if (payload) {
+        const json = JSON.stringify(payload);
+        console.log('[Linework Perf]', json);
+        await copyTextToClipboard(json);
+        triggerCopiedNotice();
+      }
+    } catch {
+      // Ignore concurrent or aborted benchmark errors
+    } finally {
+      setBenchStageLabel(null);
+    }
+  };
 
   const toggleMetric = (key: keyof FpsMetricFlags) => {
     const next: FpsMetricFlags = { ...fpsMetrics, [key]: !fpsMetrics[key] };
@@ -455,20 +540,116 @@ export const DevToolsProfiler: React.FC<DevToolsProfilerProps> = ({
                 </div>
               </div>
 
-              {/* CPU Timings */}
-              <div className="grid grid-cols-3 gap-1.5">
+              {/* CPU & GPU Timings */}
+              <div className="grid grid-cols-4 gap-1">
                 <MetricTile
                   label="Sim"
-                  value={telemetry ? `${telemetry.simTickMs.toFixed(2)} ms` : '--'}
+                  value={telemetry ? `${telemetry.simTickMs.toFixed(1)} ms` : '--'}
                 />
                 <MetricTile
                   label="Render"
-                  value={telemetry ? `${telemetry.renderMs.toFixed(2)} ms` : '--'}
+                  value={telemetry ? `${telemetry.renderMs.toFixed(1)} ms` : '--'}
+                />
+                <MetricTile
+                  label="GPU"
+                  value={
+                    telemetry
+                      ? telemetry.gpuMs !== null
+                        ? `${telemetry.gpuMs.toFixed(1)} ms`
+                        : 'н/д'
+                      : '--'
+                  }
                 />
                 <MetricTile
                   label="Frame"
                   value={telemetry ? `${telemetry.frameMs.toFixed(1)} ms` : '--'}
                 />
+              </div>
+
+              {/* Collapsible CPU stage breakdown */}
+              <div className="rounded-lg bg-slate-900/80 border border-slate-800/90 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setCpuBreakdownOpen((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 text-[10px] text-slate-300 hover:bg-slate-800/60 transition-colors cursor-pointer"
+                >
+                  <span className="uppercase tracking-wider text-slate-400 font-semibold">
+                    CPU этапы (ms)
+                  </span>
+                  <span className="flex items-center gap-1.5 font-mono tabular-nums text-slate-300">
+                    <span>
+                      P95 {telemetry ? `${telemetry.frameP95Ms.toFixed(1)}ms` : '--'}
+                    </span>
+                    {cpuBreakdownOpen ? (
+                      <ChevronUp className="w-3 h-3 text-slate-400" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3 text-slate-400" />
+                    )}
+                  </span>
+                </button>
+                {cpuBreakdownOpen && (
+                  <div className="px-2 pb-2 pt-1 border-t border-slate-800/80 grid grid-cols-2 gap-x-3 gap-y-1 font-mono tabular-nums text-[10px]">
+                    <StatRow
+                      label="LOD"
+                      value={
+                        telemetry
+                          ? `${telemetry.cpuBreakdown.lodMs.avg.toFixed(2)}`
+                          : '--'
+                      }
+                    />
+                    <StatRow
+                      label="Stops"
+                      value={
+                        telemetry
+                          ? `${telemetry.cpuBreakdown.stopsMs.avg.toFixed(2)}`
+                          : '--'
+                      }
+                    />
+                    <StatRow
+                      label="Buses"
+                      value={
+                        telemetry
+                          ? `${telemetry.cpuBreakdown.busesMs.avg.toFixed(2)}`
+                          : '--'
+                      }
+                    />
+                    <StatRow
+                      label="RenderCPU"
+                      value={
+                        telemetry
+                          ? `${telemetry.cpuBreakdown.renderSubmitMs.avg.toFixed(2)}`
+                          : '--'
+                      }
+                    />
+                    <StatRow
+                      label="P95 frame"
+                      value={telemetry ? `${telemetry.frameP95Ms.toFixed(1)} ms` : '--'}
+                    />
+                    <StatRow
+                      label="Spikes >33ms"
+                      value={telemetry ? String(telemetry.spikesOver33ms) : '--'}
+                    />
+                    <StatRow
+                      label="Overlays"
+                      value={
+                        telemetry
+                          ? `${telemetry.cpuBreakdown.overlaysMs.avg.toFixed(2)}`
+                          : '--'
+                      }
+                    />
+                    <StatRow
+                      label="Shadow/Cam"
+                      value={
+                        telemetry
+                          ? `${(
+                              telemetry.cpuBreakdown.shadowFrustumMs.avg +
+                              telemetry.cpuBreakdown.cameraMs.avg
+                            ).toFixed(2)}`
+                          : '--'
+                      }
+                    />
+                  </div>
+                )}
               </div>
 
               {/* GPU & Memory */}
@@ -574,6 +755,46 @@ export const DevToolsProfiler: React.FC<DevToolsProfilerProps> = ({
                   <span className="truncate">Оверлей</span>
                 </button>
               </div>
+
+              {/* Benchmark & JSON export */}
+              <div className="space-y-1.5 pt-0.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={benchStageLabel !== null}
+                    onClick={() => void handleRunBenchmark()}
+                    className={`flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-medium transition-colors cursor-pointer border ${
+                      benchStageLabel !== null
+                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 cursor-wait'
+                        : 'bg-slate-800 hover:bg-slate-700 border-slate-700/80 text-slate-100'
+                    }`}
+                    title="Запустить 6-секундный A/B авто-бенчмарк и скопировать JSON"
+                  >
+                    <Gauge className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span className="truncate">Бенчмарк (6с)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExportReport()}
+                    className="flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-100 text-[10px] font-medium transition-colors cursor-pointer"
+                    title="Снять мгновенный Performance JSON и скопировать в буфер"
+                  >
+                    {copiedNotice ? (
+                      <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+                    ) : (
+                      <Copy className="w-3 h-3 text-sky-400 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {copiedNotice ? 'Скопировано ✓' : 'Отчёт JSON'}
+                    </span>
+                  </button>
+                </div>
+                {benchStageLabel && (
+                  <div className="px-2 py-1 rounded bg-sky-950/60 border border-sky-500/40 text-[10px] font-mono text-sky-200 truncate">
+                    {benchStageLabel}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -583,9 +804,11 @@ export const DevToolsProfiler: React.FC<DevToolsProfilerProps> = ({
 };
 
 const MetricTile: React.FC<{ label: string; value: string }> = ({ label, value }) => (
-  <div className="px-2 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800/90 text-center">
+  <div className="px-1.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800/90 text-center">
     <div className="text-[10px] text-slate-500">{label}</div>
-    <div className="font-mono tabular-nums font-semibold text-slate-100 mt-0.5">{value}</div>
+    <div className="text-[10px] font-mono tabular-nums font-semibold text-slate-100 mt-0.5 truncate">
+      {value}
+    </div>
   </div>
 );
 

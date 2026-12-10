@@ -58,6 +58,8 @@ export default function App() {
     updateSettings,
     resetSettings,
     getProfilerTelemetry,
+    collectPerfReportJson,
+    runAutoBenchmark,
     resetProfilerMinMax,
     forceRebuildOverlay,
     toasts,
@@ -171,6 +173,8 @@ export default function App() {
             updateSettings((prev) => ({ ...prev, devToolsOpen: false }))
           }
           getTelemetry={getProfilerTelemetry}
+          onCollectPerfReport={collectPerfReportJson}
+          onRunBenchmark={runAutoBenchmark}
           onResetMinMax={resetProfilerMinMax}
           debugGraphVisible={debugGraphVisible}
           onToggleDebugGraph={toggleDebugGraph}

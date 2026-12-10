@@ -418,7 +418,7 @@ export function buildTileStreetLabelsGroup(
       uvRectAttr.setXYZW(i, u0, vBot, uW, vTop - vBot);
       opacityAttr.setX(i, 0.94);
 
-      tmpPos.set(anchor.x, 0.28, anchor.y);
+      tmpPos.set(anchor.x, 0.22, anchor.y);
       tmpEuler.set(0, -anchor.angleRad, 0);
       tmpQuat.setFromEuler(tmpEuler);
       tmpScale.set(baseWidth, 1, baseHeight);
@@ -512,7 +512,7 @@ export function buildTileStreetLabelsGroup(
 
       if (scaleChanged || nextFlipped !== item.isFlipped) {
         item.isFlipped = nextFlipped;
-        tmpPos.set(item.x, 0.28, item.z);
+        tmpPos.set(item.x, 0.22, item.z);
         tmpEuler.set(0, item.isFlipped ? -item.baseAngleRad + Math.PI : -item.baseAngleRad, 0);
         tmpQuat.setFromEuler(tmpEuler);
         tmpScale.set(item.baseWidth * zoomScale, 1, item.baseHeight * zoomScale);

@@ -974,21 +974,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     }));
   }, [updateSettings]);
 
-  const getProfilerTelemetry = useCallback((): ProfilerTelemetrySnapshot | null => {
-    const scene = sceneRef.current;
-    const transport = transportRef.current;
-    if (!scene || !transport) return null;
-    const perf = scene.getPerformanceStats();
+  const getWorldPerfSummary = useCallback((transport: IGameTransport) => {
     const ws = transport.getWorldState();
-    const perfWithMem = performance as Performance & {
-      memory?: { usedJSHeapSize?: number };
-    };
-    const usedHeap = perfWithMem.memory?.usedJSHeapSize;
-    const jsHeapMb =
-      typeof usedHeap === 'number' && Number.isFinite(usedHeap)
-        ? usedHeap / (1024 * 1024)
-        : null;
-
     let waitingPassengers = 0;
     for (const stop of Object.values(ws.stops)) {
       waitingPassengers += stop.waiting.length;
@@ -998,21 +985,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     for (const bus of busesList) {
       inTransitPassengers += bus.passengers.length;
     }
-
     return {
-      fps: perf.fps,
-      minFps10s: perf.minFps10s,
-      maxFps: perf.maxFps,
-      avgFps: perf.avgFps,
-      frameMs: perf.frameMs,
-      renderMs: perf.renderMs,
-      simTickMs: transport.getLastSimTickMs(),
-      drawCalls: perf.drawCalls,
-      triangles: perf.triangles,
-      geometries: perf.geometries,
-      textures: perf.textures,
-      pixelRatio: perf.pixelRatio,
-      jsHeapMb,
       tilesCount: Object.keys(ws.tiles).length,
       roadNodesCount: Object.keys(ws.roadGraph.nodes).length,
       roadEdgesCount: Object.keys(ws.roadGraph.edges).length,
@@ -1021,8 +994,79 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       vehiclesCount: busesList.length,
       waitingPassengers,
       inTransitPassengers,
+      simTickMs: Math.round(transport.getLastSimTickMs() * 100) / 100,
     };
   }, []);
+
+  const getProfilerTelemetry = useCallback((): ProfilerTelemetrySnapshot | null => {
+    const scene = sceneRef.current;
+    const transport = transportRef.current;
+    if (!scene || !transport) return null;
+    const perf = scene.getPerformanceStats();
+    const world = getWorldPerfSummary(transport);
+    const perfWithMem = performance as Performance & {
+      memory?: { usedJSHeapSize?: number };
+    };
+    const usedHeap = perfWithMem.memory?.usedJSHeapSize;
+    const jsHeapMb =
+      typeof usedHeap === 'number' && Number.isFinite(usedHeap)
+        ? usedHeap / (1024 * 1024)
+        : null;
+
+    return {
+      fps: perf.fps,
+      minFps10s: perf.minFps10s,
+      maxFps: perf.maxFps,
+      avgFps: perf.avgFps,
+      frameMs: perf.frameMs,
+      renderMs: perf.renderMs,
+      gpuMs: perf.gpuMs,
+      frameP50Ms: perf.frameP50Ms,
+      frameP95Ms: perf.frameP95Ms,
+      frameP99Ms: perf.frameP99Ms,
+      spikesOver33ms: perf.spikesOver33ms,
+      cpuBreakdown: perf.cpuBreakdown,
+      simTickMs: transport.getLastSimTickMs(),
+      drawCalls: perf.drawCalls,
+      triangles: perf.triangles,
+      geometries: perf.geometries,
+      textures: perf.textures,
+      pixelRatio: perf.pixelRatio,
+      jsHeapMb,
+      tilesCount: world.tilesCount,
+      roadNodesCount: world.roadNodesCount,
+      roadEdgesCount: world.roadEdgesCount,
+      stopsCount: world.stopsCount,
+      linesCount: world.linesCount,
+      vehiclesCount: world.vehiclesCount,
+      waitingPassengers: world.waitingPassengers,
+      inTransitPassengers: world.inTransitPassengers,
+    };
+  }, [getWorldPerfSummary]);
+
+  const collectPerfReportJson = useCallback(() => {
+    const scene = sceneRef.current;
+    const transport = transportRef.current;
+    if (!scene || !transport) return null;
+    return {
+      ...scene.collectPerfReport(),
+      world: getWorldPerfSummary(transport),
+    };
+  }, [getWorldPerfSummary]);
+
+  const runAutoBenchmark = useCallback(
+    async (onStage?: (stage: string, index: number, total: number) => void) => {
+      const scene = sceneRef.current;
+      const transport = transportRef.current;
+      if (!scene || !transport) return null;
+      const res = await scene.runAutoBenchmark(onStage);
+      return {
+        ...res,
+        world: getWorldPerfSummary(transport),
+      };
+    },
+    [getWorldPerfSummary]
+  );
 
   const resetProfilerMinMax = useCallback(() => {
     sceneRef.current?.resetPerformanceMinMax();
@@ -1233,6 +1277,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     updateSettings,
     resetSettings,
     getProfilerTelemetry,
+    collectPerfReportJson,
+    runAutoBenchmark,
     resetProfilerMinMax,
     forceRebuildOverlay,
     toasts,

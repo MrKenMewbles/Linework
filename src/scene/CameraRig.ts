@@ -222,6 +222,17 @@ export class CameraRig {
     );
     this.camera.lookAt(this.target);
 
+    const targetNear = Math.max(4, (this.distance - 150) * 0.06);
+    const targetFar = Math.max(3500, this.distance * 4.2);
+    if (
+      Math.abs(targetNear - this.camera.near) / Math.max(1e-4, this.camera.near) > 0.01 ||
+      Math.abs(targetFar - this.camera.far) / Math.max(1e-4, this.camera.far) > 0.01
+    ) {
+      this.camera.near = targetNear;
+      this.camera.far = targetFar;
+      this.camera.updateProjectionMatrix();
+    }
+
     const nextBand = getZoomBand(this.distance);
     const zoomBandChanged = nextBand !== this.currentZoomBand;
     if (zoomBandChanged) {

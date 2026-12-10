@@ -62,10 +62,19 @@ import { TransitLineLayer } from './TransitLineLayer';
 import { FloatingPopupLayer } from './FloatingPopupLayer';
 import { WorldOverlaysLayer } from './WorldOverlaysLayer';
 import {
+  computeWindowAvg,
+  computeWindowPercentile,
   freezeStaticSubtree,
   refreshFrozenSubtree,
+  round2,
+  type AutoBenchmarkResult,
+  type BenchmarkStageResult,
+  type CpuStageTiming,
   type GraphicsSettings,
   type LabelsDetailMode,
+  type LayerBreakdownEntry,
+  type SceneCpuBreakdown,
+  type ScenePerfReport,
   type ScenePerfStats,
   type ShadowQuality,
 } from './sceneUtils';
@@ -224,6 +233,8 @@ export class SceneManager {
   private lastSimTimeSec = 27_000;
   private isMobile = false;
   private isIntegratedGpu = false;
+  private gpuRendererName = 'unknown';
+  private antialiasEnabled = false;
   private effectiveMaxAnisotropy = 2;
 
   // Dynamic shadow frustum state (tracks unlocked tile AABB + camera target with texel snapping)
@@ -236,6 +247,8 @@ export class SceneManager {
   private lastShadowCenterZ = Number.NaN;
   private lastShadowHalfExtent = -1;
   private shadowBoundsDirty = true;
+  private lastVehicleShadowUpdateMs = 0;
+  private lastLinesSignature = '';
 
   // Live graphics settings (adjustable at runtime without reload)
   private shadowQuality: ShadowQuality = 'medium';
@@ -254,7 +267,7 @@ export class SceneManager {
     combinedOvercrowded: false,
   };
 
-  // Zero-GC profiler telemetry ring buffer (10s sliding window for min FPS)
+  // Zero-GC profiler telemetry ring buffer (10s sliding window for min FPS + 120-frame breakdown)
   private readonly fpsRingCap = 720;
   private readonly fpsRingTime = new Float64Array(720);
   private readonly fpsRingVal = new Float32Array(720);
@@ -265,6 +278,43 @@ export class SceneManager {
   private maxFpsObserved = 0;
   private avgFpsSum = 0;
   private avgFpsSamples = 0;
+
+  private readonly perfWinCap = 120;
+  private perfWinHead = 0;
+  private perfWinCount = 0;
+  private readonly winRawFrameMs = new Float32Array(120);
+  private readonly winCameraMs = new Float32Array(120);
+  private readonly winShadowFrustumMs = new Float32Array(120);
+  private readonly winLodMs = new Float32Array(120);
+  private readonly winOverlaysMs = new Float32Array(120);
+  private readonly winStopsMs = new Float32Array(120);
+  private readonly winBusesMs = new Float32Array(120);
+  private readonly winPopupsMs = new Float32Array(120);
+  private readonly winRenderSubmitMs = new Float32Array(120);
+  private readonly winTotalCpuMs = new Float32Array(120);
+  private readonly perfScratch = new Float32Array(120);
+
+  // Optional WebGL2 GPU timer query ring pool (non-blocking)
+  private gpuGl: WebGL2RenderingContext | null = null;
+  private gpuTimerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null;
+  private readonly gpuQueryPool: WebGLQuery[] = [];
+  private gpuQueryHead = 0;
+  private gpuQueryTail = 0;
+  private gpuQueryInFlightCount = 0;
+  private smoothedGpuMs: number | null = null;
+
+  // Auto-benchmark state
+  private benchmarkRunning = false;
+  private benchCollecting = false;
+  private benchFrameCount = 0;
+  private benchRawFrameMsSum = 0;
+  private benchTotalCpuSum = 0;
+  private benchGpuSum = 0;
+  private benchGpuCount = 0;
+  private benchDrawCallsSum = 0;
+  private benchTrianglesSum = 0;
+  private readonly benchRawFrames = new Float32Array(512);
+  private readonly benchScratch = new Float32Array(512);
 
   private activePointers = new Map<
     number,
@@ -316,6 +366,36 @@ export class SceneManager {
     const gpuStr = String(
       dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
     );
+    this.gpuRendererName = gpuStr;
+    this.antialiasEnabled = Boolean(this.renderer.getContextAttributes()?.antialias);
+
+    if (typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) {
+      const timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2') as {
+        TIME_ELAPSED_EXT: number;
+        GPU_DISJOINT_EXT: number;
+      } | null;
+      if (timerExt) {
+        const poolSize = 5;
+        let ok = true;
+        for (let i = 0; i < poolSize; i++) {
+          const q = gl.createQuery();
+          if (q) {
+            this.gpuQueryPool.push(q);
+          } else {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && this.gpuQueryPool.length === poolSize) {
+          this.gpuGl = gl;
+          this.gpuTimerExt = timerExt;
+        } else {
+          for (const q of this.gpuQueryPool) gl.deleteQuery(q);
+          this.gpuQueryPool.length = 0;
+        }
+      }
+    }
+
     const isSoftware = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpuStr);
     this.isIntegratedGpu =
       this.isMobile ||
@@ -330,6 +410,7 @@ export class SceneManager {
     const defaultShadowQuality: ShadowQuality = !isSoftware && !this.isMobile ? 'medium' : 'off';
     this.shadowQuality = defaultShadowQuality;
     this.renderer.shadowMap.enabled = defaultShadowQuality !== 'off';
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.type = this.isMobile
       ? THREE.BasicShadowMap
       : THREE.PCFShadowMap;
@@ -395,8 +476,12 @@ export class SceneManager {
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.45;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
+    if (this.sunLight.castShadow) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
 
     const rim = new THREE.DirectionalLight(0x60a5fa, 0.45);
     rim.position.set(-480, 260, -380);
@@ -531,6 +616,9 @@ export class SceneManager {
     this.unlockedMaxZ = Math.max(this.unlockedMaxZ, tile.boundsMeters.maxY);
     this.shadowBoundsDirty = true;
     this.updateShadowFrustum(this.cameraRig.target.x, this.cameraRig.target.z, true);
+    if (this.sunLight.castShadow) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
 
     handle.updateLOD(
       this.cameraRig.getDistance(),
@@ -628,6 +716,7 @@ export class SceneManager {
     sc.near = 120;
     sc.far = 1650;
     sc.updateProjectionMatrix();
+    this.sunLight.shadow.normalBias = THREE.MathUtils.clamp(texelWorld * 0.7, 0.35, 1.2);
     this.renderer.shadowMap.needsUpdate = true;
   }
 
@@ -656,6 +745,19 @@ export class SceneManager {
     this.rebuildDebugGraphIfNeeded(roadGraph);
     this.syncStops(snapshot);
     this.lineLayer.sync(roadGraph, lines, this.cameraRig.getZoomBand());
+
+    let linesSig = '';
+    for (const key in lines) {
+      const l = lines[key];
+      linesSig += `${key}:${l.stopIds.join(',')}:${l.mode};`;
+    }
+    if (linesSig !== this.lastLinesSignature) {
+      this.lastLinesSignature = linesSig;
+      if (this.sunLight.castShadow) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+
     this.overlaysLayer.syncNeighbors(snapshot.unlockableNeighbors);
     this.overlaysLayer.syncActiveEvents(snapshot.activeEvents);
   }
@@ -793,6 +895,23 @@ export class SceneManager {
     this.overlaysLayer.setDesireArcsVisible(visible && this.effectsEnabled);
   }
 
+  private markAllMaterialsNeedsUpdate(): void {
+    const touched = new Set<THREE.Material>();
+    this.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const mat = obj.material;
+        if (Array.isArray(mat)) {
+          for (const m of mat) touched.add(m);
+        } else if (mat) {
+          touched.add(mat);
+        }
+      }
+    });
+    for (const m of touched) {
+      m.needsUpdate = true;
+    }
+  }
+
   /**
    * Applies live graphics settings immediately without reloading the page or WebGL context.
    */
@@ -837,20 +956,7 @@ export class SceneManager {
         this.sunLight.shadow.map = null;
       }
 
-      const touched = new Set<THREE.Material>();
-      this.scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          const mat = obj.material;
-          if (Array.isArray(mat)) {
-            for (const m of mat) touched.add(m);
-          } else if (mat) {
-            touched.add(mat);
-          }
-        }
-      });
-      for (const m of touched) {
-        m.needsUpdate = true;
-      }
+      this.markAllMaterialsNeedsUpdate();
       this.shadowBoundsDirty = true;
       this.updateShadowFrustum(this.cameraRig.target.x, this.cameraRig.target.z, true);
       this.renderer.shadowMap.needsUpdate = true;
@@ -872,6 +978,27 @@ export class SceneManager {
     }
   }
 
+  private buildStageTiming(buf: Float32Array, count: number): CpuStageTiming {
+    return {
+      avg: round2(computeWindowAvg(buf, count)),
+      p95: round2(computeWindowPercentile(buf, this.perfScratch, count, 95)),
+    };
+  }
+
+  private buildCpuBreakdown(count: number): SceneCpuBreakdown {
+    return {
+      cameraMs: this.buildStageTiming(this.winCameraMs, count),
+      shadowFrustumMs: this.buildStageTiming(this.winShadowFrustumMs, count),
+      lodMs: this.buildStageTiming(this.winLodMs, count),
+      overlaysMs: this.buildStageTiming(this.winOverlaysMs, count),
+      stopsMs: this.buildStageTiming(this.winStopsMs, count),
+      busesMs: this.buildStageTiming(this.winBusesMs, count),
+      popupsMs: this.buildStageTiming(this.winPopupsMs, count),
+      renderSubmitMs: this.buildStageTiming(this.winRenderSubmitMs, count),
+      totalCpuMs: this.buildStageTiming(this.winTotalCpuMs, count),
+    };
+  }
+
   getPerformanceStats(): ScenePerfStats {
     const now = performance.now();
     const cutoff = now - 10_000;
@@ -886,6 +1013,12 @@ export class SceneManager {
     const avgFps =
       this.avgFpsSamples > 0 ? this.avgFpsSum / this.avgFpsSamples : currentFps;
 
+    const wCount = this.perfWinCount;
+    let spikesOver33ms = 0;
+    for (let i = 0; i < wCount; i++) {
+      if (this.winRawFrameMs[i] > 33.3) spikesOver33ms += 1;
+    }
+
     return {
       fps: currentFps,
       minFps10s: Number.isFinite(minFps) ? minFps : currentFps,
@@ -893,6 +1026,12 @@ export class SceneManager {
       avgFps,
       frameMs: this.smoothedFrameMs,
       renderMs: this.smoothedRenderMs,
+      gpuMs: this.smoothedGpuMs,
+      frameP50Ms: round2(computeWindowPercentile(this.winRawFrameMs, this.perfScratch, wCount, 50)),
+      frameP95Ms: round2(computeWindowPercentile(this.winRawFrameMs, this.perfScratch, wCount, 95)),
+      frameP99Ms: round2(computeWindowPercentile(this.winRawFrameMs, this.perfScratch, wCount, 99)),
+      spikesOver33ms,
+      cpuBreakdown: this.buildCpuBreakdown(wCount),
       drawCalls: this.renderer.info.render.calls,
       triangles: this.renderer.info.render.triangles,
       geometries: this.renderer.info.memory.geometries,
@@ -907,6 +1046,307 @@ export class SceneManager {
     this.maxFpsObserved = 0;
     this.avgFpsSum = 0;
     this.avgFpsSamples = 0;
+  }
+
+  private accumulateLayer(obj: THREE.Object3D, out: LayerBreakdownEntry): void {
+    if (!obj.visible) return;
+
+    if (obj instanceof THREE.InstancedMesh) {
+      out.instancedMeshes += 1;
+      out.visibleMeshes += 1;
+      const geo = obj.geometry;
+      const idx = geo.getIndex();
+      const pos = geo.getAttribute('position');
+      const trisPerInst = idx ? idx.count / 3 : pos ? pos.count / 3 : 0;
+      out.triangles += Math.round(trisPerInst * obj.count);
+      if (obj.castShadow) out.shadowCasters += 1;
+      const mat = obj.material;
+      if (Array.isArray(mat)) {
+        if (mat.some((m) => m.transparent)) out.transparentCount += 1;
+      } else if (mat && mat.transparent) {
+        out.transparentCount += 1;
+      }
+    } else if (obj instanceof THREE.Mesh) {
+      out.visibleMeshes += 1;
+      const geo = obj.geometry;
+      const idx = geo.getIndex();
+      const pos = geo.getAttribute('position');
+      const tris = idx ? idx.count / 3 : pos ? pos.count / 3 : 0;
+      out.triangles += Math.round(tris);
+      if (obj.castShadow) out.shadowCasters += 1;
+      const mat = obj.material;
+      if (Array.isArray(mat)) {
+        if (mat.some((m) => m.transparent)) out.transparentCount += 1;
+      } else if (mat && mat.transparent) {
+        out.transparentCount += 1;
+      }
+    } else if (obj instanceof THREE.Sprite) {
+      out.sprites += 1;
+      out.triangles += 2;
+      if (obj.material?.transparent) out.transparentCount += 1;
+    }
+
+    const children = obj.children;
+    for (let i = 0; i < children.length; i++) {
+      this.accumulateLayer(children[i], out);
+    }
+  }
+
+  private measureLayer(...roots: THREE.Object3D[]): LayerBreakdownEntry {
+    const entry: LayerBreakdownEntry = {
+      visibleMeshes: 0,
+      instancedMeshes: 0,
+      sprites: 0,
+      triangles: 0,
+      shadowCasters: 0,
+      transparentCount: 0,
+    };
+    for (const r of roots) {
+      this.accumulateLayer(r, entry);
+    }
+    return entry;
+  }
+
+  collectPerfReport(): ScenePerfReport {
+    const stats = this.getPerformanceStats();
+    const perfWithMem = performance as Performance & {
+      memory?: { usedJSHeapSize?: number };
+    };
+    const usedHeap = perfWithMem.memory?.usedJSHeapSize;
+    const jsHeapMb =
+      typeof usedHeap === 'number' && Number.isFinite(usedHeap)
+        ? Math.round((usedHeap / (1024 * 1024)) * 10) / 10
+        : null;
+
+    return {
+      timestamp: new Date().toISOString(),
+      env: {
+        gpuRenderer: this.gpuRendererName,
+        viewport: {
+          w: this.container.clientWidth || window.innerWidth,
+          h: this.container.clientHeight || window.innerHeight,
+        },
+        canvas: {
+          w: this.renderer.domElement.width,
+          h: this.renderer.domElement.height,
+        },
+        nativeDpr: Math.max(1, window.devicePixelRatio || 1),
+        effectiveDpr: round2(this.renderer.getPixelRatio()),
+        antialias: this.antialiasEnabled,
+        shadowQuality: this.shadowQuality,
+        shadowMapSize: this.sunLight.castShadow ? this.sunLight.shadow.mapSize.x : 0,
+        shadowAutoUpdate: this.renderer.shadowMap.autoUpdate,
+        isMobile: this.isMobile,
+        isIntegratedGpu: this.isIntegratedGpu,
+        cameraDist: round2(this.cameraRig.getDistance()),
+        cameraPitch: round2(this.cameraRig.getPitch()),
+      },
+      timings: {
+        fps: round2(stats.fps),
+        avgFps: round2(stats.avgFps),
+        minFps10s: round2(stats.minFps10s),
+        frameMs: round2(stats.frameMs),
+        frameP50Ms: stats.frameP50Ms,
+        frameP95Ms: stats.frameP95Ms,
+        frameP99Ms: stats.frameP99Ms,
+        spikesOver33ms: stats.spikesOver33ms,
+        gpuMs: stats.gpuMs !== null ? round2(stats.gpuMs) : null,
+        totalCpuMs: stats.cpuBreakdown.totalCpuMs.avg,
+        totalCpuP95Ms: stats.cpuBreakdown.totalCpuMs.p95,
+        cameraMs: stats.cpuBreakdown.cameraMs,
+        shadowFrustumMs: stats.cpuBreakdown.shadowFrustumMs,
+        lodMs: stats.cpuBreakdown.lodMs,
+        overlaysMs: stats.cpuBreakdown.overlaysMs,
+        stopsMs: stats.cpuBreakdown.stopsMs,
+        busesMs: stats.cpuBreakdown.busesMs,
+        popupsMs: stats.cpuBreakdown.popupsMs,
+        renderSubmitMs: stats.cpuBreakdown.renderSubmitMs,
+      },
+      rendererInfo: {
+        drawCalls: stats.drawCalls,
+        triangles: stats.triangles,
+        geometries: stats.geometries,
+        textures: stats.textures,
+        jsHeapMb,
+      },
+      layerBreakdown: {
+        tilesRoot: this.measureLayer(this.tilesRoot),
+        stopsRoot: this.measureLayer(this.stopsRoot),
+        busesRoot: this.measureLayer(this.busesRoot),
+        lineLayer: this.measureLayer(this.lineLayer.root),
+        overlaysLayer: this.measureLayer(
+          this.overlaysLayer.neighborsRoot,
+          this.overlaysLayer.heatmapRoot,
+          this.overlaysLayer.candidatesRoot,
+          this.overlaysLayer.eventsRoot,
+          this.overlaysLayer.desireLinesRoot
+        ),
+        popupLayer: this.measureLayer(this.popupLayer.root),
+        voidMesh: this.measureLayer(this.voidMesh),
+      },
+    };
+  }
+
+  async runAutoBenchmark(
+    onStage?: (stage: string, index: number, total: number) => void
+  ): Promise<AutoBenchmarkResult> {
+    if (this.benchmarkRunning) {
+      throw new Error('Auto-benchmark is already running');
+    }
+    this.benchmarkRunning = true;
+
+    const origDpr = this.renderer.getPixelRatio();
+    const origShadowEnabled = this.renderer.shadowMap.enabled;
+    const origCastShadow = this.sunLight.castShadow;
+    const origLabelsDetail = this.labelsDetail;
+    const origLinesVisible = this.lineLayer.root.visible;
+    const buildingGroups: Array<{ obj: THREE.Object3D; visible: boolean }> = [];
+    this.tilesRoot.traverse((obj) => {
+      if (obj.name === 'tile_buildings') {
+        buildingGroups.push({ obj, visible: obj.visible });
+      }
+    });
+
+    const stageNames = [
+      'baseline',
+      'shadows_off',
+      'dpr_half',
+      'labels_poi_off',
+      'buildings_off',
+      'lines_off',
+    ] as const;
+
+    const results: BenchmarkStageResult[] = [];
+    let baselineReport: ScenePerfReport | null = null;
+
+    const waitMs = (ms: number) =>
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, ms);
+      });
+
+    try {
+      for (let i = 0; i < stageNames.length; i++) {
+        if (this.disposed) break;
+        const stage = stageNames[i];
+        onStage?.(stage, i, stageNames.length);
+
+        // Apply stage override
+        if (stage === 'shadows_off' && origShadowEnabled) {
+          this.renderer.shadowMap.enabled = false;
+          this.sunLight.castShadow = false;
+          this.markAllMaterialsNeedsUpdate();
+        } else if (stage === 'dpr_half') {
+          this.renderer.setPixelRatio(0.5);
+          this.onResize();
+        } else if (stage === 'labels_poi_off') {
+          this.labelsDetail = 'hidden';
+          this.lodDirty = true;
+        } else if (stage === 'buildings_off') {
+          for (const b of buildingGroups) b.obj.visible = false;
+          if (this.sunLight.castShadow) this.renderer.shadowMap.needsUpdate = true;
+        } else if (stage === 'lines_off') {
+          this.lineLayer.setVisible(false);
+        }
+
+        // 200ms warmup
+        await waitMs(200);
+        if (this.disposed) break;
+
+        // 800ms metric collection
+        this.benchFrameCount = 0;
+        this.benchRawFrameMsSum = 0;
+        this.benchTotalCpuSum = 0;
+        this.benchGpuSum = 0;
+        this.benchGpuCount = 0;
+        this.benchDrawCallsSum = 0;
+        this.benchTrianglesSum = 0;
+        this.benchCollecting = true;
+
+        await waitMs(800);
+        this.benchCollecting = false;
+        if (this.disposed) break;
+
+        const frames = this.benchFrameCount;
+        const avgFps =
+          frames > 0 && this.benchRawFrameMsSum > 0
+            ? round2((frames * 1000) / this.benchRawFrameMsSum)
+            : 0;
+        const sampleCount = Math.min(frames, this.benchRawFrames.length);
+        const p95FrameMs = round2(
+          computeWindowPercentile(this.benchRawFrames, this.benchScratch, sampleCount, 95)
+        );
+        const totalCpuMs = frames > 0 ? round2(this.benchTotalCpuSum / frames) : 0;
+        const gpuMs =
+          this.benchGpuCount > 0 ? round2(this.benchGpuSum / this.benchGpuCount) : null;
+        const drawCalls = frames > 0 ? Math.round(this.benchDrawCallsSum / frames) : 0;
+        const triangles = frames > 0 ? Math.round(this.benchTrianglesSum / frames) : 0;
+
+        results.push({
+          stage,
+          avgFps,
+          p95FrameMs,
+          totalCpuMs,
+          gpuMs,
+          drawCalls,
+          triangles,
+        });
+
+        if (stage === 'baseline') {
+          baselineReport = this.collectPerfReport();
+        }
+
+        // Restore stage override before next stage
+        if (stage === 'shadows_off' && origShadowEnabled) {
+          this.renderer.shadowMap.enabled = origShadowEnabled;
+          this.sunLight.castShadow = origCastShadow;
+          this.markAllMaterialsNeedsUpdate();
+          this.renderer.shadowMap.needsUpdate = true;
+        } else if (stage === 'dpr_half') {
+          this.renderer.setPixelRatio(origDpr);
+          this.onResize();
+        } else if (stage === 'labels_poi_off') {
+          this.labelsDetail = origLabelsDetail;
+          this.lodDirty = true;
+        } else if (stage === 'buildings_off') {
+          for (const b of buildingGroups) b.obj.visible = b.visible;
+          if (this.sunLight.castShadow) this.renderer.shadowMap.needsUpdate = true;
+        } else if (stage === 'lines_off') {
+          this.lineLayer.setVisible(origLinesVisible);
+        }
+      }
+    } finally {
+      this.benchCollecting = false;
+      this.benchmarkRunning = false;
+
+      if (!this.disposed) {
+        if (Math.abs(this.renderer.getPixelRatio() - origDpr) > 0.001) {
+          this.renderer.setPixelRatio(origDpr);
+          this.onResize();
+        }
+        if (
+          this.renderer.shadowMap.enabled !== origShadowEnabled ||
+          this.sunLight.castShadow !== origCastShadow
+        ) {
+          this.renderer.shadowMap.enabled = origShadowEnabled;
+          this.sunLight.castShadow = origCastShadow;
+          this.markAllMaterialsNeedsUpdate();
+        }
+        this.labelsDetail = origLabelsDetail;
+        this.lodDirty = true;
+        for (const b of buildingGroups) b.obj.visible = b.visible;
+        this.lineLayer.setVisible(origLinesVisible);
+        this.shadowBoundsDirty = true;
+        this.updateShadowFrustum(this.cameraRig.target.x, this.cameraRig.target.z, true);
+        if (this.sunLight.castShadow) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
+      }
+    }
+
+    return {
+      report: baselineReport ?? this.collectPerfReport(),
+      benchmark: results,
+    };
   }
 
   setDebugGraphVisible(visible: boolean): void {
@@ -1059,6 +1499,7 @@ export class SceneManager {
   }
 
   private syncStops(snapshot: GameHudSnapshot): void {
+    let stopsChanged = false;
     const activeIds = new Set(snapshot.stops.map((s) => s.id));
     for (const [id, handle] of this.stopModels.entries()) {
       if (!activeIds.has(id)) {
@@ -1067,6 +1508,7 @@ export class SceneManager {
         handle.dispose();
         this.stopModels.delete(id);
         this.latestStops.delete(id);
+        stopsChanged = true;
       }
     }
 
@@ -1083,6 +1525,7 @@ export class SceneManager {
         this.stopModels.set(stop.id, handle);
         this.stopsRoot.add(handle.group);
         this.stopsRoot.add(handle.hitProxy);
+        stopsChanged = true;
       }
       handle.updateState(
         stop,
@@ -1093,6 +1536,10 @@ export class SceneManager {
         this.effectsEnabled,
         this.computeStopPairContext(stop)
       );
+    }
+
+    if (stopsChanged && this.sunLight.castShadow) {
+      this.renderer.shadowMap.needsUpdate = true;
     }
   }
 
@@ -1835,6 +2282,33 @@ export class SceneManager {
     window.addEventListener('resize', this.onResize);
   }
 
+  private pollGpuTimerQueries(): void {
+    const gl = this.gpuGl;
+    const ext = this.gpuTimerExt;
+    if (!gl || !ext) return;
+
+    while (this.gpuQueryInFlightCount > 0) {
+      const q = this.gpuQueryPool[this.gpuQueryTail];
+      const available = gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) as boolean;
+      if (!available) break;
+
+      const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT) as boolean;
+      const elapsedNs = gl.getQueryParameter(q, gl.QUERY_RESULT) as number;
+      this.gpuQueryTail = (this.gpuQueryTail + 1) % this.gpuQueryPool.length;
+      this.gpuQueryInFlightCount -= 1;
+
+      if (!disjoint && typeof elapsedNs === 'number' && Number.isFinite(elapsedNs) && elapsedNs >= 0) {
+        const ms = elapsedNs / 1_000_000;
+        this.smoothedGpuMs =
+          this.smoothedGpuMs === null ? ms : this.smoothedGpuMs * 0.85 + ms * 0.15;
+        if (this.benchCollecting) {
+          this.benchGpuSum += ms;
+          this.benchGpuCount += 1;
+        }
+      }
+    }
+  }
+
   private loop = () => {
     if (this.disposed) return;
     this.rafId = requestAnimationFrame(this.loop);
@@ -1858,6 +2332,7 @@ export class SceneManager {
       this.avgFpsSamples += 1;
     }
 
+    const tCamStart = performance.now();
     const { zoomBandChanged, zoomBand } = this.cameraRig.update(
       dt,
       (busId) => {
@@ -1866,13 +2341,22 @@ export class SceneManager {
       },
       this.callbacks.onFollowCanceled
     );
-
     const camDist = this.cameraRig.getDistance();
     const camYaw = this.cameraRig.getYaw();
     const focusX = this.cameraRig.target.x;
     const focusZ = this.cameraRig.target.z;
+    const tCamEnd = performance.now();
 
     this.updateShadowFrustum(focusX, focusZ);
+    if (
+      this.sunLight.castShadow &&
+      this.busModels.size > 0 &&
+      frameStart - this.lastVehicleShadowUpdateMs >= 90
+    ) {
+      this.lastVehicleShadowUpdateMs = frameStart;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+    const tShadowEnd = performance.now();
 
     // Throttle street label & POI LOD pass (~10 Hz, or ~6 Hz in eco mode, or immediately when dirty)
     const lodIntervalMs = this.effectsEnabled ? 95 : 165;
@@ -1908,6 +2392,7 @@ export class SceneManager {
     if (zoomBandChanged) {
       this.lineLayer.sync(this.currentRoadGraph, this.currentLines, zoomBand, true);
     }
+    const tLodEnd = performance.now();
 
     if (this.searchPinRemainingSec > 0) {
       this.searchPinRemainingSec = Math.max(0, this.searchPinRemainingSec - dt);
@@ -1924,23 +2409,95 @@ export class SceneManager {
         this.searchPinGroup.visible = false;
       }
     }
-
     this.overlaysLayer.update(dt, this.elapsedSec, camDist);
+    const tOverlaysEnd = performance.now();
+
     this.updateStops60Fps();
+    const tStopsEnd = performance.now();
+
     this.updateBuses60Fps(dt);
+    const tBusesEnd = performance.now();
+
     this.popupLayer.update(dt, camDist);
+    const tPopupsEnd = performance.now();
+
+    this.pollGpuTimerQueries();
+    let startedGpuQuery = false;
+    if (
+      this.gpuGl &&
+      this.gpuTimerExt &&
+      this.gpuQueryInFlightCount < this.gpuQueryPool.length
+    ) {
+      const q = this.gpuQueryPool[this.gpuQueryHead];
+      this.gpuGl.beginQuery(this.gpuTimerExt.TIME_ELAPSED_EXT, q);
+      startedGpuQuery = true;
+    }
+
     this.renderer.render(this.scene, this.camera);
 
-    const renderElapsed = performance.now() - frameStart;
+    if (startedGpuQuery && this.gpuGl && this.gpuTimerExt) {
+      this.gpuGl.endQuery(this.gpuTimerExt.TIME_ELAPSED_EXT);
+      this.gpuQueryHead = (this.gpuQueryHead + 1) % this.gpuQueryPool.length;
+      this.gpuQueryInFlightCount += 1;
+    }
+    const frameEnd = performance.now();
+
+    const cameraMs = tCamEnd - tCamStart;
+    const shadowFrustumMs = tShadowEnd - tCamEnd;
+    const lodMs = tLodEnd - tShadowEnd;
+    const overlaysMs = tOverlaysEnd - tLodEnd;
+    const stopsMs = tStopsEnd - tOverlaysEnd;
+    const busesMs = tBusesEnd - tStopsEnd;
+    const popupsMs = tPopupsEnd - tBusesEnd;
+    const renderSubmitMs = frameEnd - tPopupsEnd;
+    const totalCpuMs = frameEnd - frameStart;
+
     this.smoothedRenderMs =
       this.smoothedRenderMs === 0
-        ? renderElapsed
-        : this.smoothedRenderMs * 0.85 + renderElapsed * 0.15;
+        ? totalCpuMs
+        : this.smoothedRenderMs * 0.85 + totalCpuMs * 0.15;
+
+    if (rawFrameMs > 0.5 && rawFrameMs < 2000) {
+      const idx = this.perfWinHead;
+      this.winRawFrameMs[idx] = rawFrameMs;
+      this.winCameraMs[idx] = cameraMs;
+      this.winShadowFrustumMs[idx] = shadowFrustumMs;
+      this.winLodMs[idx] = lodMs;
+      this.winOverlaysMs[idx] = overlaysMs;
+      this.winStopsMs[idx] = stopsMs;
+      this.winBusesMs[idx] = busesMs;
+      this.winPopupsMs[idx] = popupsMs;
+      this.winRenderSubmitMs[idx] = renderSubmitMs;
+      this.winTotalCpuMs[idx] = totalCpuMs;
+      this.perfWinHead = (idx + 1) % this.perfWinCap;
+      if (this.perfWinCount < this.perfWinCap) this.perfWinCount += 1;
+
+      if (this.benchCollecting) {
+        if (this.benchFrameCount < this.benchRawFrames.length) {
+          this.benchRawFrames[this.benchFrameCount] = rawFrameMs;
+        }
+        this.benchFrameCount += 1;
+        this.benchRawFrameMsSum += rawFrameMs;
+        this.benchTotalCpuSum += totalCpuMs;
+        this.benchDrawCallsSum += this.renderer.info.render.calls;
+        this.benchTrianglesSum += this.renderer.info.render.triangles;
+      }
+    }
   };
 
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
+
+    if (this.gpuGl) {
+      for (let i = 0; i < this.gpuQueryPool.length; i++) {
+        this.gpuGl.deleteQuery(this.gpuQueryPool[i]);
+      }
+    }
+    this.gpuQueryPool.length = 0;
+    this.gpuQueryInFlightCount = 0;
+    this.gpuGl = null;
+    this.gpuTimerExt = null;
 
     const el = this.renderer.domElement;
     el.removeEventListener('pointerdown', this.onPointerDown);
