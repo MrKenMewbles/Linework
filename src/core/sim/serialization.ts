@@ -6,6 +6,7 @@ import {
   type BusState,
   type CompanyState,
   type CompetitorHudInfo,
+  type DepotHudInfo,
   type GameHudSnapshot,
   type LineHourlyPoint,
   type LiveBusPose,
@@ -18,6 +19,7 @@ import {
   type UnlockableNeighborTile,
   type WorldState,
 } from '../state';
+import { DEPOT_CONFIG, scaleCapexCents } from '../config/balance';
 import type { NormalizedTileData, TileKey } from '../types/map';
 import { makeTileKey, tileToLocalBounds } from '../map/projection';
 import {
@@ -129,6 +131,7 @@ function getBusRoadLayer(
 export function getLiveBusPoses(state: WorldState): LiveBusPose[] {
   const poses: LiveBusPose[] = [];
   for (const bus of Object.values(state.buses)) {
+    if (bus.shiftState === 'in_depot') continue;
     const line = state.lines[bus.lineId];
     const spec = BUS_MODELS[bus.modelId];
     const layer = getBusRoadLayer(state, bus, line);
@@ -149,6 +152,7 @@ export function getLiveBusPoses(state: WorldState): LiveBusPose[] {
       dwelling: bus.dwellRemainingSec > 0,
       holding: bus.holdingForHeadway,
       layer: layer !== 0 ? layer : undefined,
+      shiftState: bus.shiftState,
     });
   }
   return poses;
@@ -427,6 +431,9 @@ export function buildHudSnapshot(
       );
     }
     const avgTrafficDelayMin = Math.round((totalDelaySec / 60) * 10) / 10;
+    const lineBusesAll = Object.values(state.buses).filter((b) => b.lineId === l.id);
+    const inDepotBusCount = lineBusesAll.filter((b) => b.shiftState === 'in_depot').length;
+    const activeBusCount = lineBusesAll.length - inDepotBusCount;
     return {
       id: l.id,
       companyId: l.companyId,
@@ -451,6 +458,57 @@ export function buildHudSnapshot(
       isBroken: l.isBroken,
       busLaneCostCents: busLaneUpgrade.costCents,
       avgTrafficDelayMin,
+      schedule: l.schedule ? { ...l.schedule } : undefined,
+      activeBusCount,
+      inDepotBusCount,
+    };
+  });
+
+  const depots: DepotHudInfo[] = Object.values(state.depots ?? {}).map((d) => {
+    const capIdx = Math.max(0, Math.min(d.level - 1, DEPOT_CONFIG.capacityByLevel.length - 1));
+    const capacity = DEPOT_CONFIG.capacityByLevel[capIdx] ?? 8;
+    const parkedCount = Object.values(state.buses).filter(
+      (b) => b.companyId === d.companyId && b.shiftState === 'in_depot' && (!b.depotId || b.depotId === d.id)
+    ).length;
+    const maintIdx = Math.max(
+      0,
+      Math.min(d.maintenanceLevel, DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1)
+    );
+    const dispIdx = Math.max(
+      0,
+      Math.min(d.dispatchLevel, DEPOT_CONFIG.dispatchSpeedMultByLevel.length - 1)
+    );
+    const nextCapBase =
+      d.level < DEPOT_CONFIG.capacityByLevel.length
+        ? DEPOT_CONFIG.capacityUpgradeCostsCents[d.level - 1]
+        : null;
+    const nextMaintBase =
+      d.maintenanceLevel < DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1
+        ? DEPOT_CONFIG.maintenanceUpgradeCostsCents[d.maintenanceLevel]
+        : null;
+    const nextDispBase =
+      d.dispatchLevel < DEPOT_CONFIG.dispatchSpeedMultByLevel.length - 1
+        ? DEPOT_CONFIG.dispatchUpgradeCostsCents[d.dispatchLevel]
+        : null;
+    return {
+      id: d.id,
+      companyId: d.companyId,
+      name: d.name,
+      x: d.x,
+      y: d.y,
+      level: d.level,
+      capacity,
+      parkedCount,
+      maintenanceLevel: d.maintenanceLevel,
+      maintenanceDiscountPct: Math.round((DEPOT_CONFIG.maintenanceDiscountByLevel[maintIdx] ?? 0) * 100),
+      dispatchLevel: d.dispatchLevel,
+      dispatchSpeedMult: DEPOT_CONFIG.dispatchSpeedMultByLevel[dispIdx] ?? 1.0,
+      nextCapacityCostCents:
+        nextCapBase !== null ? scaleCapexCents(nextCapBase, state.city.difficulty) : null,
+      nextMaintenanceCostCents:
+        nextMaintBase !== null ? scaleCapexCents(nextMaintBase, state.city.difficulty) : null,
+      nextDispatchCostCents:
+        nextDispBase !== null ? scaleCapexCents(nextDispBase, state.city.difficulty) : null,
     };
   });
 
@@ -502,6 +560,7 @@ export function buildHudSnapshot(
     stops,
     lines,
     buses,
+    depots,
     competitors,
     loans: company.loans.map((l) => ({ ...l })),
     todayLedger: { ...company.todayLedger },
@@ -585,6 +644,7 @@ export function serializeWorld(
     nextSeq: state.nextSeq,
     unlockedTileKeys: Object.keys(state.tiles) as TileKey[],
     busLaneEdgeIds,
+    depots: state.depots ? { ...state.depots } : undefined,
     companies,
     stops: Object.values(state.stops).map((s) => ({
       id: s.id,
@@ -617,6 +677,7 @@ export function serializeWorld(
       headwayHoldEnabled: l.headwayHoldEnabled,
       utilization: l.utilization,
       activeSinceSimSec: l.activeSinceSimSec,
+      schedule: l.schedule ? { ...l.schedule } : undefined,
     })),
     buses: Object.values(state.buses).map((b) => ({
       id: b.id,
@@ -762,6 +823,7 @@ export function loadSerializedWorld(
     stops,
     lines: {},
     buses: {},
+    depots: save.depots ? { ...save.depots } : {},
     companies,
     activeEvents: [],
     reservoirs: {},

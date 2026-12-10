@@ -52,6 +52,8 @@ import {
   type StopHudInfo,
   type TileKey,
   type TransitMode,
+  type DepotUpgradeKind,
+  type LineFleetSchedule,
 } from '../../core';
 import type { MultiplayerSessionInfo } from '../../net/protocol';
 import type { DebugProbeSummary, InteractionTool } from '../../scene';
@@ -61,6 +63,7 @@ import { InfoTip } from './InfoTip';
 import { VehicleShopModal } from './VehicleShopModal';
 import { LinesPanel } from './hud/LinesPanel';
 import { FleetPanel } from './hud/FleetPanel';
+import { DepotSection } from './hud/DepotSection';
 import { FinancePanel } from './hud/FinancePanel';
 import { ContractsPanel } from './hud/ContractsPanel';
 import { MultiplayerPanel } from './hud/MultiplayerPanel';
@@ -160,6 +163,8 @@ interface GameHUDProps {
     setLineStops: (lineId: string, stopIds: string[], isLoop?: boolean) => void;
     toggleLineVisibility: (lineId: string) => void;
     setLinesVisibility: (lineIds: string[], visible: boolean) => void;
+    setLineSchedule: (lineId: string, schedule: LineFleetSchedule) => void;
+    upgradeDepot: (depotId: string, upgrade: DepotUpgradeKind) => void;
   };
 }
 
@@ -713,25 +718,6 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       Настройки и графика
                     </button>
 
-                    <button
-                      onClick={() => {
-                        toggleDesireArcs();
-                      }}
-                      className="w-full flex items-center justify-between px-3.5 py-2 text-left text-slate-200 hover:bg-slate-800/80 cursor-pointer"
-                    >
-                      <span className="flex items-center gap-2">
-                        <Users className="w-3.5 h-3.5 text-amber-400" />
-                        3D-дуги спроса
-                      </span>
-                      <span
-                        className={`text-[11px] font-medium ${
-                          desireArcsVisible ? 'text-amber-300' : 'text-slate-500'
-                        }`}
-                      >
-                        {desireArcsVisible ? 'Вкл' : 'Выкл'}
-                      </span>
-                    </button>
-
                     <div className="my-1 border-t border-slate-800" />
 
                     <button
@@ -855,6 +841,38 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Depot Placement Banner or Starter Depot Prompt */}
+          {tool === 'place_depot' ? (
+            <div className="flex justify-center">
+              <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1628]/95 border border-amber-400/70 text-xs text-amber-100 shadow-lg">
+                <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Кликните на карту рядом с дорогой, чтобы построить депо</span>
+                <button
+                  type="button"
+                  onClick={() => setTool('inspect')}
+                  className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium cursor-pointer"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+          ) : (
+            !plan.active &&
+            (snapshot.depots ?? []).filter((d) => d.companyId === snapshot.companyId).length === 0 && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setTool('place_depot')}
+                  className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/60 text-amber-200 text-xs font-semibold shadow-lg cursor-pointer"
+                  title="Поставьте стартовое депо бесплатно — автобусы вне смены будут заезжать сюда"
+                >
+                  <Building2 className="w-3.5 h-3.5 text-amber-300" />
+                  <span>Поставить депо (бесплатно)</span>
+                </button>
+              </div>
+            )
+          )}
 
           {/* Active Line Load Map Legend Strip */}
           {loadMapLine && !plan.active && (
@@ -1249,6 +1267,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     onOpenLineStats={actions.openLineStats}
                     onSetLineLoadMap={actions.setLineLoadMap}
                     onToggleHeadwayHold={actions.toggleHeadwayHold}
+                    simTimeSec={snapshot.simTimeSec}
+                    onSetLineSchedule={actions.setLineSchedule}
                     onBuildBusLane={actions.buildBusLane}
                     onDeleteLine={actions.deleteLine}
                     onOpenShop={() => actions.openVehicleShop()}
@@ -1256,13 +1276,27 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 )}
 
                 {openPanel === 'fleet' && (
-                  <FleetPanel
-                    myBuses={myBuses}
-                    lines={myLines}
-                    selectedBusId={selectedBusId}
-                    onSelectBus={actions.selectBus}
-                    onSellBus={actions.sellBus}
-                  />
+                  <div className="space-y-3">
+                    <DepotSection
+                      depots={(snapshot.depots ?? []).filter((d) => d.companyId === snapshot.companyId)}
+                      cashCents={snapshot.cashCents}
+                      difficulty={snapshot.difficulty}
+                      isSandbox={difficultyPreset.infiniteCash}
+                      isPlacingDepot={tool === 'place_depot'}
+                      onStartPlaceDepot={() =>
+                        setTool(tool === 'place_depot' ? 'inspect' : 'place_depot')
+                      }
+                      onUpgradeDepot={actions.upgradeDepot}
+                      onFocusDepot={(x, y) => actions.focusPoint(x, y, 220)}
+                    />
+                    <FleetPanel
+                      myBuses={myBuses}
+                      lines={myLines}
+                      selectedBusId={selectedBusId}
+                      onSelectBus={actions.selectBus}
+                      onSellBus={actions.sellBus}
+                    />
+                  </div>
                 )}
 
                 {openPanel === 'finance' && (
@@ -1423,6 +1457,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 actions.setLineLoadMap(id);
               }}
               onToggleHeadwayHold={actions.toggleHeadwayHold}
+              simTimeSec={snapshot.simTimeSec}
+              onSetLineSchedule={actions.setLineSchedule}
               onBuildBusLane={actions.buildBusLane}
               onDeleteLine={actions.deleteLine}
               onOpenShop={() => {
@@ -1434,6 +1470,22 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
           {openPanel === 'fleet' && (
             <div className="space-y-3">
+              <DepotSection
+                depots={(snapshot.depots ?? []).filter((d) => d.companyId === snapshot.companyId)}
+                cashCents={snapshot.cashCents}
+                difficulty={snapshot.difficulty}
+                isSandbox={difficultyPreset.infiniteCash}
+                isPlacingDepot={tool === 'place_depot'}
+                onStartPlaceDepot={() => {
+                  setOpenPanel(null);
+                  setTool(tool === 'place_depot' ? 'inspect' : 'place_depot');
+                }}
+                onUpgradeDepot={actions.upgradeDepot}
+                onFocusDepot={(x, y) => {
+                  setOpenPanel(null);
+                  actions.focusPoint(x, y, 220);
+                }}
+              />
               <button
                 onClick={() => {
                   setOpenPanel(null);

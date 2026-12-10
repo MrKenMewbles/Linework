@@ -8,7 +8,7 @@ import type {
   WorldState,
 } from '../state';
 import { BUS_MODELS } from '../state';
-import { ECONOMY_CONFIG, TIME_CONFIG, scaleOpexCents } from '../config/balance';
+import { DEPOT_CONFIG, ECONOMY_CONFIG, TIME_CONFIG, scaleOpexCents } from '../config/balance';
 import { integrateDemandCurveSec } from '../sim/demand';
 
 export const MAX_LEDGER_DAYS = ECONOMY_CONFIG.maxLedgerDays;
@@ -442,11 +442,29 @@ export class FinanceManager {
         this.recordFractionalTransaction(company, 'stopUpkeep', dailyInfra * dayFraction);
       }
 
+      let bestMaintenanceLevel = 0;
+      if (state.depots) {
+        for (const depot of Object.values(state.depots)) {
+          if (depot.companyId === company.id && depot.maintenanceLevel > bestMaintenanceLevel) {
+            bestMaintenanceLevel = depot.maintenanceLevel;
+          }
+        }
+      }
+      const maintenanceDiscount =
+        DEPOT_CONFIG.maintenanceDiscountByLevel[
+          Math.min(bestMaintenanceLevel, DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1)
+        ] ?? 0;
+
       for (const bus of Object.values(state.buses)) {
         if (bus.companyId !== company.id) continue;
         const spec = BUS_MODELS[bus.modelId];
         if (!spec) continue;
-        const upkeep = scaleOpexCents(spec.dailyUpkeepCents, difficulty) * dayFraction;
+        const parkedFactor = bus.shiftState === 'in_depot' ? DEPOT_CONFIG.parkedUpkeepFactor : 1.0;
+        const upkeep =
+          scaleOpexCents(spec.dailyUpkeepCents, difficulty) *
+          (1 - maintenanceDiscount) *
+          parkedFactor *
+          dayFraction;
         bus.todayUpkeepCents += upkeep;
         this.recordFractionalTransaction(company, 'busUpkeep', upkeep, bus.lineId);
       }
@@ -468,11 +486,27 @@ export class FinanceManager {
     // Steady fixed daily OPEX baseline (stops, tram platforms, bus lanes, street tracks, vehicles, loans)
     const infraUpkeepByCompany = computeDailyInfraUpkeepByCompany(state);
     let fixedDailyOpex = infraUpkeepByCompany.get(company.id) ?? 0;
+    let bestMaintLevel = 0;
+    if (state.depots) {
+      for (const depot of Object.values(state.depots)) {
+        if (depot.companyId === company.id && depot.maintenanceLevel > bestMaintLevel) {
+          bestMaintLevel = depot.maintenanceLevel;
+        }
+      }
+    }
+    const maintDiscount =
+      DEPOT_CONFIG.maintenanceDiscountByLevel[
+        Math.min(bestMaintLevel, DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1)
+      ] ?? 0;
     for (const bus of Object.values(state.buses)) {
       if (bus.companyId === company.id) {
         const spec = BUS_MODELS[bus.modelId];
         if (spec) {
-          fixedDailyOpex += scaleOpexCents(spec.dailyUpkeepCents, difficulty);
+          const parkedFactor = bus.shiftState === 'in_depot' ? DEPOT_CONFIG.parkedUpkeepFactor : 1.0;
+          fixedDailyOpex +=
+            scaleOpexCents(spec.dailyUpkeepCents, difficulty) *
+            (1 - maintDiscount) *
+            parkedFactor;
         }
       }
     }

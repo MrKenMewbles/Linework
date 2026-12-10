@@ -14,6 +14,7 @@ import {
   type WorldState,
 } from '../state';
 import type { BusModelId } from '../commands';
+import { DEPOT_CONFIG, getDesiredScheduledBusCount } from '../config/balance';
 import {
   getShortestUndirectedRoadDistanceMeters,
   samplePolyline,
@@ -99,10 +100,87 @@ export function stepBuses(
   const dtMoveSec = dtSimSec * BUS_PHYSICAL_TIME_SCALE;
   const dtDwellSec = dtSimSec * BUS_DWELL_TIME_SCALE;
 
-  // Count buses per line for anti-bunching target headway
+  // Group buses per line and reconcile time-of-day fleet schedules
+  const busesByLine = new Map<string, BusState[]>();
   const busesPerLine = new Map<string, number>();
   for (const bus of Object.values(state.buses)) {
-    busesPerLine.set(bus.lineId, (busesPerLine.get(bus.lineId) ?? 0) + 1);
+    const arr = busesByLine.get(bus.lineId);
+    if (arr) arr.push(bus);
+    else busesByLine.set(bus.lineId, [bus]);
+  }
+
+  const findNearestDepot = (companyId: string, x: number, y: number) => {
+    if (!state.depots) return null;
+    let best = null;
+    let bestD2 = Infinity;
+    for (const d of Object.values(state.depots)) {
+      if (d.companyId !== companyId) continue;
+      const d2 = (d.x - x) * (d.x - x) + (d.y - y) * (d.y - y);
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = d;
+      }
+    }
+    return best;
+  };
+
+  for (const [lineId, lineBuses] of busesByLine.entries()) {
+    const line = state.lines[lineId];
+    if (!line) continue;
+    if (line.schedule?.enabled) {
+      const desired = getDesiredScheduledBusCount(line.schedule, lineBuses.length, state.simTimeSec);
+      const activeList = lineBuses.filter(
+        (b) => !b.shiftState || b.shiftState === 'in_service' || b.shiftState === 'deploying_from_depot'
+      );
+      if (activeList.length > desired) {
+        // Send excess buses (fewest onboard passengers first) back to depot
+        const candidates = activeList
+          .slice()
+          .sort((a, b) => a.passengers.length - b.passengers.length);
+        let toPark = activeList.length - desired;
+        for (const b of candidates) {
+          if (toPark <= 0) break;
+          const depot = findNearestDepot(b.companyId, b.x, b.y);
+          b.depotId = depot?.id;
+          b.shiftState = depot ? 'returning_to_depot' : 'in_depot';
+          if (!depot) {
+            b.speedMps = 0;
+            b.passengers = [];
+          }
+          toPark -= 1;
+        }
+      } else if (activeList.length < desired) {
+        // Deploy parked or returning buses back onto the line
+        let toDeploy = desired - activeList.length;
+        for (const b of lineBuses) {
+          if (toDeploy <= 0) break;
+          if (b.shiftState === 'in_depot' || b.shiftState === 'returning_to_depot') {
+            const depot = (b.depotId && state.depots?.[b.depotId]) || findNearestDepot(b.companyId, b.x, b.y);
+            if (b.shiftState === 'in_depot' && depot) {
+              b.x = depot.x;
+              b.y = depot.y;
+              b.depotId = depot.id;
+              b.shiftState = 'deploying_from_depot';
+            } else {
+              b.shiftState = 'in_service';
+            }
+            toDeploy -= 1;
+          }
+        }
+      }
+    } else {
+      // Schedule disabled: ensure all parked/returning buses return to active service
+      for (const b of lineBuses) {
+        if (b.shiftState && b.shiftState !== 'in_service') {
+          b.shiftState = 'in_service';
+        }
+      }
+    }
+
+    const activeCount = lineBuses.filter(
+      (b) => !b.shiftState || b.shiftState === 'in_service'
+    ).length;
+    busesPerLine.set(lineId, Math.max(1, activeCount));
   }
 
   for (const bus of Object.values(state.buses)) {
@@ -114,6 +192,78 @@ export function stepBuses(
     const company = state.companies[bus.companyId];
     const spec = BUS_MODELS[bus.modelId];
     if (!spec) continue;
+
+    // Handle depot shift states cleanly before regular route movement
+    if (bus.shiftState === 'in_depot') {
+      bus.speedMps = 0;
+      bus.holdingForHeadway = false;
+      bus.dwellRemainingSec = 0;
+      continue;
+    }
+    if (bus.shiftState === 'returning_to_depot') {
+      const depot = (bus.depotId && state.depots?.[bus.depotId]) || findNearestDepot(bus.companyId, bus.x, bus.y);
+      if (!depot) {
+        bus.shiftState = 'in_depot';
+        bus.speedMps = 0;
+        bus.passengers = [];
+        continue;
+      }
+      const dispatchMult =
+        DEPOT_CONFIG.dispatchSpeedMultByLevel[
+          Math.min(depot.dispatchLevel, DEPOT_CONFIG.dispatchSpeedMultByLevel.length - 1)
+        ] ?? 1.0;
+      const dx = depot.x - bus.x;
+      const dy = depot.y - bus.y;
+      const dist = Math.hypot(dx, dy);
+      const speed = (spec.maxSpeedKmh / 3.6) * 0.85 * dispatchMult;
+      const step = speed * dtMoveSec;
+      if (dist <= Math.max(14, step)) {
+        bus.x = depot.x;
+        bus.y = depot.y;
+        bus.speedMps = 0;
+        bus.passengers = [];
+        bus.shiftState = 'in_depot';
+      } else {
+        bus.x += (dx / dist) * step;
+        bus.y += (dy / dist) * step;
+        bus.angle = Math.atan2(dy, dx);
+        bus.speedMps = speed;
+      }
+      continue;
+    }
+    if (bus.shiftState === 'deploying_from_depot') {
+      const firstStop = line.stopIds.length > 0 ? state.stops[line.stopIds[0]] : undefined;
+      if (!firstStop) {
+        bus.shiftState = 'in_service';
+        continue;
+      }
+      const depot = bus.depotId ? state.depots?.[bus.depotId] : undefined;
+      const dispatchMult = depot
+        ? DEPOT_CONFIG.dispatchSpeedMultByLevel[
+            Math.min(depot.dispatchLevel, DEPOT_CONFIG.dispatchSpeedMultByLevel.length - 1)
+          ] ?? 1.0
+        : 1.0;
+      const dx = firstStop.curbX - bus.x;
+      const dy = firstStop.curbY - bus.y;
+      const dist = Math.hypot(dx, dy);
+      const speed = (spec.maxSpeedKmh / 3.6) * 0.85 * dispatchMult;
+      const step = speed * dtMoveSec;
+      if (dist <= Math.max(14, step)) {
+        bus.x = firstStop.curbX;
+        bus.y = firstStop.curbY;
+        bus.legIndex = 0;
+        bus.distanceOnLeg = 0;
+        bus.direction = 1;
+        bus.shiftState = 'in_service';
+      } else {
+        bus.x += (dx / dist) * step;
+        bus.y += (dy / dist) * step;
+        bus.angle = Math.atan2(dy, dx);
+        bus.speedMps = speed;
+      }
+      continue;
+    }
+
     const dyn = VEHICLE_DYNAMICS[bus.modelId] ?? VEHICLE_DYNAMICS.diesel;
 
     const legs = getActiveLegs(line, bus.direction);

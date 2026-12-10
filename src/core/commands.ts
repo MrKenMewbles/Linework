@@ -39,6 +39,15 @@ export interface PlannedStopDraft {
   label: string;
 }
 
+export type DepotUpgradeKind = 'capacity' | 'maintenance' | 'dispatch';
+
+export interface LineFleetSchedule {
+  enabled: boolean;
+  nightCount: number;
+  dayCount: number;
+  peakCount: number;
+}
+
 export type GameCommand =
   | {
       type: 'BUILD_STOP';
@@ -92,10 +101,20 @@ export type GameCommand =
   | { type: 'SET_COMPANY_COLOR'; companyId: string; color: string }
   | { type: 'SET_ALL_FARES'; companyId: string; fareCents: number }
   | { type: 'TOGGLE_HEADWAY_HOLD'; companyId: string; lineId: string }
+  | { type: 'SET_LINE_SCHEDULE'; companyId: string; lineId: string; schedule: LineFleetSchedule }
   | { type: 'DELETE_LINE'; companyId: string; lineId: string }
   | { type: 'BUY_BUS'; companyId: string; modelId: BusModelId; lineId: string }
   | { type: 'ASSIGN_BUS'; companyId: string; busId: string; lineId: string }
   | { type: 'SELL_BUS'; companyId: string; busId: string }
+  | {
+      type: 'BUILD_DEPOT';
+      companyId: string;
+      x: number;
+      y: number;
+      edgeId?: string;
+      name?: string;
+    }
+  | { type: 'UPGRADE_DEPOT'; companyId: string; depotId: string; upgrade: DepotUpgradeKind }
   | { type: 'UNLOCK_TILE'; companyId: string; tileKey: TileKey }
   | { type: 'TAKE_LOAN'; companyId: string; tierId: LoanTierId }
   | { type: 'REPAY_LOAN'; companyId: string; loanId: string }

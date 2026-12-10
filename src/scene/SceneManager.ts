@@ -84,6 +84,7 @@ export type InteractionTool =
   | 'inspect'
   | 'place_bus_stop'
   | 'place_tram_stop'
+  | 'place_depot'
   | 'edit_line'
   | 'plan_line';
 
@@ -121,6 +122,7 @@ export interface DebugProbeSummary {
 
 export interface SceneCallbacks {
   onClickRoadPlacement: (target: RoadPlacementTarget) => void;
+  onClickPlaceDepot?: (pt: { x: number; y: number; edgeId?: string }) => void;
   onClickStop: (stopId: string) => void;
   onClickBus?: (busId: string) => void;
   onClickLine?: (lineId: string) => void;
@@ -188,7 +190,12 @@ export class SceneManager {
   private sortedTilesBuf: TileSceneHandle[] = [];
   private tilesRoot = new THREE.Group();
   private stopsRoot = new THREE.Group();
+  private depotsRoot = new THREE.Group();
   private busesRoot = new THREE.Group();
+  private depotModels = new Map<
+    string,
+    { group: THREE.Group; signature: string; dispose: () => void }
+  >();
   private blueprintRoot = new THREE.Group();
   private lineLoadRoot = new THREE.Group();
   private debugGraphRoot = new THREE.Group();
@@ -602,6 +609,7 @@ export class SceneManager {
       this.overlaysLayer.eventsRoot,
       this.overlaysLayer.desireLinesRoot,
       this.stopsRoot,
+      this.depotsRoot,
       this.busesRoot,
       this.searchPinGroup,
       this.popupLayer.root,
@@ -765,6 +773,7 @@ export class SceneManager {
     }
     this.rebuildDebugGraphIfNeeded(roadGraph);
     this.syncStops(snapshot);
+    this.syncDepots(snapshot);
     this.lineLayer.sync(roadGraph, lines, this.cameraRig.getZoomBand());
 
     this.overlaysLayer.syncNeighbors(snapshot.unlockableNeighbors);
@@ -1567,6 +1576,138 @@ export class SceneManager {
     }
   }
 
+  private syncDepots(snapshot: GameHudSnapshot): void {
+    const depots = snapshot.depots ?? [];
+    const activeIds = new Set(depots.map((d) => d.id));
+    for (const [id, entry] of this.depotModels.entries()) {
+      if (!activeIds.has(id)) {
+        this.depotsRoot.remove(entry.group);
+        entry.dispose();
+        this.depotModels.delete(id);
+      }
+    }
+
+    for (const d of depots) {
+      const color =
+        d.companyId === snapshot.companyId
+          ? snapshot.companyColor
+          : snapshot.competitors.find((c) => c.id === d.companyId)?.color ?? '#38bdf8';
+      const signature = `${d.name}|${d.level}|${d.parkedCount}|${d.capacity}|${color}|${Math.round(d.x)}|${Math.round(d.y)}`;
+      const existing = this.depotModels.get(d.id);
+      if (existing && existing.signature === signature) continue;
+      if (existing) {
+        this.depotsRoot.remove(existing.group);
+        existing.dispose();
+      }
+
+      const group = new THREE.Group();
+      group.position.set(d.x, 0, d.y);
+      const disposables: Array<() => void> = [];
+
+      // Concrete pad
+      const padGeo = new THREE.BoxGeometry(22, 0.35, 16);
+      const padMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9 });
+      const pad = new THREE.Mesh(padGeo, padMat);
+      pad.position.set(0, 0.18, 0);
+      group.add(pad);
+      disposables.push(() => {
+        padGeo.dispose();
+        padMat.dispose();
+      });
+
+      // Main garage hall (scales slightly with level)
+      const hallW = 16 + (d.level - 1) * 2.5;
+      const hallH = 5.8 + (d.level - 1) * 0.7;
+      const hallGeo = new THREE.BoxGeometry(hallW, hallH, 11);
+      const hallMat = new THREE.MeshStandardMaterial({
+        color: 0x0f172a,
+        roughness: 0.65,
+        metalness: 0.25,
+      });
+      const hall = new THREE.Mesh(hallGeo, hallMat);
+      hall.position.set(0, hallH * 0.5 + 0.35, -1);
+      hall.castShadow = true;
+      hall.receiveShadow = true;
+      group.add(hall);
+      disposables.push(() => {
+        hallGeo.dispose();
+        hallMat.dispose();
+      });
+
+      // Company accent roof stripe
+      const stripeGeo = new THREE.BoxGeometry(hallW + 0.4, 0.7, 11.4);
+      const stripeMat = new THREE.MeshBasicMaterial({ color });
+      const stripe = new THREE.Mesh(stripeGeo, stripeMat);
+      stripe.position.set(0, hallH + 0.55, -1);
+      group.add(stripe);
+      disposables.push(() => {
+        stripeGeo.dispose();
+        stripeMat.dispose();
+      });
+
+      // 3 glowing garage bays
+      const bayGeo = new THREE.PlaneGeometry(3.4, 3.2);
+      const bayMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+      for (let i = -1; i <= 1; i++) {
+        const bay = new THREE.Mesh(bayGeo, bayMat);
+        bay.position.set(i * 4.4, 2.0, 4.55);
+        group.add(bay);
+      }
+      disposables.push(() => {
+        bayGeo.dispose();
+        bayMat.dispose();
+      });
+
+      // Floating depot label sprite
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 68;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = 'rgba(10, 17, 32, 0.94)';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(4, 4, 248, 60, 14);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = '800 22px "Inter", system-ui, sans-serif';
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${d.name} (L${d.level})`, 128, 25);
+      ctx.font = '700 18px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#fde68a';
+      ctx.fillText(`В депо: ${d.parkedCount} / ${d.capacity}`, 128, 49);
+
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const spMat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(spMat);
+      sprite.position.set(0, hallH + 9.5, 0);
+      sprite.scale.set(28, 7.5, 1);
+      sprite.renderOrder = 26;
+      group.add(sprite);
+      disposables.push(() => {
+        tex.dispose();
+        spMat.dispose();
+      });
+
+      this.depotsRoot.add(group);
+      this.depotModels.set(d.id, {
+        group,
+        signature,
+        dispose: () => {
+          for (const fn of disposables) fn();
+        },
+      });
+    }
+  }
+
   private updateStops60Fps(): void {
     const camDist = this.cameraRig.getDistance();
     for (const [id, handle] of this.stopModels.entries()) {
@@ -2316,6 +2457,18 @@ export class SceneManager {
       return;
     }
 
+    if (this.tool === 'place_depot' && groundPt) {
+      const proj = this.currentRoadGraph
+        ? projectPointToRoadGraph(this.currentRoadGraph, groundPt.x, groundPt.z, 65, false)
+        : null;
+      this.callbacks.onClickPlaceDepot?.({
+        x: proj ? proj.snapX : groundPt.x,
+        y: proj ? proj.snapY : groundPt.z,
+        edgeId: proj?.edgeId,
+      });
+      return;
+    }
+
     const isPlacingStop = this.tool === 'place_bus_stop' || this.tool === 'place_tram_stop';
 
     if (this.tool === 'inspect') {
@@ -2637,6 +2790,10 @@ export class SceneManager {
     for (const s of this.stopModels.values()) s.dispose();
     this.latestStops.clear();
     for (const b of this.busModels.values()) b.dispose();
+    for (const d of this.depotModels.values()) {
+      d.dispose();
+    }
+    this.depotModels.clear();
     this.lineLayer.dispose();
     this.popupLayer.dispose();
     this.overlaysLayer.dispose();

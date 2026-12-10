@@ -25,6 +25,7 @@ export interface AppSettings {
   graphics: GraphicsSettings;
   soundEnabled: boolean;
   hoverHintsEnabled: boolean;
+  desireArcsEnabled: boolean;
   autosaveEnabled: boolean;
   devToolsOpen: boolean;
   fpsOverlayEnabled: boolean;
@@ -122,6 +123,7 @@ export function getDefaultAppSettings(): AppSettings {
     graphics: { ...GRAPHICS_PRESETS[defaultPreset] },
     soundEnabled: true,
     hoverHintsEnabled: true,
+    desireArcsEnabled: false,
     autosaveEnabled: true,
     devToolsOpen: false,
     fpsOverlayEnabled: false,
@@ -206,6 +208,10 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.hoverHintsEnabled === 'boolean'
           ? parsed.hoverHintsEnabled
           : fallback.hoverHintsEnabled,
+      desireArcsEnabled:
+        typeof parsed.desireArcsEnabled === 'boolean'
+          ? parsed.desireArcsEnabled
+          : fallback.desireArcsEnabled,
       autosaveEnabled:
         typeof parsed.autosaveEnabled === 'boolean'
           ? parsed.autosaveEnabled

@@ -151,7 +151,7 @@ export class WorldOverlaysLayer {
 
   private desireCatchmentGroup = new THREE.Group();
   private desireArcsGroup = new THREE.Group();
-  private desireArcsVisible = true;
+  private desireArcsVisible = false;
   private animatedDesireArcs: AnimatedDesireArc[] = [];
   private desireAnimElapsedSec = 0;
   private passengerBadgeTexCache = new Map<string, THREE.CanvasTexture>();

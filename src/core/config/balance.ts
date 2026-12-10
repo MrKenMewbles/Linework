@@ -874,3 +874,57 @@ export function computeFareDemandFactor(
     Math.exp(-1.12 * fareSensitivityMult * Math.pow(ratio - 1, 1.28)),
   );
 }
+
+// =============================================================================
+// 8. DEPOTS & TIME-OF-DAY FLEET SCHEDULING
+// =============================================================================
+
+export type SchedulePeriodId = 'night' | 'day' | 'peak';
+
+export const DEPOT_CONFIG = {
+  /** First depot for a company is free so players can place their base right away */
+  firstDepotCostCents: 0,
+  /** Additional depots cost €3,000 */
+  extraDepotCostCents: 300_000,
+  /** Vehicle bay capacity per depot level (1..3) */
+  capacityByLevel: [8, 16, 28] as readonly number[],
+  /** Upgrade CAPEX for level 1->2 and 2->3 */
+  capacityUpgradeCostsCents: [250_000, 450_000] as readonly number[],
+  /** Company-wide vehicle daily upkeep discount by maintenance level (0..2) */
+  maintenanceDiscountByLevel: [0, 0.1, 0.2] as readonly number[],
+  /** Upgrade CAPEX for maintenance bay 0->1 and 1->2 */
+  maintenanceUpgradeCostsCents: [300_000, 550_000] as readonly number[],
+  /** Depot exit/return speed multiplier by dispatch level (0..2) */
+  dispatchSpeedMultByLevel: [1.0, 1.35, 1.75] as readonly number[],
+  /** Upgrade CAPEX for dispatch bay 0->1 and 1->2 */
+  dispatchUpgradeCostsCents: [180_000, 340_000] as readonly number[],
+  /** Parked in-depot buses pay only 30% of fixed daily upkeep and 0 fuel */
+  parkedUpkeepFactor: 0.3,
+} as const;
+
+/**
+ * Classifies current simulation time into Night (22:00-06:00), Peak (06:00-10:00, 16:00-20:00),
+ * or Day/Off-peak (10:00-16:00, 20:00-22:00).
+ */
+export function getSchedulePeriod(simTimeSec: number): SchedulePeriodId {
+  const hour = (((simTimeSec % 86400) + 86400) % 86400) / 3600;
+  if (hour >= 22 || hour < 6) return 'night';
+  if ((hour >= 6 && hour < 10) || (hour >= 16 && hour < 20)) return 'peak';
+  return 'day';
+}
+
+export function getDesiredScheduledBusCount(
+  schedule: { enabled: boolean; nightCount: number; dayCount: number; peakCount: number } | undefined,
+  totalAssigned: number,
+  simTimeSec: number,
+): number {
+  if (!schedule || !schedule.enabled) return totalAssigned;
+  const period = getSchedulePeriod(simTimeSec);
+  const raw =
+    period === 'night'
+      ? schedule.nightCount
+      : period === 'peak'
+        ? schedule.peakCount
+        : schedule.dayCount;
+  return Math.max(0, Math.min(totalAssigned, Math.round(raw)));
+}

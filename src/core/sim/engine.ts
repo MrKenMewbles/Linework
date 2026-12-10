@@ -97,8 +97,11 @@ import {
 } from './serialization';
 
 import {
+  DEPOT_CONFIG,
   TIME_CONFIG,
+  getDifficultyPreset,
   getStartingCashCents,
+  scaleCapexCents,
 } from '../config/balance';
 
 /** Fixed real-time simulation step (seconds) for deterministic, silky-smooth vehicle motion */
@@ -467,6 +470,87 @@ export class CoreEngine {
         return handleSetAllFares(ctx, company, cmd);
       case 'TOGGLE_HEADWAY_HOLD':
         return handleToggleHeadwayHold(ctx, company, cmd);
+      case 'SET_LINE_SCHEDULE': {
+        const line = this.state.lines[cmd.lineId];
+        if (!line) return { ok: false, reason: 'Линия не найдена' };
+        if (line.companyId !== company.id) return { ok: false, reason: 'Нельзя изменять чужую линию' };
+        const clamp = (n: number) => Math.max(0, Math.min(50, Math.round(Number.isFinite(n) ? n : 0)));
+        line.schedule = {
+          enabled: Boolean(cmd.schedule.enabled),
+          nightCount: clamp(cmd.schedule.nightCount),
+          dayCount: clamp(cmd.schedule.dayCount),
+          peakCount: clamp(cmd.schedule.peakCount),
+        };
+        return { ok: true };
+      }
+      case 'BUILD_DEPOT': {
+        if (!Number.isFinite(cmd.x) || !Number.isFinite(cmd.y)) {
+          return { ok: false, reason: 'Некорректные координаты депо' };
+        }
+        if (!this.state.depots) this.state.depots = {};
+        const ownedDepots = Object.values(this.state.depots).filter((d) => d.companyId === company.id);
+        const baseCost =
+          ownedDepots.length === 0
+            ? DEPOT_CONFIG.firstDepotCostCents
+            : DEPOT_CONFIG.extraDepotCostCents;
+        const costCents = scaleCapexCents(baseCost, this.state.city.difficulty);
+        const isSandbox = getDifficultyPreset(this.state.city.difficulty).infiniteCash;
+        if (!isSandbox && company.cashCents < costCents) {
+          return { ok: false, reason: `Недостаточно средств (нужно €${(costCents / 100).toFixed(0)})` };
+        }
+        if (costCents > 0 && !isSandbox) {
+          company.cashCents -= costCents;
+        }
+        const id = this.nextId('depot');
+        this.state.depots[id] = {
+          id,
+          companyId: company.id,
+          name: cmd.name?.trim() || `Депо #${ownedDepots.length + 1}`,
+          x: cmd.x,
+          y: cmd.y,
+          edgeId: cmd.edgeId,
+          level: 1,
+          maintenanceLevel: 0,
+          dispatchLevel: 0,
+        };
+        return { ok: true, createdId: id };
+      }
+      case 'UPGRADE_DEPOT': {
+        const depot = this.state.depots?.[cmd.depotId];
+        if (!depot) return { ok: false, reason: 'Депо не найдено' };
+        if (depot.companyId !== company.id) return { ok: false, reason: 'Нельзя улучшать чужое депо' };
+        const isSandbox = getDifficultyPreset(this.state.city.difficulty).infiniteCash;
+        let baseCost = 0;
+        if (cmd.upgrade === 'capacity') {
+          if (depot.level >= DEPOT_CONFIG.capacityByLevel.length) {
+            return { ok: false, reason: 'Максимальная вместимость депо уже достигнута' };
+          }
+          baseCost = DEPOT_CONFIG.capacityUpgradeCostsCents[depot.level - 1] ?? 0;
+        } else if (cmd.upgrade === 'maintenance') {
+          if (depot.maintenanceLevel >= DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1) {
+            return { ok: false, reason: 'Ремзона уже на максимальном уровне' };
+          }
+          baseCost = DEPOT_CONFIG.maintenanceUpgradeCostsCents[depot.maintenanceLevel] ?? 0;
+        } else if (cmd.upgrade === 'dispatch') {
+          if (depot.dispatchLevel >= DEPOT_CONFIG.dispatchSpeedMultByLevel.length - 1) {
+            return { ok: false, reason: 'Выезд из депо уже на максимальном уровне' };
+          }
+          baseCost = DEPOT_CONFIG.dispatchUpgradeCostsCents[depot.dispatchLevel] ?? 0;
+        } else {
+          return { ok: false, reason: 'Неизвестный тип улучшения депо' };
+        }
+        const costCents = scaleCapexCents(baseCost, this.state.city.difficulty);
+        if (!isSandbox && company.cashCents < costCents) {
+          return { ok: false, reason: `Недостаточно средств (нужно €${(costCents / 100).toFixed(0)})` };
+        }
+        if (costCents > 0 && !isSandbox) {
+          company.cashCents -= costCents;
+        }
+        if (cmd.upgrade === 'capacity') depot.level += 1;
+        else if (cmd.upgrade === 'maintenance') depot.maintenanceLevel += 1;
+        else if (cmd.upgrade === 'dispatch') depot.dispatchLevel += 1;
+        return { ok: true };
+      }
       case 'DELETE_LINE':
         return handleDeleteLine(ctx, company, cmd);
       case 'BUY_BUS':

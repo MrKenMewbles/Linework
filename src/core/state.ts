@@ -1,4 +1,4 @@
-import type { BusModelId, LoanTierId, SimSpeed, StopKind, TransitMode } from './commands';
+import type { BusModelId, LineFleetSchedule, LoanTierId, SimSpeed, StopKind, TransitMode } from './commands';
 import type { NormalizedTileData, RoadGraph, TileId, TileKey, Vec2 } from './types/map';
 import {
   ACTION_COST_CENTS,
@@ -602,6 +602,29 @@ export interface TransitLineState {
   issues: LineValidationIssue[];
   /** When true, line service is suspended until conflicts are resolved */
   isBroken: boolean;
+  /** Optional time-of-day fleet schedule (Night / Day / Peak active vehicle counts) */
+  schedule?: LineFleetSchedule;
+}
+
+export type BusShiftState =
+  | 'in_service'
+  | 'returning_to_depot'
+  | 'in_depot'
+  | 'deploying_from_depot';
+
+export interface DepotState {
+  id: string;
+  companyId: string;
+  name: string;
+  x: number;
+  y: number;
+  edgeId?: string;
+  /** 1..3: expands fleet bay capacity */
+  level: number;
+  /** 0..2: reduces company-wide vehicle daily upkeep (-10% / -20%) */
+  maintenanceLevel: number;
+  /** 0..2: increases depot exit/return speed (+35% / +75%) */
+  dispatchLevel: number;
 }
 
 export interface BusState {
@@ -627,6 +650,10 @@ export interface BusState {
   todayFuelCents: number;
   todayUpkeepCents: number;
   todayBoardings: number;
+  /** Depot shift lifecycle state (defaults to 'in_service') */
+  shiftState?: BusShiftState;
+  /** Assigned or target depot ID */
+  depotId?: string;
 }
 
 export type DemandLevel = 'low' | 'medium' | 'high';
@@ -777,6 +804,7 @@ export interface WorldState {
   stops: Record<string, StopState>;
   lines: Record<string, TransitLineState>;
   buses: Record<string, BusState>;
+  depots?: Record<string, DepotState>;
   companies: Record<string, CompanyState>;
   activeEvents: ActiveCityEvent[];
   reservoirs: Record<string, DemandReservoir>;
@@ -801,6 +829,7 @@ export interface LiveBusPose {
   dwelling: boolean;
   holding: boolean;
   layer?: number;
+  shiftState?: BusShiftState;
 }
 
 export interface VisualEvent {
@@ -871,6 +900,27 @@ export interface LineHudInfo {
   isBroken: boolean;
   busLaneCostCents: number;
   avgTrafficDelayMin: number;
+  schedule?: LineFleetSchedule;
+  activeBusCount?: number;
+  inDepotBusCount?: number;
+}
+
+export interface DepotHudInfo {
+  id: string;
+  companyId: string;
+  name: string;
+  x: number;
+  y: number;
+  level: number;
+  capacity: number;
+  parkedCount: number;
+  maintenanceLevel: number;
+  maintenanceDiscountPct: number;
+  dispatchLevel: number;
+  dispatchSpeedMult: number;
+  nextCapacityCostCents: number | null;
+  nextMaintenanceCostCents: number | null;
+  nextDispatchCostCents: number | null;
 }
 
 export interface BusHudInfo {
@@ -892,6 +942,7 @@ export interface BusHudInfo {
   todayRevenueCents: number;
   todayCostCents: number;
   todayBoardings: number;
+  shiftState?: BusShiftState;
 }
 
 export interface CompetitorHudInfo {
@@ -935,6 +986,7 @@ export interface GameHudSnapshot {
   stops: StopHudInfo[];
   lines: LineHudInfo[];
   buses: BusHudInfo[];
+  depots?: DepotHudInfo[];
   competitors: CompetitorHudInfo[];
   loans: CompanyLoan[];
   todayLedger: DailyLedger;
@@ -961,6 +1013,7 @@ export interface SerializedSaveData {
   unlockedTileKeys: TileKey[];
   /** Edge IDs equipped with dedicated bus lanes */
   busLaneEdgeIds?: string[];
+  depots?: Record<string, DepotState>;
   companies: Record<
     string,
     Pick<
@@ -1022,6 +1075,7 @@ export interface SerializedSaveData {
     headwayHoldEnabled: boolean;
     utilization: number;
     activeSinceSimSec: number;
+    schedule?: LineFleetSchedule;
   }>;
   buses: Array<{
     id: string;

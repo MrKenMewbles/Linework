@@ -23,9 +23,11 @@ import {
   TRANSIT_MODE_LABELS,
   computeFareDemandFactor,
   getDifficultyPreset,
+  getSchedulePeriod,
   type DifficultyId,
   type GameHudSnapshot,
   type LineEditDemandOverlay,
+  type LineFleetSchedule,
   type StopHudInfo,
   type TransitMode,
 } from '../../../core';
@@ -37,6 +39,7 @@ import { ColorPickerField } from '../ColorPickerField';
 
 interface LinesPanelProps {
   cashCents: number;
+  simTimeSec?: number;
   difficulty?: DifficultyId;
   isSandbox?: boolean;
   myLines: GameHudSnapshot['lines'];
@@ -66,6 +69,7 @@ interface LinesPanelProps {
   onOpenLineStats: (lineId: string) => void;
   onSetLineLoadMap: (lineId: string) => void;
   onToggleHeadwayHold: (lineId: string) => void;
+  onSetLineSchedule?: (lineId: string, schedule: LineFleetSchedule) => void;
   onBuildBusLane: (lineId: string) => void;
   onDeleteLine: (lineId: string) => void;
   onOpenShop: () => void;
@@ -73,6 +77,7 @@ interface LinesPanelProps {
 
 export const LinesPanel: React.FC<LinesPanelProps> = ({
   cashCents,
+  simTimeSec = 27000,
   difficulty,
   isSandbox = false,
   myLines,
@@ -102,6 +107,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   onOpenLineStats,
   onSetLineLoadMap,
   onToggleHeadwayHold,
+  onSetLineSchedule,
   onBuildBusLane,
   onDeleteLine,
   onOpenShop,
@@ -649,6 +655,113 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Time-of-Day Fleet Schedule (Night / Day / Peak) */}
+            {isSelectedLineMine && onSetLineSchedule && selectedLine.busCount > 0 && (() => {
+              const total = selectedLine.busCount;
+              const sched: LineFleetSchedule = selectedLine.schedule ?? {
+                enabled: false,
+                nightCount: Math.max(1, Math.floor(total * 0.4)),
+                dayCount: Math.max(1, Math.ceil(total * 0.7)),
+                peakCount: total,
+              };
+              const curPeriod = getSchedulePeriod(simTimeSec);
+              const activeCount = selectedLine.activeBusCount ?? total;
+              const inDepotCount = selectedLine.inDepotBusCount ?? 0;
+
+              const updateSched = (patch: Partial<LineFleetSchedule>) => {
+                onSetLineSchedule(selectedLine.id, { ...sched, ...patch });
+              };
+
+              const rows: Array<{
+                key: 'nightCount' | 'dayCount' | 'peakCount';
+                period: 'night' | 'day' | 'peak';
+                label: string;
+                hours: string;
+                value: number;
+              }> = [
+                { key: 'nightCount', period: 'night', label: 'Ночь', hours: '22–06', value: Math.min(total, sched.nightCount) },
+                { key: 'dayCount', period: 'day', label: 'День', hours: '10–16', value: Math.min(total, sched.dayCount) },
+                { key: 'peakCount', period: 'peak', label: 'Пик', hours: '06–10/16–20', value: Math.min(total, sched.peakCount) },
+              ];
+
+              return (
+                <div className="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                      <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span>График выпуска</span>
+                      <InfoTip text="Задайте число машин для ночи, дня и часов пик. Лишний транспорт сам уезжает в депо (экономия 70% обслуживания и 100% топлива)." />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => updateSched({ enabled: !sched.enabled })}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
+                        sched.enabled
+                          ? 'bg-sky-500 text-slate-950 border-sky-400'
+                          : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                      }`}
+                    >
+                      {sched.enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                  </div>
+
+                  {sched.enabled && (
+                    <>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {rows.map((r) => {
+                          const isCurrent = curPeriod === r.period;
+                          return (
+                            <div
+                              key={r.key}
+                              className={`p-1.5 rounded-lg border text-center space-y-1 ${
+                                isCurrent
+                                  ? 'bg-sky-500/15 border-sky-400/50'
+                                  : 'bg-slate-950/70 border-slate-800'
+                              }`}
+                            >
+                              <div className="text-[10px] font-semibold text-white leading-none">
+                                {r.label}
+                              </div>
+                              <div className="text-[9px] text-slate-400 leading-none">{r.hours}</div>
+                              <div className="flex items-center justify-center gap-1 pt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={r.value <= 0}
+                                  onClick={() => updateSched({ [r.key]: Math.max(0, r.value - 1) })}
+                                  className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-white flex items-center justify-center cursor-pointer"
+                                  aria-label={`Меньше машин: ${r.label}`}
+                                >
+                                  <Minus className="w-2.5 h-2.5" />
+                                </button>
+                                <span className="font-mono tabular-nums text-xs font-bold text-white w-4 text-center">
+                                  {r.value}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={r.value >= total}
+                                  onClick={() => updateSched({ [r.key]: Math.min(total, r.value + 1) })}
+                                  className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-white flex items-center justify-center cursor-pointer"
+                                  aria-label={`Больше машин: ${r.label}`}
+                                >
+                                  <Plus className="w-2.5 h-2.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono tabular-nums">
+                        <span>На линии: {activeCount}/{total}</span>
+                        {inDepotCount > 0 && (
+                          <span className="text-amber-300">В депо: {inDepotCount} (−70% OPEX)</span>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Analytics & Map Load Row */}
             <div className="grid grid-cols-2 gap-1.5">

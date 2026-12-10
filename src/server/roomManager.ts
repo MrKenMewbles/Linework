@@ -453,6 +453,72 @@ export function validateGameCommand(
       if (!isNonEmptyStr(c.lineId, 64)) return { ok: false, reason: 'Не указана линия' };
       return { ok: true, command: { type: 'TOGGLE_HEADWAY_HOLD', companyId, lineId: c.lineId } };
 
+    case 'SET_LINE_SCHEDULE': {
+      if (!isNonEmptyStr(c.lineId, 64) || !c.schedule || typeof c.schedule !== 'object') {
+        return { ok: false, reason: 'Некорректный график линии' };
+      }
+      const s = c.schedule as Record<string, unknown>;
+      if (
+        !isFiniteNum(s.nightCount) ||
+        !isFiniteNum(s.dayCount) ||
+        !isFiniteNum(s.peakCount)
+      ) {
+        return { ok: false, reason: 'Некорректные значения графика' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'SET_LINE_SCHEDULE',
+          companyId,
+          lineId: c.lineId,
+          schedule: {
+            enabled: Boolean(s.enabled),
+            nightCount: Math.max(0, Math.min(50, Math.round(s.nightCount))),
+            dayCount: Math.max(0, Math.min(50, Math.round(s.dayCount))),
+            peakCount: Math.max(0, Math.min(50, Math.round(s.peakCount))),
+          },
+        },
+      };
+    }
+
+    case 'BUILD_DEPOT': {
+      if (!isFiniteNum(c.x) || !isFiniteNum(c.y)) {
+        return { ok: false, reason: 'Некорректные координаты депо' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'BUILD_DEPOT',
+          companyId,
+          x: c.x,
+          y: c.y,
+          edgeId: isNonEmptyStr(c.edgeId, 96) ? c.edgeId : undefined,
+          name:
+            typeof c.name === 'string'
+              ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64)
+              : undefined,
+        },
+      };
+    }
+
+    case 'UPGRADE_DEPOT': {
+      if (
+        !isNonEmptyStr(c.depotId, 64) ||
+        (c.upgrade !== 'capacity' && c.upgrade !== 'maintenance' && c.upgrade !== 'dispatch')
+      ) {
+        return { ok: false, reason: 'Некорректные параметры улучшения депо' };
+      }
+      return {
+        ok: true,
+        command: {
+          type: 'UPGRADE_DEPOT',
+          companyId,
+          depotId: c.depotId,
+          upgrade: c.upgrade,
+        },
+      };
+    }
+
     case 'DELETE_LINE':
       if (!isNonEmptyStr(c.lineId, 64)) return { ok: false, reason: 'Не указана линия' };
       return { ok: true, command: { type: 'DELETE_LINE', companyId, lineId: c.lineId } };

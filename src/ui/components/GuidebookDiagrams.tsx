@@ -27,55 +27,73 @@ export const GuideDiagram: React.FC<{ id: GuideDiagramId }> = ({ id }) => {
   switch (id) {
     case 'catchment_transfer':
       return (
-        <DiagramFrame caption="Каждая остановка собирает спрос в радиусе 280 м. Если остановки двух линий ближе 150 м — возникает пересадка и сетевой эффект.">
-          <svg viewBox="0 0 460 156" className="w-full h-auto" role="img" aria-label="Зоны притяжения 280 м и пересадка 150 м">
-            {/* Subtle city grid */}
-            <g stroke="#1e293b" strokeWidth="1" opacity="0.6">
-              <line x1="20" y1="30" x2="440" y2="30" />
-              <line x1="20" y1="78" x2="440" y2="78" />
-              <line x1="20" y1="126" x2="440" y2="126" />
-              <line x1="90" y1="10" x2="90" y2="146" />
-              <line x1="230" y1="10" x2="230" y2="146" />
-              <line x1="370" y1="10" x2="370" y2="146" />
+        <DiagramFrame caption="Если остановки двух линий находятся в пределах 150 м друг от друга, пассажиры переходят между ними пешком (бесплатно внутри компании) — это кратно расширяет охват сети.">
+          <svg viewBox="0 0 520 184" className="w-full h-auto" role="img" aria-label="Схема пересадки в стиле метро: две линии и зона пересадки 150 м">
+            {/* Subtle metro grid */}
+            <g stroke="#1e293b" strokeWidth="1" opacity="0.45">
+              <line x1="20" y1="92" x2="500" y2="92" />
+              <line x1="244" y1="14" x2="244" y2="148" />
             </g>
 
-            {/* Line 1 horizontal */}
-            <line x1="30" y1="78" x2="265" y2="78" stroke="#10b981" strokeWidth="5" strokeLinecap="round" />
-            <rect x="34" y="54" width="28" height="16" rx="4" fill="#10b981" />
-            <text x="48" y="65" textAnchor="middle" fill="#020617" fontSize="10" fontWeight="800" fontFamily="monospace">M1</text>
+            {/* Dashed <=150m transfer zone around the crossing */}
+            <circle
+              cx="236"
+              cy="92"
+              r="42"
+              fill="#f59e0b"
+              fillOpacity="0.14"
+              stroke="#f59e0b"
+              strokeWidth="1.8"
+              strokeDasharray="6 4"
+            />
 
-            {/* Line 2 vertical/diagonal */}
-            <line x1="295" y1="16" x2="295" y2="142" stroke="#38bdf8" strokeWidth="5" strokeLinecap="round" />
-            <rect x="305" y="18" width="28" height="16" rx="4" fill="#38bdf8" />
-            <text x="319" y="29" textAnchor="middle" fill="#020617" fontSize="10" fontWeight="800" fontFamily="monospace">M2</text>
+            {/* Horizontal Line M1 (4 stations) */}
+            <line x1="46" y1="92" x2="366" y2="92" stroke="#10b981" strokeWidth="6" strokeLinecap="round" />
+            <rect x="20" y="64" width="32" height="20" rx="5" fill="#10b981" />
+            <text x="36" y="78" textAnchor="middle" fill="#020617" fontSize="11.5" fontWeight="800" fontFamily="monospace">M1</text>
 
-            {/* Catchment 280m around Stop A */}
-            <circle cx="135" cy="78" r="52" fill="#10b981" fillOpacity="0.12" stroke="#10b981" strokeWidth="1.5" strokeDasharray="5 4" />
-            <line x1="135" y1="78" x2="173" y2="43" stroke="#34d399" strokeWidth="1.2" strokeDasharray="3 2" />
-            <text x="157" y="42" fill="#6ee7b7" fontSize="9.5" fontWeight="700" fontFamily="monospace">280 м</text>
+            {/* Vertical Line M2 (4 stations) */}
+            <line x1="264" y1="20" x2="264" y2="146" stroke="#38bdf8" strokeWidth="6" strokeLinecap="round" />
+            <rect x="278" y="16" width="32" height="20" rx="5" fill="#38bdf8" />
+            <text x="294" y="30" textAnchor="middle" fill="#020617" fontSize="11.5" fontWeight="800" fontFamily="monospace">M2</text>
 
-            {/* Houses / POI dots inside catchment */}
-            <rect x="102" y="48" width="9" height="9" rx="2" fill="#94a3b8" />
-            <rect x="115" y="96" width="9" height="9" rx="2" fill="#94a3b8" />
-            <rect x="155" y="94" width="9" height="9" rx="2" fill="#94a3b8" />
-            <circle cx="108" cy="68" r="4" fill="#fbbf24" />
+            {/* Small station circles on M1 (4 stations) */}
+            {[54, 130, 210, 356].map((x) => (
+              <circle key={`m1-${x}`} cx={x} cy="92" r={x === 210 ? 7.5 : 5.5} fill="#0a1120" stroke="#10b981" strokeWidth="3" />
+            ))}
 
-            {/* Stop A */}
-            <circle cx="135" cy="78" r="7" fill="#0f172a" stroke="#10b981" strokeWidth="3" />
+            {/* Small station circles on M2 (4 stations) */}
+            {[24, 58, 92, 140].map((y) => (
+              <circle key={`m2-${y}`} cx="264" cy={y} r={y === 92 ? 7.5 : 5.5} fill="#0a1120" stroke="#38bdf8" strokeWidth="3" />
+            ))}
 
-            {/* Transfer zone <= 150m */}
-            <circle cx="268" cy="78" r="34" fill="#38bdf8" fillOpacity="0.12" stroke="#38bdf8" strokeWidth="1.2" strokeDasharray="4 3" />
-            <line x1="242" y1="78" x2="295" y2="78" stroke="#f8fafc" strokeWidth="2" strokeDasharray="3 3" />
-            <circle cx="242" cy="78" r="6.5" fill="#0f172a" stroke="#10b981" strokeWidth="3" />
-            <circle cx="295" cy="78" r="6.5" fill="#0f172a" stroke="#38bdf8" strokeWidth="3" />
-            <rect x="239" y="92" width="58" height="16" rx="4" fill="#0f172a" stroke="#38bdf8" strokeWidth="1" />
-            <text x="268" y="103" textAnchor="middle" fill="#7dd3fc" fontSize="9.5" fontWeight="700" fontFamily="monospace">≤ 150 м</text>
+            {/* Pedestrian transfer walkway + simple walker icon between M1(210,92) and M2(264,92) */}
+            <line x1="219" y1="92" x2="255" y2="92" stroke="#fde68a" strokeWidth="2.5" strokeDasharray="3 3" />
+            {/* Minimalist walker icon above transfer bridge */}
+            <g transform="translate(237, 68)" stroke="#fde68a" strokeWidth="1.8" strokeLinecap="round" fill="none">
+              <circle cx="0" cy="-6" r="2.6" fill="#fde68a" stroke="none" />
+              <line x1="0" y1="-3" x2="0" y2="3" />
+              <line x1="-4" y1="0" x2="4" y2="-1" />
+              <line x1="0" y1="3" x2="-3.5" y2="8" />
+              <line x1="0" y1="3" x2="3.5" y2="8" />
+            </g>
 
-            {/* Synergy callout box */}
-            <rect x="342" y="46" width="108" height="64" rx="8" fill="#0f172a" stroke="#334155" strokeWidth="1" />
-            <text x="396" y="65" textAnchor="middle" fill="#38bdf8" fontSize="14" fontWeight="800" fontFamily="monospace">×2.4 сеть</text>
-            <text x="396" y="81" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">Поток растёт</text>
-            <text x="396" y="94" textAnchor="middle" fill="#cbd5e1" fontSize="9.5">на обеих линиях</text>
+            {/* <= 150m badge below intersection */}
+            <rect x="200" y="110" width="72" height="20" rx="5" fill="#451a03" stroke="#f59e0b" strokeWidth="1" />
+            <text x="236" y="124" textAnchor="middle" fill="#fcd34d" fontSize="11" fontWeight="800" fontFamily="monospace">≤ 150 м</text>
+
+            {/* Network synergy callout */}
+            <rect x="386" y="54" width="122" height="72" rx="10" fill="#0f172a" stroke="#334155" strokeWidth="1.2" />
+            <text x="447" y="76" textAnchor="middle" fill="#38bdf8" fontSize="14" fontWeight="800" fontFamily="monospace">×2.4 сеть</text>
+            <text x="447" y="95" textAnchor="middle" fill="#e2e8f0" fontSize="11" fontWeight="600">Сетевой эффект</text>
+            <text x="447" y="111" textAnchor="middle" fill="#94a3b8" fontSize="10">поток растёт у обеих</text>
+
+            {/* Clean bottom legend */}
+            <rect x="16" y="154" width="488" height="24" rx="6" fill="#0f172a" stroke="#1e293b" />
+            <circle cx="32" cy="166" r="4.5" fill="#0a1120" stroke="#10b981" strokeWidth="2.2" />
+            <text x="43" y="170" fill="#cbd5e1" fontSize="10.5">Станция (охват 280 м)</text>
+            <circle cx="196" cy="166" r="5" fill="#f59e0b" fillOpacity="0.2" stroke="#f59e0b" strokeWidth="1.4" strokeDasharray="3 2" />
+            <text x="208" y="170" fill="#fcd34d" fontSize="10.5">Зона пешей пересадки (≤ 150 м)</text>
           </svg>
         </DiagramFrame>
       );

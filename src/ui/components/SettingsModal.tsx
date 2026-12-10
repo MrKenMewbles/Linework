@@ -310,6 +310,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(hoverHintsEnabled) => onChange({ ...settings, hoverHintsEnabled })}
               />
               <ToggleRow
+                title="3D-дуги спроса"
+                description="Показывает дуги направлений спроса при выборе остановок (выключено по умолчанию)"
+                checked={settings.desireArcsEnabled}
+                onChange={(desireArcsEnabled) => onChange({ ...settings, desireArcsEnabled })}
+              />
+              <ToggleRow
                 title="Автосохранение в браузере"
                 description="Периодически сохраняет одиночную игру в локальное хранилище (каждые 60 сек)"
                 checked={settings.autosaveEnabled}

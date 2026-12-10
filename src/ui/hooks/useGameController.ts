@@ -90,12 +90,14 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
   const [followBus, setFollowBusState] = useState(false);
   const [overlayMode, setOverlayModeState] = useState<OverlayMapMode>('none');
-  const [desireArcsVisible, setDesireArcsVisible] = useState(true);
+  const [settings, setSettingsState] = useState<AppSettings>(() => loadAppSettings());
+  const [desireArcsVisible, setDesireArcsVisible] = useState<boolean>(
+    () => loadAppSettings().desireArcsEnabled
+  );
   const [hiddenLineIds, setHiddenLineIds] = useState<string[]>([]);
   const [debugGraphVisible, setDebugGraphVisible] = useState(false);
   const [debugProbe, setDebugProbe] = useState<DebugProbeSummary | null>(null);
   const [hoverHint, setHoverHint] = useState<string | null>(null);
-  const [settings, setSettingsState] = useState<AppSettings>(() => loadAppSettings());
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [lineStatsModalLineId, setLineStatsModalLineId] = useState<string | null>(null);
   const [stopStatsModalStopId, setStopStatsModalStopId] = useState<string | null>(null);
@@ -138,7 +140,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const fareDraftDirtyRef = useRef<boolean>(false);
   const lastAnalyticsRefreshMsRef = useRef<number>(0);
   const overlayModeRef = useRef<OverlayMapMode>('none');
-  const desireArcsVisibleRef = useRef<boolean>(true);
+  const desireArcsVisibleRef = useRef<boolean>(settings.desireArcsEnabled);
   const hiddenLineIdsRef = useRef<string[]>([]);
   const lastOverlayRefreshMsRef = useRef<number>(0);
 
@@ -161,6 +163,11 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
           typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
         settingsRef.current = next;
         saveAppSettings(next);
+        if (next.desireArcsEnabled !== desireArcsVisibleRef.current) {
+          desireArcsVisibleRef.current = next.desireArcsEnabled;
+          setDesireArcsVisible(next.desireArcsEnabled);
+          sceneRef.current?.setDesireArcsVisible(next.desireArcsEnabled);
+        }
         return next;
       });
     },
@@ -170,6 +177,9 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const resetSettings = useCallback(() => {
     const defaults = getDefaultAppSettings();
     settingsRef.current = defaults;
+    desireArcsVisibleRef.current = defaults.desireArcsEnabled;
+    setDesireArcsVisible(defaults.desireArcsEnabled);
+    sceneRef.current?.setDesireArcsVisible(defaults.desireArcsEnabled);
     saveAppSettings(defaults);
     setSettingsState(defaults);
   }, []);
@@ -492,6 +502,20 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     pendingCityRef.current = null;
 
     const scene = new SceneManager(host, () => transport.getLiveBusPoses(), {
+      onClickPlaceDepot: (pt) => {
+        void sendCommand({
+          type: 'BUILD_DEPOT',
+          x: pt.x,
+          y: pt.y,
+          edgeId: pt.edgeId,
+        }).then((res) => {
+          if (res.ok) {
+            soundRef.current?.playRouteConnected();
+            pushToast('Депо построено! Автобусы вне смены будут заезжать сюда.', 'success');
+            setTool('inspect');
+          }
+        });
+      },
       onClickRoadPlacement: (target) => {
         if (toolRef.current === 'place_bus_stop' || toolRef.current === 'place_tram_stop') {
           if (!target.isValidStopSpot) {
@@ -1001,13 +1025,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   );
 
   const toggleDesireArcs = useCallback(() => {
-    setDesireArcsVisible((prev) => {
-      const next = !prev;
-      desireArcsVisibleRef.current = next;
-      sceneRef.current?.setDesireArcsVisible(next);
-      return next;
-    });
-  }, []);
+    updateSettings((prev) => ({ ...prev, desireArcsEnabled: !prev.desireArcsEnabled }));
+  }, [updateSettings]);
 
   const toggleLineVisibility = useCallback((lineId: string) => {
     setHiddenLineIds((prev) => {
@@ -1207,6 +1226,24 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     },
     toggleHeadwayHold: (lineId: string) =>
       void sendCommand({ type: 'TOGGLE_HEADWAY_HOLD', lineId }),
+    setLineSchedule: (
+      lineId: string,
+      schedule: { enabled: boolean; nightCount: number; dayCount: number; peakCount: number }
+    ) => void sendCommand({ type: 'SET_LINE_SCHEDULE', lineId, schedule }),
+    upgradeDepot: (depotId: string, upgrade: 'capacity' | 'maintenance' | 'dispatch') => {
+      void sendCommand({ type: 'UPGRADE_DEPOT', depotId, upgrade }).then((res) => {
+        if (res.ok) {
+          soundRef.current?.playRouteConnected();
+          const label =
+            upgrade === 'capacity'
+              ? 'Вместимость депо увеличена'
+              : upgrade === 'maintenance'
+                ? 'Ремзона улучшена (снижены расходы на обслуживание)'
+                : 'Ускорен выезд и возврат транспорта';
+          pushToast(label, 'success');
+        }
+      });
+    },
     buildBusLane: (lineId: string) => {
       void sendCommand({ type: 'BUILD_BUS_LANE', lineId }).then((res) => {
         if (res.ok) {

@@ -1,0 +1,170 @@
+import React from 'react';
+import { Building2, Crosshair, Gauge, Plus, Wrench } from 'lucide-react';
+import { DEPOT_CONFIG, scaleCapexCents, type DepotHudInfo, type DifficultyId } from '../../../core';
+import { fmtEuro } from '../../utils/format';
+
+interface DepotSectionProps {
+  depots: DepotHudInfo[];
+  cashCents: number;
+  difficulty?: DifficultyId;
+  isSandbox?: boolean;
+  isPlacingDepot: boolean;
+  onStartPlaceDepot: () => void;
+  onUpgradeDepot: (depotId: string, upgrade: 'capacity' | 'maintenance' | 'dispatch') => void;
+  onFocusDepot: (x: number, y: number) => void;
+}
+
+export const DepotSection: React.FC<DepotSectionProps> = ({
+  depots,
+  cashCents,
+  difficulty,
+  isSandbox = false,
+  isPlacingDepot,
+  onStartPlaceDepot,
+  onUpgradeDepot,
+  onFocusDepot,
+}) => {
+  const nextDepotCost =
+    depots.length === 0
+      ? DEPOT_CONFIG.firstDepotCostCents
+      : scaleCapexCents(DEPOT_CONFIG.extraDepotCostCents, difficulty);
+  const canAffordNew = isSandbox || cashCents >= nextDepotCost;
+
+  return (
+    <div className="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+          <Building2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>Депо ({depots.length})</span>
+        </div>
+        <button
+          type="button"
+          disabled={!canAffordNew}
+          onClick={onStartPlaceDepot}
+          className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+            isPlacingDepot
+              ? 'bg-amber-400 text-slate-950 border-amber-300'
+              : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/50 text-amber-200'
+          }`}
+        >
+          <Plus className="w-3 h-3" />
+          <span>
+            {isPlacingDepot
+              ? 'Кликните на карту'
+              : depots.length === 0
+                ? 'Поставить (бесплатно)'
+                : `Новое (${isSandbox ? '∞' : fmtEuro(nextDepotCost)})`}
+          </span>
+        </button>
+      </div>
+
+      {depots.length === 0 ? (
+        <p className="text-[11px] text-slate-400 leading-snug">
+          Поставьте первое депо бесплатно: автобусы вне смены (по графику «Ночь / День / Пик») будут
+          заезжать сюда, экономя 70% обслуживания и 100% топлива.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {depots.map((d) => (
+            <div
+              key={d.id}
+              className="p-2.5 rounded-lg bg-slate-950/75 border border-slate-800 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">
+                    {d.name}{' '}
+                    <span className="text-[10px] font-mono text-amber-300">L{d.level}</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 font-mono tabular-nums">
+                    В депо: {d.parkedCount}/{d.capacity} · Ремзона −{d.maintenanceDiscountPct}% · Выезд ×
+                    {d.dispatchSpeedMult.toFixed(2)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onFocusDepot(d.x, d.y)}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 cursor-pointer shrink-0"
+                  title="Показать депо на карте"
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  disabled={
+                    d.nextCapacityCostCents === null ||
+                    (!isSandbox && cashCents < d.nextCapacityCostCents)
+                  }
+                  onClick={() => onUpgradeDepot(d.id, 'capacity')}
+                  className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
+                  title="Увеличить вместимость депо (8 → 16 → 28)"
+                >
+                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
+                    <Building2 className="w-2.5 h-2.5 text-sky-400" />
+                    Места
+                  </div>
+                  <div className="font-mono text-[9px] text-sky-300 mt-0.5">
+                    {d.nextCapacityCostCents === null
+                      ? 'МАКС'
+                      : isSandbox
+                        ? '∞'
+                        : fmtEuro(d.nextCapacityCostCents)}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    d.nextMaintenanceCostCents === null ||
+                    (!isSandbox && cashCents < d.nextMaintenanceCostCents)
+                  }
+                  onClick={() => onUpgradeDepot(d.id, 'maintenance')}
+                  className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
+                  title="Ремзона: снижает суточное обслуживание всего автопарка (-10% / -20%)"
+                >
+                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
+                    <Wrench className="w-2.5 h-2.5 text-emerald-400" />
+                    Ремзона
+                  </div>
+                  <div className="font-mono text-[9px] text-emerald-300 mt-0.5">
+                    {d.nextMaintenanceCostCents === null
+                      ? 'МАКС'
+                      : isSandbox
+                        ? '∞'
+                        : fmtEuro(d.nextMaintenanceCostCents)}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    d.nextDispatchCostCents === null ||
+                    (!isSandbox && cashCents < d.nextDispatchCostCents)
+                  }
+                  onClick={() => onUpgradeDepot(d.id, 'dispatch')}
+                  className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
+                  title="Ускоряет выезд и возврат автобусов при смене графика (+35% / +75%)"
+                >
+                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
+                    <Gauge className="w-2.5 h-2.5 text-amber-400" />
+                    Выезд
+                  </div>
+                  <div className="font-mono text-[9px] text-amber-300 mt-0.5">
+                    {d.nextDispatchCostCents === null
+                      ? 'МАКС'
+                      : isSandbox
+                        ? '∞'
+                        : fmtEuro(d.nextDispatchCostCents)}
+                  </div>
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
