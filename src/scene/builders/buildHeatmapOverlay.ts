@@ -687,14 +687,14 @@ export function buildLineLoadOverlayGroup(
   analytics.legs.forEach((leg, idx) => {
     if (leg.polyline.length < 2) return;
     const { hex, css } = getLoadColor(leg.loadFactorPct);
-    const width = 3.8 + Math.min(2.6, (leg.loadFactorPct / 100) * 2.4);
+    const width = 1.7 + Math.min(0.9, (leg.loadFactorPct / 100) * 0.9);
 
-    const lateralOffset = 3.1;
+    const lateralOffset = 1.85;
     const ribbonY = 0.62 + (leg.direction === 'return' ? 0.04 : 0) + (idx % 3) * 0.006;
 
     const backingGeo = buildFlatTransitRibbonGeometry(
       leg.polyline,
-      width + 1.5,
+      width + 0.55,
       ribbonY - 0.03,
       lateralOffset
     );
@@ -702,7 +702,7 @@ export function buildLineLoadOverlayGroup(
       const backingMat = new THREE.MeshBasicMaterial({
         color: 0x090f1d,
         transparent: true,
-        opacity: 0.62,
+        opacity: 0.45,
         depthWrite: false,
       });
       const backingMesh = new THREE.Mesh(backingGeo, backingMat);
@@ -724,7 +724,7 @@ export function buildLineLoadOverlayGroup(
       const ribMat = new THREE.MeshBasicMaterial({
         color: hex,
         transparent: true,
-        opacity: 0.9,
+        opacity: 0.92,
         depthWrite: false,
       });
       const mesh = new THREE.Mesh(ribGeo, ribMat);
@@ -741,8 +741,8 @@ export function buildLineLoadOverlayGroup(
       ribbonY + 0.045,
       lateralOffset,
       20,
-      Math.max(0.95, width * 0.33),
-      Math.max(2.3, width * 0.8)
+      Math.max(0.65, width * 0.3),
+      Math.max(1.6, width * 0.72)
     );
     if (chevGeo) {
       const chevMat = new THREE.MeshBasicMaterial({
@@ -797,8 +797,8 @@ export function buildLineLoadOverlayGroup(
         depthWrite: false,
       });
       const oSprite = new THREE.Sprite(oMat);
-      oSprite.position.set(p0.x + snx * 5.2, 13.5, p0.y + sny * 5.2);
-      oSprite.scale.set(11.5, 11.5, 1);
+      oSprite.position.set(p0.x + snx * 3.8, 10.5, p0.y + sny * 3.8);
+      oSprite.scale.set(7.5, 7.5, 1);
       oSprite.renderOrder = 27;
       group.add(oSprite);
       disposables.push(() => {
@@ -845,7 +845,7 @@ export function buildLineLoadOverlayGroup(
     }
     placedBadges.push({ x: bx, z: bz, y: by });
 
-    const dotGeo = new THREE.CircleGeometry(2.1, 14);
+    const dotGeo = new THREE.CircleGeometry(1.3, 14);
     dotGeo.rotateX(-Math.PI / 2);
     const dotMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
@@ -961,7 +961,7 @@ export function buildLineLoadOverlayGroup(
     });
     const sp = new THREE.Sprite(spMat);
     sp.position.set(bx, by, bz);
-    sp.scale.set(54, 18.2, 1);
+    sp.scale.set(44, 14.8, 1);
     sp.renderOrder = 29;
     group.add(sp);
     disposables.push(() => {

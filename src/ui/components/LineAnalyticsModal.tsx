@@ -89,91 +89,107 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/75"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2.5 pt-safe pb-safe sm:p-4 bg-slate-950/75"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[92dvh] sm:max-h-[88dvh] flex flex-col rounded-2xl bg-[#0D1628] border border-slate-700/90 text-slate-100 shadow-2xl overflow-hidden"
+        className="w-full max-w-4xl max-h-[90dvh] sm:max-h-[88dvh] flex flex-col rounded-2xl bg-[#0D1628] border border-slate-700/90 text-slate-100 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 sm:px-5 py-2.5 sm:py-3.5 landscape:py-2.5 border-b border-slate-800 bg-slate-900/80 shrink-0">
-          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
-            <span
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl flex items-center justify-center text-slate-950 font-mono font-bold text-xs sm:text-sm shrink-0"
-              style={{ backgroundColor: analytics.color }}
-            >
-              {analytics.code}
-            </span>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 sm:gap-2">
-                <ModeGlyph mode={analytics.mode} className="w-4 h-4 text-sky-300 shrink-0" />
-                <h2 className="text-sm sm:text-base font-bold text-white truncate">
-                  {analytics.name}
-                </h2>
-                {analytics.isLoop && (
-                  <span
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[10px] font-medium text-sky-300 shrink-0"
-                    title="Замкнутый / кольцевой оборот"
-                  >
-                    <Repeat className="w-3 h-3" />
-                    Круг
-                  </span>
-                )}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 px-3.5 sm:px-5 py-2.5 sm:py-3.5 landscape:py-2.5 border-b border-slate-800 bg-slate-900/80 shrink-0">
+          <div className="flex items-center justify-between gap-2 min-w-0 sm:flex-1">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
+              <span
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl flex items-center justify-center text-slate-950 font-mono font-bold text-xs sm:text-sm shrink-0"
+                style={{ backgroundColor: analytics.color }}
+              >
+                {analytics.code}
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 sm:gap-2">
+                  <ModeGlyph mode={analytics.mode} className="w-4 h-4 text-sky-300 shrink-0" />
+                  <h2 className="text-sm sm:text-base font-bold text-white truncate">
+                    {analytics.name}
+                  </h2>
+                  {analytics.isLoop && (
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[10px] font-medium text-sky-300 shrink-0"
+                      title="Замкнутый / кольцевой оборот"
+                    >
+                      <Repeat className="w-3 h-3" />
+                      Круг
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] sm:text-xs text-slate-400 truncate">
+                  {modeMeta.name} · Тариф €{(analytics.fareCents / 100).toFixed(2)}/км ·{' '}
+                  {analytics.busCount} ед. на линии
+                </p>
               </div>
-              <p className="text-[11px] sm:text-xs text-slate-400 truncate">
-                {modeMeta.name} · Тариф €{(analytics.fareCents / 100).toFixed(2)}/км ·{' '}
-                {analytics.busCount} ед. на линии
-              </p>
             </div>
+
+            {/* Mobile pinned top-right close button */}
+            <button
+              type="button"
+              onClick={onClose}
+              className="sm:hidden min-w-[40px] min-h-[40px] -mr-1 flex items-center justify-center rounded-xl bg-slate-800/80 text-slate-200 hover:text-white active:bg-slate-700 shrink-0 cursor-pointer"
+              aria-label="Закрыть статистику линии"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5 sm:gap-2 shrink-0">
             {onOpenModeSplit && (
               <button
                 type="button"
                 onClick={() => onOpenModeSplit(analytics.lineId)}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-2 sm:py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap min-w-0"
                 title="Почему пассажиры выбирают эту линию или личные авто"
               >
-                <Compass className="w-3.5 h-3.5 text-emerald-300" />
-                <span>Выбор пассажиров</span>
+                <Compass className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                <span className="hidden sm:inline">Выбор пассажиров</span>
+                <span className="sm:hidden truncate">Выбор</span>
               </button>
             )}
             {onFocusLine && (
               <button
                 type="button"
                 onClick={() => onFocusLine(analytics.lineId)}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/60 text-sky-200 text-xs font-semibold transition-colors cursor-pointer"
+                className="flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-2 sm:py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/60 text-sky-200 text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap min-w-0"
                 title="Перейти к этой линии на 3D-карте"
               >
-                <Crosshair className="w-3.5 h-3.5 text-sky-300" />
-                <span>На карте</span>
+                <Crosshair className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                <span className="truncate">На карте</span>
               </button>
             )}
             <button
+              type="button"
               onClick={() => {
                 onToggleLoadMap(analytics.lineId);
                 if (!isLoadMapActive) onClose();
               }}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+              className={`flex items-center justify-center gap-1.5 px-2 sm:px-3 py-2 sm:py-1.5 rounded-xl border text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap min-w-0 ${
                 isLoadMapActive
                   ? 'bg-emerald-500 text-slate-950 border-emerald-400'
                   : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
               }`}
               title="Показать пассажиропоток (пас/ч) по каждому участку этой линии на 3D-карте"
             >
-              <Activity className="w-3.5 h-3.5" />
+              <Activity className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">
                 {isLoadMapActive ? 'Нагрузка на карте: ВКЛ' : 'Поток на карте (пас/ч)'}
               </span>
-              <span className="sm:hidden">
-                {isLoadMapActive ? 'Поток: ВКЛ' : 'Поток (пас/ч)'}
+              <span className="sm:hidden truncate">
+                {isLoadMapActive ? 'Поток: ВКЛ' : 'Поток'}
               </span>
             </button>
+            {/* Desktop top-right close button */}
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              className="hidden sm:flex p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
               aria-label="Закрыть статистику линии"
             >
               <X className="w-4 h-4" />

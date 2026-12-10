@@ -137,6 +137,7 @@ export interface SceneCallbacks {
 
 interface BusRenderEntry {
   id: string;
+  lineId: string;
   modelId: BusModelId;
   lineColor: string;
   lineCode: string;
@@ -203,6 +204,7 @@ export class SceneManager {
 
   private blueprintHandle: OverlayMeshHandle | null = null;
   private lineLoadHandle: OverlayMeshHandle | null = null;
+  private lineLoadActiveLineId: string | null = null;
   private hasActiveBlueprintStops = false;
   private hasActiveEditOverlay = false;
   private planMode: TransitMode = 'bus';
@@ -855,6 +857,7 @@ export class SceneManager {
       this.lineLoadHandle.dispose();
       this.lineLoadHandle = null;
     }
+    this.lineLoadActiveLineId = analytics ? analytics.lineId : null;
     if (analytics) {
       this.lineLoadHandle = buildLineLoadOverlayGroup(analytics);
       this.lineLoadRoot.add(this.lineLoadHandle.group);
@@ -863,6 +866,10 @@ export class SceneManager {
       this.lineLayer.setVisible(false);
     } else {
       this.lineLayer.setVisible(!this.debugGraphVisible);
+    }
+    for (const entry of this.busModels.values()) {
+      entry.group.visible =
+        !this.lineLoadActiveLineId || entry.lineId === this.lineLoadActiveLineId;
     }
   }
 
@@ -1629,6 +1636,7 @@ export class SceneManager {
         const initialY = p.layer && p.layer > 0 ? 0.35 + p.layer * 0.4 : 0.45;
         entry = {
           id: p.id,
+          lineId: p.lineId,
           modelId: p.modelId,
           lineColor: p.lineColor,
           lineCode: p.lineCode,
@@ -1653,6 +1661,13 @@ export class SceneManager {
         this.busModels.set(p.id, entry);
         this.busesRoot.add(entry.group);
         newlyCreated = true;
+      }
+
+      entry.lineId = p.lineId;
+      const shouldBeVisible =
+        !this.lineLoadActiveLineId || p.lineId === this.lineLoadActiveLineId;
+      if (entry.group.visible !== shouldBeVisible) {
+        entry.group.visible = shouldBeVisible;
       }
 
       if (entry.headlightBeamMesh && entry.headlightBeamMesh.visible !== showHeadlightBeams) {
