@@ -619,6 +619,9 @@ export interface DepotState {
   x: number;
   y: number;
   edgeId?: string;
+  buildingId?: string;
+  footprint?: Vec2[];
+  heightMeters?: number;
   /** 1..3: expands fleet bay capacity */
   level: number;
   /** 0..2: reduces company-wide vehicle daily upkeep (-10% / -20%) */
@@ -911,6 +914,9 @@ export interface DepotHudInfo {
   name: string;
   x: number;
   y: number;
+  buildingId?: string;
+  footprint?: Vec2[];
+  heightMeters?: number;
   level: number;
   capacity: number;
   parkedCount: number;

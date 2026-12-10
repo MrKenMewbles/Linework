@@ -13,6 +13,7 @@ export * from './sim/analytics';
 export * from './sim/transitGraph';
 export * from './sim/traffic';
 export * from './sim/engine';
+export * from './sim/depotUtils';
 export * from './economy/finance';
 export * from './economy/loans';
 export * from './economy/progression';

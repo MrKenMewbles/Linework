@@ -56,6 +56,7 @@ export default function App() {
     modeSplitAnalytics,
     globalFareDraft,
     vehicleShopOpen,
+    pendingDepotCandidate,
     debugGraphVisible,
     toggleDebugGraph,
     debugProbe,
@@ -161,6 +162,7 @@ export default function App() {
           toasts={toasts}
           globalFareDraft={globalFareDraft}
           vehicleShopOpen={vehicleShopOpen}
+          pendingDepotCandidate={pendingDepotCandidate}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenArchitecture={() => setArchOpen(true)}
           onOpenTutorial={() => setTutorialOpen(true)}

@@ -493,6 +493,7 @@ export function validateGameCommand(
           x: c.x,
           y: c.y,
           edgeId: isNonEmptyStr(c.edgeId, 96) ? c.edgeId : undefined,
+          buildingId: isNonEmptyStr(c.buildingId, 96) ? c.buildingId : undefined,
           name:
             typeof c.name === 'string'
               ? c.name.replace(/[<>&"'`\x00-\x1F\x7F]/g, '').trim().slice(0, 64)

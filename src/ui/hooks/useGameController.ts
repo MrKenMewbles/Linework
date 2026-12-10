@@ -8,6 +8,7 @@ import {
   searchMapWorld,
   type BusModelId,
   type CityConfig,
+  type DepotCandidateEval,
   type GameCommand,
   type GameHudSnapshot,
   type LineDetailedAnalytics,
@@ -114,6 +115,9 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   );
   const [globalFareDraft, setGlobalFareDraft] = useState<number>(DEFAULT_FARE_CENTS);
   const [vehicleShopOpen, setVehicleShopOpen] = useState(false);
+  const [pendingDepotCandidate, setPendingDepotCandidate] = useState<DepotCandidateEval | null>(
+    null
+  );
   const [initialRoomCode] = useState<string>(() => readRoomCodeFromUrl());
   const [multiplayer, setMultiplayer] = useState<MultiplayerSessionInfo | null>(null);
   const [hasSavedGame, setHasSavedGame] = useState(() => {
@@ -488,6 +492,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setModeSplitAnalytics(null);
     setGlobalFareDraft(DEFAULT_FARE_CENTS);
     setVehicleShopOpen(false);
+    setPendingDepotCandidate(null);
     lineEditor.resetLineEditor();
     blueprint.resetPlan();
   }, [blueprint.resetPlan, lineEditor.resetLineEditor]);
@@ -502,19 +507,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     pendingCityRef.current = null;
 
     const scene = new SceneManager(host, () => transport.getLiveBusPoses(), {
-      onClickPlaceDepot: (pt) => {
-        void sendCommand({
-          type: 'BUILD_DEPOT',
-          x: pt.x,
-          y: pt.y,
-          edgeId: pt.edgeId,
-        }).then((res) => {
-          if (res.ok) {
-            soundRef.current?.playRouteConnected();
-            pushToast('Депо построено! Автобусы вне смены будут заезжать сюда.', 'success');
-            setTool('inspect');
-          }
-        });
+      onSelectDepotCandidate: (candidate) => {
+        if (!candidate.ok) {
+          soundRef.current?.playError();
+          pushToast(candidate.reason ?? 'Здание не подходит для переоборудования в депо', 'warn');
+          return;
+        }
+        soundRef.current?.playStopPlaced();
+        setPendingDepotCandidate(candidate);
+        scene.setPendingDepotPreview(candidate);
       },
       onClickRoadPlacement: (target) => {
         if (toolRef.current === 'place_bus_stop' || toolRef.current === 'place_tram_stop') {
@@ -986,6 +987,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       if (next !== 'edit_line' && next !== 'inspect' && lineEditor.editingLineIdRef.current) {
         lineEditor.closeLineEditor();
       }
+      if (next !== 'place_depot') {
+        setPendingDepotCandidate(null);
+        sceneRef.current?.setPendingDepotPreview(null);
+      }
       toolRef.current = next;
       setToolState(next);
       sceneRef.current?.setTool(next);
@@ -1230,6 +1235,38 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       lineId: string,
       schedule: { enabled: boolean; nightCount: number; dayCount: number; peakCount: number }
     ) => void sendCommand({ type: 'SET_LINE_SCHEDULE', lineId, schedule }),
+    confirmPendingDepot: () => {
+      const cand = pendingDepotCandidate;
+      if (!cand || !cand.ok || cand.centroidX === undefined || cand.centroidY === undefined) {
+        return;
+      }
+      void sendCommand({
+        type: 'BUILD_DEPOT',
+        x: cand.centroidX,
+        y: cand.centroidY,
+        edgeId: cand.edgeId,
+        buildingId: cand.buildingId,
+        footprint: cand.footprint,
+        heightMeters: cand.heightMeters,
+      }).then((res) => {
+        if (res.ok) {
+          soundRef.current?.playRouteConnected();
+          pushToast(
+            'Здание переоборудовано в депо! Автобусы вне смены будут заезжать сюда.',
+            'success'
+          );
+          setPendingDepotCandidate(null);
+          setHoverHint(null);
+          sceneRef.current?.setPendingDepotPreview(null);
+          setTool('inspect');
+        }
+      });
+    },
+    cancelPendingDepot: () => {
+      setPendingDepotCandidate(null);
+      setHoverHint(null);
+      sceneRef.current?.setPendingDepotPreview(null);
+    },
     upgradeDepot: (depotId: string, upgrade: 'capacity' | 'maintenance' | 'dispatch') => {
       void sendCommand({ type: 'UPGRADE_DEPOT', depotId, upgrade }).then((res) => {
         if (res.ok) {
@@ -1238,7 +1275,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
             upgrade === 'capacity'
               ? 'Вместимость депо увеличена'
               : upgrade === 'maintenance'
-                ? 'Ремзона улучшена (снижены расходы на обслуживание)'
+                ? 'Мастерская улучшена (снижены расходы на техобслуживание автопарка)'
                 : 'Ускорен выезд и возврат транспорта';
           pushToast(label, 'success');
         }
@@ -1400,6 +1437,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     modeSplitAnalytics,
     globalFareDraft,
     vehicleShopOpen,
+    pendingDepotCandidate,
     debugGraphVisible,
     toggleDebugGraph,
     debugProbe,

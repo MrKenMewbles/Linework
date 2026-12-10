@@ -112,6 +112,9 @@ export type GameCommand =
       x: number;
       y: number;
       edgeId?: string;
+      buildingId?: string;
+      footprint?: Array<{ x: number; y: number }>;
+      heightMeters?: number;
       name?: string;
     }
   | { type: 'UPGRADE_DEPOT'; companyId: string; depotId: string; upgrade: DepotUpgradeKind }

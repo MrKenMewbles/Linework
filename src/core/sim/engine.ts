@@ -103,6 +103,7 @@ import {
   getStartingCashCents,
   scaleCapexCents,
 } from '../config/balance';
+import { evaluateBuildingForDepot } from './depotUtils';
 
 /** Fixed real-time simulation step (seconds) for deterministic, silky-smooth vehicle motion */
 export const FIXED_DT_REAL_SEC = TIME_CONFIG.fixedDtRealSec;
@@ -488,6 +489,20 @@ export class CoreEngine {
           return { ok: false, reason: 'Некорректные координаты депо' };
         }
         if (!this.state.depots) this.state.depots = {};
+        const occupied = new Set<string>();
+        for (const d of Object.values(this.state.depots)) {
+          if (d.buildingId) occupied.add(d.buildingId);
+        }
+        const evalRes = evaluateBuildingForDepot(
+          Object.values(this.state.tiles),
+          this.state.roadGraph,
+          occupied,
+          cmd.x,
+          cmd.y
+        );
+        if (!evalRes.ok) {
+          return { ok: false, reason: evalRes.reason ?? 'Здание не подходит под депо' };
+        }
         const ownedDepots = Object.values(this.state.depots).filter((d) => d.companyId === company.id);
         const baseCost =
           ownedDepots.length === 0
@@ -506,9 +521,12 @@ export class CoreEngine {
           id,
           companyId: company.id,
           name: cmd.name?.trim() || `Депо #${ownedDepots.length + 1}`,
-          x: cmd.x,
-          y: cmd.y,
-          edgeId: cmd.edgeId,
+          x: evalRes.centroidX ?? cmd.x,
+          y: evalRes.centroidY ?? cmd.y,
+          edgeId: evalRes.edgeId ?? cmd.edgeId,
+          buildingId: evalRes.buildingId ?? cmd.buildingId,
+          footprint: evalRes.footprint ?? cmd.footprint,
+          heightMeters: evalRes.heightMeters ?? cmd.heightMeters,
           level: 1,
           maintenanceLevel: 0,
           dispatchLevel: 0,

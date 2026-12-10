@@ -108,14 +108,24 @@ function getLabelTier(roadClass: RoadClass): LabelTier {
 function findNearestRoadAlignment(
   x: number,
   y: number,
-  roads: RawRoadSegment[]
-): { angleRad: number; widthMeters: number; dist: number } | null {
-  let bestDistSq = 28 * 28;
+  roads: RawRoadSegment[],
+  preferredName?: string
+): { x: number; y: number; angleRad: number; widthMeters: number; dist: number } | null {
+  const targetName = preferredName?.trim().toLowerCase();
+  let bestScore = Infinity;
+  let bestX = x;
+  let bestY = y;
   let bestAngle = 0;
   let bestWidth = 7.0;
+  let bestDist = Infinity;
   let found = false;
 
   for (const road of roads) {
+    if (road.roadClass === 'pedestrian' || road.roadClass === 'service' || road.roadClass === 'tram') {
+      continue;
+    }
+    const nameMatch =
+      Boolean(targetName) && road.name?.trim().toLowerCase() === targetName;
     const pts = road.points;
     for (let i = 0; i < pts.length - 1; i++) {
       const a = pts[i];
@@ -123,22 +133,29 @@ function findNearestRoadAlignment(
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const lenSq = dx * dx + dy * dy;
-      if (lenSq < 16) continue;
+      // Ignore tiny stub/turnaround segments (< 10m) that often run perpendicular to avenues
+      if (lenSq < 100) continue;
       const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / lenSq));
       const px = a.x + dx * t;
       const py = a.y + dy * t;
-      const dSq = (x - px) * (x - px) + (y - py) * (y - py);
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
+      const d = Math.hypot(x - px, y - py);
+      if (d > 28) continue;
+      // Strongly prefer segments belonging to the same named street
+      const score = nameMatch ? d * 0.25 : d + 18;
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = px;
+        bestY = py;
         bestAngle = Math.atan2(dy, dx);
         bestWidth = road.widthMeters;
+        bestDist = d;
         found = true;
       }
     }
   }
 
   return found
-    ? { angleRad: bestAngle, widthMeters: bestWidth, dist: Math.sqrt(bestDistSq) }
+    ? { x: bestX, y: bestY, angleRad: bestAngle, widthMeters: bestWidth, dist: bestDist }
     : null;
 }
 
@@ -146,37 +163,37 @@ function extractRoadCandidates(tile: NormalizedTileData): LabelCandidate[] {
   const candidates: LabelCandidate[] = [];
 
   for (const anchor of tile.streetLabels) {
-    if (!anchor.name || anchor.name.trim().length < 2) continue;
+    const trimmed = anchor.name?.trim() ?? '';
+    if (trimmed.length < 2) continue;
     let angleRad = anchor.angleRad;
     let roadWidth = DEFAULT_WIDTH_BY_CLASS[anchor.roadClass] ?? 7.0;
+    let cx = anchor.x;
+    let cy = anchor.y;
 
+    const match = findNearestRoadAlignment(anchor.x, anchor.y, tile.roads, trimmed);
     if (angleRad === undefined || !Number.isFinite(angleRad)) {
-      const match = findNearestRoadAlignment(anchor.x, anchor.y, tile.roads);
-      if (match) {
-        angleRad = match.angleRad;
-        roadWidth = match.widthMeters;
-      } else {
-        angleRad = 0;
-      }
-    } else {
-      const match = findNearestRoadAlignment(anchor.x, anchor.y, tile.roads);
-      if (match && match.dist < 14) {
-        roadWidth = match.widthMeters;
-      }
+      if (!match) continue;
+      angleRad = match.angleRad;
+      roadWidth = match.widthMeters;
+      cx = match.x;
+      cy = match.y;
+    } else if (match && match.dist < 14) {
+      roadWidth = match.widthMeters;
     }
 
     candidates.push({
-      name: anchor.name.trim(),
+      name: trimmed,
       roadClass: anchor.roadClass,
-      x: anchor.x,
-      y: anchor.y,
+      x: cx,
+      y: cy,
       angleRad,
       roadWidthMeters: roadWidth,
     });
   }
 
   for (const road of tile.roads) {
-    if (!road.name || road.name.trim().length < 2) continue;
+    const trimmed = road.name?.trim() ?? '';
+    if (trimmed.length < 2) continue;
     if (
       road.roadClass === 'pedestrian' ||
       road.roadClass === 'service' ||
@@ -187,24 +204,37 @@ function extractRoadCandidates(tile: NormalizedTileData): LabelCandidate[] {
     const pts = road.points;
     if (pts.length < 2) continue;
 
-    let bestSegIdx = -1;
-    let bestSegLen = 0;
+    let totalLen = 0;
+    const segLens: number[] = [];
     for (let i = 0; i < pts.length - 1; i++) {
       const segLen = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
-      if (segLen > bestSegLen) {
-        bestSegLen = segLen;
-        bestSegIdx = i;
-      }
+      segLens.push(segLen);
+      totalLen += segLen;
     }
-    if (bestSegIdx < 0 || bestSegLen < 28) continue;
+    const minNeededLen = Math.max(36, Math.min(64, trimmed.length * 2.4));
+    if (totalLen < minNeededLen) continue;
 
-    const a = pts[bestSegIdx];
-    const b = pts[bestSegIdx + 1];
+    // Sample midpoint along the road polyline so curved European streets still get labeled
+    const halfLen = totalLen * 0.5;
+    let acc = 0;
+    let midIdx = 0;
+    let midT = 0.5;
+    for (let i = 0; i < segLens.length; i++) {
+      if (acc + segLens[i] >= halfLen && segLens[i] > 1e-3) {
+        midIdx = i;
+        midT = (halfLen - acc) / segLens[i];
+        break;
+      }
+      acc += segLens[i];
+    }
+
+    const a = pts[midIdx];
+    const b = pts[midIdx + 1];
     candidates.push({
-      name: road.name.trim(),
+      name: trimmed,
       roadClass: road.roadClass,
-      x: (a.x + b.x) * 0.5,
-      y: (a.y + b.y) * 0.5,
+      x: a.x + (b.x - a.x) * midT,
+      y: a.y + (b.y - a.y) * midT,
       angleRad: Math.atan2(b.y - a.y, b.x - a.x),
       roadWidthMeters: road.widthMeters,
     });
@@ -235,7 +265,7 @@ export function buildTileStreetLabelsGroup(
 
   const candidates = extractRoadCandidates(tile);
   const placedCoords: Array<{ x: number; y: number; nameKey: string }> = [];
-  const MAX_PER_TILE = isMobile ? 28 : 48;
+  const MAX_PER_TILE = isMobile ? 44 : 72;
 
   const probeCanvas = document.createElement('canvas');
   const probeCtx = probeCanvas.getContext('2d')!;
@@ -254,11 +284,11 @@ export function buildTileStreetLabelsGroup(
     const nameKey = anchor.name.toLowerCase();
 
     const sameNameTooClose = placedCoords.some(
-      (o) => o.nameKey === nameKey && Math.hypot(o.x - anchor.x, o.y - anchor.y) < 260
+      (o) => o.nameKey === nameKey && Math.hypot(o.x - anchor.x, o.y - anchor.y) < 210
     );
     if (sameNameTooClose) continue;
 
-    const minDist = CLASS_PRIORITY[anchor.roadClass] >= 4 ? 85 : 68;
+    const minDist = CLASS_PRIORITY[anchor.roadClass] >= 4 ? 68 : 52;
     if (placedCoords.some((o) => Math.hypot(o.x - anchor.x, o.y - anchor.y) < minDist)) {
       continue;
     }
@@ -386,13 +416,13 @@ export function buildTileStreetLabelsGroup(
       depthTest: true,
       depthWrite: false,
       polygonOffset: true,
-      polygonOffsetFactor: -3,
-      polygonOffsetUnits: -3,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
     });
 
     instancedMesh = new THREE.InstancedMesh(sharedGeo, shaderMat, packed.length);
     instancedMesh.frustumCulled = false;
-    instancedMesh.renderOrder = 7;
+    instancedMesh.renderOrder = 10;
 
     // Order minor -> major so major street labels draw on top when crossing
     const ordered = [...packed].sort(
@@ -405,10 +435,10 @@ export function buildTileStreetLabelsGroup(
       const aspect = spec.pxW / spec.pxH;
       const baseHeight =
         anchor.roadClass === 'motorway' || anchor.roadClass === 'primary'
-          ? Math.max(7.2, Math.min(9.6, anchor.roadWidthMeters * 0.85))
+          ? Math.max(7.6, Math.min(10.0, anchor.roadWidthMeters * 0.9))
           : anchor.roadClass === 'secondary'
-            ? Math.max(6.2, Math.min(8.4, anchor.roadWidthMeters * 0.82))
-            : Math.max(5.0, Math.min(7.0, anchor.roadWidthMeters * 0.78));
+            ? Math.max(6.5, Math.min(8.8, anchor.roadWidthMeters * 0.85))
+            : Math.max(5.4, Math.min(7.4, anchor.roadWidthMeters * 0.82));
       const baseWidth = baseHeight * aspect;
 
       const u0 = spec.atlasX / ATLAS_WIDTH;
@@ -416,9 +446,9 @@ export function buildTileStreetLabelsGroup(
       const vTop = 1 - spec.atlasY / atlasHeight;
       const vBot = 1 - (spec.atlasY + spec.pxH) / atlasHeight;
       uvRectAttr.setXYZW(i, u0, vBot, uW, vTop - vBot);
-      opacityAttr.setX(i, 0.94);
+      opacityAttr.setX(i, 0.95);
 
-      tmpPos.set(anchor.x, 0.22, anchor.y);
+      tmpPos.set(anchor.x, 0.36, anchor.y);
       tmpEuler.set(0, -anchor.angleRad, 0);
       tmpQuat.setFromEuler(tmpEuler);
       tmpScale.set(baseWidth, 1, baseHeight);
@@ -481,15 +511,19 @@ export function buildTileStreetLabelsGroup(
     lastYaw = cameraYaw;
 
     const opByTier: Record<LabelTier, number> = {
-      major: THREE.MathUtils.clamp((1650 - distance) / 340, 0.55, 0.98),
-      secondary: THREE.MathUtils.clamp((1180 - distance) / 260, 0.35, 0.95),
+      major: THREE.MathUtils.clamp((1900 - distance) / 340, 0.6, 0.98),
+      secondary: THREE.MathUtils.clamp((1450 - distance) / 280, 0.45, 0.96),
       tertiary:
-        detailMode === 'major' ? 0 : THREE.MathUtils.clamp((740 - distance) / 190, 0, 0.92),
+        detailMode === 'major'
+          ? THREE.MathUtils.clamp((820 - distance) / 220, 0, 0.85)
+          : THREE.MathUtils.clamp((1050 - distance) / 220, 0, 0.94),
       minor:
-        detailMode === 'major' ? 0 : THREE.MathUtils.clamp((480 - distance) / 150, 0, 0.88),
+        detailMode === 'major'
+          ? 0
+          : THREE.MathUtils.clamp((720 - distance) / 180, 0, 0.9),
     };
 
-    const zoomScale = THREE.MathUtils.clamp(0.86 + distance / 760, 0.92, 2.15);
+    const zoomScale = THREE.MathUtils.clamp(0.88 + distance / 740, 0.94, 2.2);
     const scaleChanged = Math.abs(zoomScale - lastZoomScale) > 0.004;
     if (scaleChanged) {
       lastZoomScale = zoomScale;
@@ -512,7 +546,7 @@ export function buildTileStreetLabelsGroup(
 
       if (scaleChanged || nextFlipped !== item.isFlipped) {
         item.isFlipped = nextFlipped;
-        tmpPos.set(item.x, 0.22, item.z);
+        tmpPos.set(item.x, 0.36, item.z);
         tmpEuler.set(0, item.isFlipped ? -item.baseAngleRad + Math.PI : -item.baseAngleRad, 0);
         tmpQuat.setFromEuler(tmpEuler);
         tmpScale.set(item.baseWidth * zoomScale, 1, item.baseHeight * zoomScale);

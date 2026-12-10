@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   debugCompareRoadPaths,
+  evaluateBuildingForDepot,
   projectPointToRoadGraph,
+  type DepotCandidateEval,
   type BlueprintLineForecast,
   type BusModelId,
   type DebugPathComparison,
@@ -122,7 +124,7 @@ export interface DebugProbeSummary {
 
 export interface SceneCallbacks {
   onClickRoadPlacement: (target: RoadPlacementTarget) => void;
-  onClickPlaceDepot?: (pt: { x: number; y: number; edgeId?: string }) => void;
+  onSelectDepotCandidate?: (candidate: DepotCandidateEval) => void;
   onClickStop: (stopId: string) => void;
   onClickBus?: (busId: string) => void;
   onClickLine?: (lineId: string) => void;
@@ -191,7 +193,12 @@ export class SceneManager {
   private tilesRoot = new THREE.Group();
   private stopsRoot = new THREE.Group();
   private depotsRoot = new THREE.Group();
+  private depotPreviewRoot = new THREE.Group();
   private busesRoot = new THREE.Group();
+  private tileDataByKey = new Map<TileKey, NormalizedTileData>();
+  private occupiedDepotBuildingIds = new Set<string>();
+  private depotPreviewHandle: { group: THREE.Group; signature: string; dispose: () => void } | null = null;
+  private pendingDepotCandidate: DepotCandidateEval | null = null;
   private depotModels = new Map<
     string,
     { group: THREE.Group; signature: string; dispose: () => void }
@@ -610,6 +617,7 @@ export class SceneManager {
       this.overlaysLayer.desireLinesRoot,
       this.stopsRoot,
       this.depotsRoot,
+      this.depotPreviewRoot,
       this.busesRoot,
       this.searchPinGroup,
       this.popupLayer.root,
@@ -627,6 +635,7 @@ export class SceneManager {
   }
 
   mountTile(tile: NormalizedTileData, ignoreOneWay = false): void {
+    this.tileDataByKey.set(tile.tileKey, tile);
     if (this.tileHandles.has(tile.tileKey)) return;
     const handle = buildTileGroup(
       tile,
@@ -1413,6 +1422,76 @@ export class SceneManager {
       this.lastHoverDesireKey = null;
       this.callbacks.onHoverStopPlacement?.(null);
     }
+    if (tool !== 'place_depot') {
+      this.pendingDepotCandidate = null;
+      this.renderDepotPreview(null, false);
+    }
+  }
+
+  setPendingDepotPreview(candidate: DepotCandidateEval | null): void {
+    this.pendingDepotCandidate = candidate;
+    this.renderDepotPreview(candidate, Boolean(candidate));
+  }
+
+  private renderDepotPreview(candidate: DepotCandidateEval | null, locked: boolean): void {
+    const sig = candidate?.buildingId
+      ? `${candidate.buildingId}|${candidate.ok ? '1' : '0'}|${locked ? 'L' : 'H'}`
+      : 'none';
+    if (this.depotPreviewHandle && this.depotPreviewHandle.signature === sig) return;
+    if (this.depotPreviewHandle) {
+      this.depotPreviewRoot.remove(this.depotPreviewHandle.group);
+      this.depotPreviewHandle.dispose();
+      this.depotPreviewHandle = null;
+    }
+    if (!candidate || !candidate.footprint || candidate.footprint.length < 3) return;
+
+    const group = new THREE.Group();
+    const disposables: Array<() => void> = [];
+    const pts = candidate.footprint;
+    const shape = new THREE.Shape();
+    shape.moveTo(pts[0].x, -pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      shape.lineTo(pts[i].x, -pts[i].y);
+    }
+    shape.closePath();
+
+    const h = Math.max(5.5, (candidate.heightMeters ?? 8) + 1.0);
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
+    geo.rotateX(-Math.PI / 2);
+    const color = candidate.ok ? (locked ? 0xfbbf24 : 0x10b981) : 0xf43f5e;
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: locked ? 0.58 : 0.42,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.y = 0.25;
+    mesh.renderOrder = 24;
+    group.add(mesh);
+
+    const edgesGeo = new THREE.EdgesGeometry(geo);
+    const edgesMat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.95 });
+    const edges = new THREE.LineSegments(edgesGeo, edgesMat);
+    edges.position.y = 0.28;
+    edges.renderOrder = 25;
+    group.add(edges);
+
+    disposables.push(() => {
+      geo.dispose();
+      mat.dispose();
+      edgesGeo.dispose();
+      edgesMat.dispose();
+    });
+
+    this.depotPreviewRoot.add(group);
+    this.depotPreviewHandle = {
+      group,
+      signature: sig,
+      dispose: () => {
+        for (const fn of disposables) fn();
+      },
+    };
   }
 
   setSelectedStopId(stopId: string | null): void {
@@ -1578,6 +1657,11 @@ export class SceneManager {
 
   private syncDepots(snapshot: GameHudSnapshot): void {
     const depots = snapshot.depots ?? [];
+    this.occupiedDepotBuildingIds.clear();
+    for (const d of depots) {
+      if (d.buildingId) this.occupiedDepotBuildingIds.add(d.buildingId);
+    }
+
     const activeIds = new Set(depots.map((d) => d.id));
     for (const [id, entry] of this.depotModels.entries()) {
       if (!activeIds.has(id)) {
@@ -1592,7 +1676,7 @@ export class SceneManager {
         d.companyId === snapshot.companyId
           ? snapshot.companyColor
           : snapshot.competitors.find((c) => c.id === d.companyId)?.color ?? '#38bdf8';
-      const signature = `${d.name}|${d.level}|${d.parkedCount}|${d.capacity}|${color}|${Math.round(d.x)}|${Math.round(d.y)}`;
+      const signature = `${d.name}|${d.level}|${d.parkedCount}|${d.capacity}|${color}|${Math.round(d.x)}|${Math.round(d.y)}|${d.buildingId ?? ''}`;
       const existing = this.depotModels.get(d.id);
       if (existing && existing.signature === signature) continue;
       if (existing) {
@@ -1601,62 +1685,86 @@ export class SceneManager {
       }
 
       const group = new THREE.Group();
-      group.position.set(d.x, 0, d.y);
       const disposables: Array<() => void> = [];
+      let labelHeight = 14;
 
-      // Concrete pad
-      const padGeo = new THREE.BoxGeometry(22, 0.35, 16);
-      const padMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9 });
-      const pad = new THREE.Mesh(padGeo, padMat);
-      pad.position.set(0, 0.18, 0);
-      group.add(pad);
-      disposables.push(() => {
-        padGeo.dispose();
-        padMat.dispose();
-      });
+      if (d.footprint && d.footprint.length >= 3) {
+        // Converted existing building: extrude its exact OSM footprint slightly taller so it cleanly wraps the building
+        const shape = new THREE.Shape();
+        shape.moveTo(d.footprint[0].x, -d.footprint[0].y);
+        for (let i = 1; i < d.footprint.length; i++) {
+          shape.lineTo(d.footprint[i].x, -d.footprint[i].y);
+        }
+        shape.closePath();
 
-      // Main garage hall (scales slightly with level)
-      const hallW = 16 + (d.level - 1) * 2.5;
-      const hallH = 5.8 + (d.level - 1) * 0.7;
-      const hallGeo = new THREE.BoxGeometry(hallW, hallH, 11);
-      const hallMat = new THREE.MeshStandardMaterial({
-        color: 0x0f172a,
-        roughness: 0.65,
-        metalness: 0.25,
-      });
-      const hall = new THREE.Mesh(hallGeo, hallMat);
-      hall.position.set(0, hallH * 0.5 + 0.35, -1);
-      hall.castShadow = true;
-      hall.receiveShadow = true;
-      group.add(hall);
-      disposables.push(() => {
-        hallGeo.dispose();
-        hallMat.dispose();
-      });
+        const h = Math.max(6.5, (d.heightMeters ?? 8) + 0.9 + (d.level - 1) * 0.6);
+        labelHeight = h + 9.5;
 
-      // Company accent roof stripe
-      const stripeGeo = new THREE.BoxGeometry(hallW + 0.4, 0.7, 11.4);
-      const stripeMat = new THREE.MeshBasicMaterial({ color });
-      const stripe = new THREE.Mesh(stripeGeo, stripeMat);
-      stripe.position.set(0, hallH + 0.55, -1);
-      group.add(stripe);
-      disposables.push(() => {
-        stripeGeo.dispose();
-        stripeMat.dispose();
-      });
+        const bodyGeo = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
+        bodyGeo.rotateX(-Math.PI / 2);
+        const bodyMat = new THREE.MeshStandardMaterial({
+          color: 0x0f172a,
+          roughness: 0.6,
+          metalness: 0.3,
+        });
+        const body = new THREE.Mesh(bodyGeo, bodyMat);
+        body.position.y = 0.2;
+        body.castShadow = true;
+        body.receiveShadow = true;
+        group.add(body);
 
-      // 3 glowing garage bays
-      const bayGeo = new THREE.PlaneGeometry(3.4, 3.2);
-      const bayMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
-      for (let i = -1; i <= 1; i++) {
-        const bay = new THREE.Mesh(bayGeo, bayMat);
-        bay.position.set(i * 4.4, 2.0, 4.55);
-        group.add(bay);
+        const roofGeo = new THREE.ShapeGeometry(shape);
+        roofGeo.rotateX(-Math.PI / 2);
+        const roofMat = new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.85,
+        });
+        const roof = new THREE.Mesh(roofGeo, roofMat);
+        roof.position.y = h + 0.28;
+        group.add(roof);
+
+        const edgesGeo = new THREE.EdgesGeometry(bodyGeo);
+        const edgesMat = new THREE.LineBasicMaterial({ color: 0xfbbf24 });
+        const edges = new THREE.LineSegments(edgesGeo, edgesMat);
+        edges.position.y = 0.24;
+        group.add(edges);
+
+        disposables.push(() => {
+          bodyGeo.dispose();
+          bodyMat.dispose();
+          roofGeo.dispose();
+          roofMat.dispose();
+          edgesGeo.dispose();
+          edgesMat.dispose();
+        });
+      } else {
+        // Fallback compact hall for legacy depots without footprint
+        group.position.set(d.x, 0, d.y);
+        const hallW = 16 + (d.level - 1) * 2.5;
+        const hallH = 5.8 + (d.level - 1) * 0.7;
+        labelHeight = hallH + 9.5;
+        const hallGeo = new THREE.BoxGeometry(hallW, hallH, 11);
+        const hallMat = new THREE.MeshStandardMaterial({
+          color: 0x0f172a,
+          roughness: 0.65,
+          metalness: 0.25,
+        });
+        const hall = new THREE.Mesh(hallGeo, hallMat);
+        hall.position.set(0, hallH * 0.5 + 0.35, -1);
+        group.add(hall);
+        const stripeGeo = new THREE.BoxGeometry(hallW + 0.4, 0.7, 11.4);
+        const stripeMat = new THREE.MeshBasicMaterial({ color });
+        const stripe = new THREE.Mesh(stripeGeo, stripeMat);
+        stripe.position.set(0, hallH + 0.55, -1);
+        group.add(stripe);
+        disposables.push(() => {
+          hallGeo.dispose();
+          hallMat.dispose();
+          stripeGeo.dispose();
+          stripeMat.dispose();
+        });
       }
-      disposables.push(() => {
-        bayGeo.dispose();
-        bayMat.dispose();
-      });
 
       // Floating depot label sprite
       const canvas = document.createElement('canvas');
@@ -1688,7 +1796,11 @@ export class SceneManager {
         depthWrite: false,
       });
       const sprite = new THREE.Sprite(spMat);
-      sprite.position.set(0, hallH + 9.5, 0);
+      if (d.footprint && d.footprint.length >= 3) {
+        sprite.position.set(d.x, labelHeight, d.y);
+      } else {
+        sprite.position.set(0, labelHeight, 0);
+      }
       sprite.scale.set(28, 7.5, 1);
       sprite.renderOrder = 26;
       group.add(sprite);
@@ -2171,6 +2283,25 @@ export class SceneManager {
     const rawHoveredStopId = this.pickStopAtPointer(groundPt, false);
     this.hoveredStopId = rawHoveredStopId;
 
+    if (this.tool === 'place_depot' && groundPt) {
+      if (!this.pendingDepotCandidate) {
+        const evalRes = evaluateBuildingForDepot(
+          this.tileDataByKey.values(),
+          this.currentRoadGraph,
+          this.occupiedDepotBuildingIds,
+          groundPt.x,
+          groundPt.z
+        );
+        this.renderDepotPreview(evalRes.buildingId ? evalRes : null, false);
+        this.callbacks.onHoverInfo?.(
+          evalRes.ok
+            ? `Кликните, чтобы выбрать здание под Депо (${evalRes.areaM2} м², высота ${evalRes.heightMeters} м)`
+            : evalRes.reason ?? 'Наведите на подходящее невысокое здание рядом с дорогой'
+        );
+      }
+      return;
+    }
+
     const isPlacingStop =
       this.tool === 'place_bus_stop' ||
       this.tool === 'place_tram_stop' ||
@@ -2458,14 +2589,14 @@ export class SceneManager {
     }
 
     if (this.tool === 'place_depot' && groundPt) {
-      const proj = this.currentRoadGraph
-        ? projectPointToRoadGraph(this.currentRoadGraph, groundPt.x, groundPt.z, 65, false)
-        : null;
-      this.callbacks.onClickPlaceDepot?.({
-        x: proj ? proj.snapX : groundPt.x,
-        y: proj ? proj.snapY : groundPt.z,
-        edgeId: proj?.edgeId,
-      });
+      const evalRes = evaluateBuildingForDepot(
+        this.tileDataByKey.values(),
+        this.currentRoadGraph,
+        this.occupiedDepotBuildingIds,
+        groundPt.x,
+        groundPt.z
+      );
+      this.callbacks.onSelectDepotCandidate?.(evalRes);
       return;
     }
 
@@ -2794,6 +2925,11 @@ export class SceneManager {
       d.dispose();
     }
     this.depotModels.clear();
+    if (this.depotPreviewHandle) {
+      this.depotPreviewHandle.dispose();
+      this.depotPreviewHandle = null;
+    }
+    this.tileDataByKey.clear();
     this.lineLayer.dispose();
     this.popupLayer.dispose();
     this.overlaysLayer.dispose();

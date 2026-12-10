@@ -6,6 +6,7 @@ import {
   Building2,
   Bus,
   Car,
+  Check,
   ClipboardCheck,
   Coins,
   Compass,
@@ -40,9 +41,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEPOT_CONFIG,
   TIME_CONFIG,
   getDifficultyPreset,
+  scaleCapexCents,
   type BusModelId,
+  type DepotCandidateEval,
   type GameHudSnapshot,
   type LineEditDemandOverlay,
   type LoanTierId,
@@ -107,6 +111,7 @@ interface GameHUDProps {
   toasts: ToastNotice[];
   globalFareDraft: number;
   vehicleShopOpen: boolean;
+  pendingDepotCandidate: DepotCandidateEval | null;
   onOpenSettings: () => void;
   onOpenArchitecture: () => void;
   onOpenTutorial: () => void;
@@ -164,6 +169,8 @@ interface GameHUDProps {
     toggleLineVisibility: (lineId: string) => void;
     setLinesVisibility: (lineIds: string[], visible: boolean) => void;
     setLineSchedule: (lineId: string, schedule: LineFleetSchedule) => void;
+    confirmPendingDepot: () => void;
+    cancelPendingDepot: () => void;
     upgradeDepot: (depotId: string, upgrade: DepotUpgradeKind) => void;
   };
 }
@@ -244,6 +251,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   toasts,
   globalFareDraft,
   vehicleShopOpen,
+  pendingDepotCandidate,
   onOpenSettings,
   onOpenArchitecture,
   onOpenTutorial,
@@ -845,17 +853,83 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           {/* Depot Placement Banner or Starter Depot Prompt */}
           {tool === 'place_depot' ? (
             <div className="flex justify-center">
-              <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1628]/95 border border-amber-400/70 text-xs text-amber-100 shadow-lg">
-                <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>Кликните на карту рядом с дорогой, чтобы построить депо</span>
-                <button
-                  type="button"
-                  onClick={() => setTool('inspect')}
-                  className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium cursor-pointer"
-                >
-                  Отмена
-                </button>
-              </div>
+              {pendingDepotCandidate?.ok ? (
+                (() => {
+                  const myDepotsCount = (snapshot.depots ?? []).filter(
+                    (d) => d.companyId === snapshot.companyId
+                  ).length;
+                  const nextCostCents =
+                    myDepotsCount === 0
+                      ? DEPOT_CONFIG.firstDepotCostCents
+                      : scaleCapexCents(DEPOT_CONFIG.extraDepotCostCents, snapshot.difficulty);
+                  const canAfford =
+                    difficultyPreset.infiniteCash || snapshot.cashCents >= nextCostCents;
+                  return (
+                    <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-[#0D1628]/96 border border-amber-400/80 text-xs text-slate-100 shadow-2xl max-w-xl">
+                      <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="font-semibold text-white">Переоборудовать в Депо?</span>
+                        <span className="font-mono text-[11px] text-slate-300">
+                          {Math.round(pendingDepotCandidate.areaM2 ?? 0)} м² · выс.{' '}
+                          {Math.round(pendingDepotCandidate.heightMeters ?? 0)} м
+                        </span>
+                        <span className="font-mono text-[11px] font-semibold text-emerald-300">
+                          {nextCostCents === 0
+                            ? 'Бесплатно'
+                            : difficultyPreset.infiniteCash
+                              ? '∞'
+                              : fmtEuro(nextCostCents)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!canAfford}
+                          onClick={actions.confirmPendingDepot}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Подтвердить</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={actions.cancelPendingDepot}
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium cursor-pointer"
+                        >
+                          Другое здание
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            actions.cancelPendingDepot();
+                            setTool('inspect');
+                          }}
+                          className="p-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white cursor-pointer"
+                          title="Выйти из режима депо"
+                          aria-label="Отмена"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#0D1628]/95 border border-amber-400/70 text-xs text-amber-100 shadow-lg">
+                  <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    Наведите и кликните на невысокое здание (≤ 18 м) рядом с дорогой — оно
+                    переоборудуется в Депо
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTool('inspect')}
+                    className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium cursor-pointer"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             !plan.active &&
@@ -865,10 +939,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   type="button"
                   onClick={() => setTool('place_depot')}
                   className="pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/60 text-amber-200 text-xs font-semibold shadow-lg cursor-pointer"
-                  title="Поставьте стартовое депо бесплатно — автобусы вне смены будут заезжать сюда"
+                  title="Выберите невысокое здание под стартовое депо бесплатно — автобусы вне смены будут заезжать сюда"
                 >
                   <Building2 className="w-3.5 h-3.5 text-amber-300" />
-                  <span>Поставить депо (бесплатно)</span>
+                  <span>Выбрать здание под депо (бесплатно)</span>
                 </button>
               </div>
             )

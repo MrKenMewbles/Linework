@@ -50,9 +50,9 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
           <Plus className="w-3 h-3" />
           <span>
             {isPlacingDepot
-              ? 'Кликните на карту'
+              ? 'Выберите здание'
               : depots.length === 0
-                ? 'Поставить (бесплатно)'
+                ? 'Выбрать здание (бесплатно)'
                 : `Новое (${isSandbox ? '∞' : fmtEuro(nextDepotCost)})`}
           </span>
         </button>
@@ -60,8 +60,9 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
 
       {depots.length === 0 ? (
         <p className="text-[11px] text-slate-400 leading-snug">
-          Поставьте первое депо бесплатно: автобусы вне смены (по графику «Ночь / День / Пик») будут
-          заезжать сюда, экономя 70% обслуживания и 100% топлива.
+          Выберите подходящее невысокое здание (≤ 18 м) рядом с дорогой и переоборудуйте его в
+          стартовое депо бесплатно: автобусы вне смены будут заезжать сюда, экономя 70%
+          техобслуживания и 100% топлива.
         </p>
       ) : (
         <div className="space-y-2">
@@ -77,8 +78,8 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                     <span className="text-[10px] font-mono text-amber-300">L{d.level}</span>
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono tabular-nums">
-                    В депо: {d.parkedCount}/{d.capacity} · Ремзона −{d.maintenanceDiscountPct}% · Выезд ×
-                    {d.dispatchSpeedMult.toFixed(2)}
+                    В депо: {d.parkedCount}/{d.capacity} · Мастерская −{d.maintenanceDiscountPct}% ·
+                    Выезд ×{d.dispatchSpeedMult.toFixed(2)}
                   </div>
                 </div>
                 <button
@@ -100,7 +101,7 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                   }
                   onClick={() => onUpgradeDepot(d.id, 'capacity')}
                   className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
-                  title="Увеличить вместимость депо (8 → 16 → 28)"
+                  title="Увеличить вместимость депо (8 → 16 → 28 мест для стоянки)"
                 >
                   <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
                     <Building2 className="w-2.5 h-2.5 text-sky-400" />
@@ -123,11 +124,11 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                   }
                   onClick={() => onUpgradeDepot(d.id, 'maintenance')}
                   className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
-                  title="Ремзона: снижает суточное обслуживание всего автопарка (-10% / -20%)"
+                  title="Мастерская (ТО): снижает суточное техобслуживание всего автопарка (−10% на 1-м ур., −20% на 2-м)"
                 >
                   <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
                     <Wrench className="w-2.5 h-2.5 text-emerald-400" />
-                    Ремзона
+                    Мастерская
                   </div>
                   <div className="font-mono text-[9px] text-emerald-300 mt-0.5">
                     {d.nextMaintenanceCostCents === null
