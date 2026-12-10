@@ -753,6 +753,7 @@ function createVehicleBadgeSprite(
   const mat = new THREE.SpriteMaterial({
     map: tex,
     transparent: true,
+    alphaTest: 0.1,
     depthTest: false,
     depthWrite: false,
   });

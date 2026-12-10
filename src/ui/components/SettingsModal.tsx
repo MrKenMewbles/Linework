@@ -45,12 +45,12 @@ const PRESET_CARDS: Array<{
   {
     id: 'balanced',
     title: 'Сбалансированный',
-    subtitle: 'до 1.25× · тени 1024 · все подписи и эффекты',
+    subtitle: '1.0× · тени 1024 PCF · все подписи и эффекты',
   },
   {
     id: 'high',
     title: 'Высокий',
-    subtitle: 'Макс DPR · тени 2048 · полная детализация',
+    subtitle: 'Макс DPR · тени 2048 PCF · полная детализация',
   },
 ];
 
@@ -253,7 +253,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span>Качество теней</span>
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    «Средние» (1024 PCF) оптимальны для встроенной графики; «Выкл» убирает проход теней
+                    «Средние» (1024 PCF, 512 Basic на мобильных) оптимальны для iGPU; «Выкл» убирает проход теней
                   </div>
                 </div>
               </div>

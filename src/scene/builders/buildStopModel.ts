@@ -461,6 +461,7 @@ export function buildStopModel(
   const labelMat = new THREE.SpriteMaterial({
     map: labelTex,
     transparent: true,
+    alphaTest: 0.1,
     depthTest: false,
     depthWrite: false,
   });

@@ -223,6 +223,19 @@ export class SceneManager {
   private overlayMode: OverlayMapMode = 'none';
   private lastSimTimeSec = 27_000;
   private isMobile = false;
+  private isIntegratedGpu = false;
+  private effectiveMaxAnisotropy = 2;
+
+  // Dynamic shadow frustum state (tracks unlocked tile AABB + camera target with texel snapping)
+  private readonly sunOffset = new THREE.Vector3(420, 680, 320);
+  private unlockedMinX = Infinity;
+  private unlockedMaxX = -Infinity;
+  private unlockedMinZ = Infinity;
+  private unlockedMaxZ = -Infinity;
+  private lastShadowCenterX = Number.NaN;
+  private lastShadowCenterZ = Number.NaN;
+  private lastShadowHalfExtent = -1;
+  private shadowBoundsDirty = true;
 
   // Live graphics settings (adjustable at runtime without reload)
   private shadowQuality: ShadowQuality = 'medium';
@@ -288,12 +301,11 @@ export class SceneManager {
         (typeof window !== 'undefined' && window.innerWidth < 768));
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isMobile,
+      antialias: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(
-      Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 2)
-    );
+    // Strict 1.0 DPR by default (avoids fractional OS scaling overhead like 1.40625x on Intel/Mesa)
+    this.renderer.setPixelRatio(1.0);
     this.renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -301,12 +313,26 @@ export class SceneManager {
 
     const gl = this.renderer.getContext();
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
-    const gpuStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : '';
-    const isSoftware = /SwiftShader|llvmpipe|Software/i.test(gpuStr);
+    const gpuStr = String(
+      dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)
+    );
+    const isSoftware = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpuStr);
+    this.isIntegratedGpu =
+      this.isMobile ||
+      isSoftware ||
+      /Intel|Mesa|UHD|Iris|HD Graphics|Adreno|Mali|PowerVR|Apple|Radeon\(TM\) Graphics|Radeon Graphics|Vega/i.test(
+        gpuStr
+      );
+
+    const hwMaxAniso = Math.max(1, this.renderer.capabilities.getMaxAnisotropy());
+    this.effectiveMaxAnisotropy = Math.min(this.isIntegratedGpu ? 2 : 4, hwMaxAniso);
+
     const defaultShadowQuality: ShadowQuality = !isSoftware && !this.isMobile ? 'medium' : 'off';
     this.shadowQuality = defaultShadowQuality;
     this.renderer.shadowMap.enabled = defaultShadowQuality !== 'off';
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.type = this.isMobile
+      ? THREE.BasicShadowMap
+      : THREE.PCFShadowMap;
 
     container.appendChild(this.renderer.domElement);
 
@@ -324,10 +350,7 @@ export class SceneManager {
     this.scene.environment = this.envRenderTarget.texture;
     this.scene.environmentIntensity = 0.55;
 
-    const maxAniso = this.isMobile
-      ? Math.min(4, this.renderer.capabilities.getMaxAnisotropy())
-      : this.renderer.capabilities.getMaxAnisotropy();
-    this.materials = createSceneMaterialLibrary(maxAniso);
+    this.materials = createSceneMaterialLibrary(this.effectiveMaxAnisotropy);
     this.busPool = createBusGeometryPool();
     this.stopPool = createStopGeometryPool(this.materials);
     this.poiPool = createPoiSharedResourcePool();
@@ -359,13 +382,14 @@ export class SceneManager {
     this.scene.add(hemi);
 
     this.sunLight = new THREE.DirectionalLight(0xfff5e4, 1.55);
-    this.sunLight.position.set(420, 680, 320);
+    this.sunLight.position.copy(this.sunOffset);
     // Always configure shadow frustum upfront so shadow tiers can be toggled live without reload
+    const initShadowSize = this.isMobile ? 512 : 1024;
     this.sunLight.castShadow = defaultShadowQuality !== 'off';
-    this.sunLight.shadow.mapSize.set(1024, 1024);
-    this.sunLight.shadow.camera.near = 60;
-    this.sunLight.shadow.camera.far = 2200;
-    const d = 900;
+    this.sunLight.shadow.mapSize.set(initShadowSize, initShadowSize);
+    this.sunLight.shadow.camera.near = 120;
+    this.sunLight.shadow.camera.far = 1650;
+    const d = this.isMobile ? 280 : 420;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
@@ -493,13 +517,21 @@ export class SceneManager {
     const handle = buildTileGroup(
       tile,
       this.materials,
-      this.renderer.capabilities.getMaxAnisotropy(),
+      this.effectiveMaxAnisotropy,
       this.isMobile,
       ignoreOneWay,
       this.poiPool
     );
     this.tileHandles.set(tile.tileKey, handle);
     this.tilesRoot.add(handle.group);
+
+    this.unlockedMinX = Math.min(this.unlockedMinX, tile.boundsMeters.minX);
+    this.unlockedMaxX = Math.max(this.unlockedMaxX, tile.boundsMeters.maxX);
+    this.unlockedMinZ = Math.min(this.unlockedMinZ, tile.boundsMeters.minY);
+    this.unlockedMaxZ = Math.max(this.unlockedMaxZ, tile.boundsMeters.maxY);
+    this.shadowBoundsDirty = true;
+    this.updateShadowFrustum(this.cameraRig.target.x, this.cameraRig.target.z, true);
+
     handle.updateLOD(
       this.cameraRig.getDistance(),
       this.cameraRig.target.x,
@@ -512,6 +544,91 @@ export class SceneManager {
       this.labelsDetail
     );
     this.lodDirty = true;
+  }
+
+  /**
+   * Fits the orthographic shadow frustum tightly to the unlocked sector bounds
+   * (clamped around the camera target once many tiles are unlocked) and snaps
+   * to shadow-texel increments so panning never causes shadow edge shimmer.
+   */
+  private updateShadowFrustum(focusX: number, focusZ: number, force = false): void {
+    if (!this.sunLight.castShadow) return;
+
+    const maxHalf = this.isMobile ? 280 : 560;
+    let cx = focusX;
+    let cz = focusZ;
+    let halfExtent = this.isMobile ? 260 : 420;
+
+    if (Number.isFinite(this.unlockedMinX)) {
+      const pad = 45;
+      const sectorCx = (this.unlockedMinX + this.unlockedMaxX) * 0.5;
+      const sectorCz = (this.unlockedMinZ + this.unlockedMaxZ) * 0.5;
+      const sectorHalfX = (this.unlockedMaxX - this.unlockedMinX) * 0.5 + pad;
+      const sectorHalfZ = (this.unlockedMaxZ - this.unlockedMinZ) * 0.5 + pad;
+      const neededHalf = Math.max(sectorHalfX, sectorHalfZ);
+
+      if (neededHalf <= maxHalf) {
+        halfExtent = Math.max(160, neededHalf);
+        cx = sectorCx;
+        cz = sectorCz;
+      } else {
+        halfExtent = maxHalf;
+        const clampMinX = this.unlockedMinX + maxHalf * 0.5;
+        const clampMaxX = this.unlockedMaxX - maxHalf * 0.5;
+        const clampMinZ = this.unlockedMinZ + maxHalf * 0.5;
+        const clampMaxZ = this.unlockedMaxZ - maxHalf * 0.5;
+        cx =
+          clampMinX < clampMaxX
+            ? THREE.MathUtils.clamp(focusX, clampMinX, clampMaxX)
+            : sectorCx;
+        cz =
+          clampMinZ < clampMaxZ
+            ? THREE.MathUtils.clamp(focusZ, clampMinZ, clampMaxZ)
+            : sectorCz;
+      }
+    }
+
+    const orthoHalf = halfExtent * 1.16;
+    const mapSize = Math.max(256, this.sunLight.shadow.mapSize.x);
+    const texelWorld = (orthoHalf * 2) / mapSize;
+    cx = Math.round(cx / texelWorld) * texelWorld;
+    cz = Math.round(cz / texelWorld) * texelWorld;
+
+    if (
+      !force &&
+      !this.shadowBoundsDirty &&
+      Math.abs(cx - this.lastShadowCenterX) < texelWorld * 0.5 &&
+      Math.abs(cz - this.lastShadowCenterZ) < texelWorld * 0.5 &&
+      Math.abs(orthoHalf - this.lastShadowHalfExtent) < 2
+    ) {
+      return;
+    }
+
+    this.lastShadowCenterX = cx;
+    this.lastShadowCenterZ = cz;
+    this.lastShadowHalfExtent = orthoHalf;
+    this.shadowBoundsDirty = false;
+
+    this.sunLight.target.position.set(cx, 0, cz);
+    this.sunLight.position.set(
+      cx + this.sunOffset.x,
+      this.sunOffset.y,
+      cz + this.sunOffset.z
+    );
+    this.sunLight.target.updateMatrix();
+    this.sunLight.target.updateMatrixWorld(true);
+    this.sunLight.updateMatrix();
+    this.sunLight.updateMatrixWorld(true);
+
+    const sc = this.sunLight.shadow.camera;
+    sc.left = -orthoHalf;
+    sc.right = orthoHalf;
+    sc.top = orthoHalf;
+    sc.bottom = -orthoHalf;
+    sc.near = 120;
+    sc.far = 1650;
+    sc.updateProjectionMatrix();
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   syncWorld(
@@ -530,7 +647,7 @@ export class SceneManager {
         overlayAnalytics ?? [],
         this.overlayMode,
         roadGraph,
-        this.renderer.capabilities.getMaxAnisotropy(),
+        this.effectiveMaxAnisotropy,
         !this.hasActiveBlueprintStops && !this.hasActiveEditOverlay,
         this.lastSimTimeSec,
         this.isMobile
@@ -557,7 +674,7 @@ export class SceneManager {
         analytics ?? [],
         mode,
         this.currentRoadGraph,
-        this.renderer.capabilities.getMaxAnisotropy(),
+        this.effectiveMaxAnisotropy,
         visible,
         this.lastSimTimeSec,
         this.isMobile
@@ -588,7 +705,7 @@ export class SceneManager {
         forecast,
         mode,
         this.currentRoadGraph,
-        this.renderer.capabilities.getMaxAnisotropy(),
+        this.effectiveMaxAnisotropy,
         this.isMobile,
         previewColor
       );
@@ -614,7 +731,7 @@ export class SceneManager {
       this.blueprintHandle = buildLineEditDemandGroup(
         overlay,
         this.currentRoadGraph,
-        this.renderer.capabilities.getMaxAnisotropy(),
+        this.effectiveMaxAnisotropy,
         this.isMobile
       );
       this.blueprintRoot.add(this.blueprintHandle.group);
@@ -681,14 +798,17 @@ export class SceneManager {
    */
   applyGraphicsSettings(settings: GraphicsSettings): void {
     const nativeDpr = Math.max(1, window.devicePixelRatio || 1);
+    // Strict 1.0x when renderScale === 1 (eliminates fractional OS scaling like 1.40625x)
     const targetDpr =
       settings.renderScale === 'max'
         ? nativeDpr
-        : settings.renderScale <= 1
-          ? settings.renderScale
-          : Math.min(nativeDpr, settings.renderScale);
+        : settings.renderScale === 1
+          ? 1.0
+          : settings.renderScale < 1
+            ? settings.renderScale
+            : Math.min(nativeDpr, settings.renderScale);
 
-    if (Math.abs(this.renderer.getPixelRatio() - targetDpr) > 0.01) {
+    if (Math.abs(this.renderer.getPixelRatio() - targetDpr) > 0.001) {
       this.renderer.setPixelRatio(targetDpr);
       this.onResize();
     }
@@ -701,9 +821,14 @@ export class SceneManager {
       this.voidMesh.receiveShadow = false;
 
       if (enabled) {
-        const targetMapSize = settings.shadows === 'high' ? 2048 : 1024;
-        this.renderer.shadowMap.type =
-          settings.shadows === 'high' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+        const targetMapSize = this.isMobile
+          ? 512
+          : settings.shadows === 'high'
+            ? 2048
+            : 1024;
+        this.renderer.shadowMap.type = this.isMobile
+          ? THREE.BasicShadowMap
+          : THREE.PCFShadowMap;
         this.sunLight.shadow.mapSize.set(targetMapSize, targetMapSize);
       }
 
@@ -726,6 +851,8 @@ export class SceneManager {
       for (const m of touched) {
         m.needsUpdate = true;
       }
+      this.shadowBoundsDirty = true;
+      this.updateShadowFrustum(this.cameraRig.target.x, this.cameraRig.target.z, true);
       this.renderer.shadowMap.needsUpdate = true;
     }
 
@@ -1744,6 +1871,8 @@ export class SceneManager {
     const camYaw = this.cameraRig.getYaw();
     const focusX = this.cameraRig.target.x;
     const focusZ = this.cameraRig.target.z;
+
+    this.updateShadowFrustum(focusX, focusZ);
 
     // Throttle street label & POI LOD pass (~10 Hz, or ~6 Hz in eco mode, or immediately when dirty)
     const lodIntervalMs = this.effectsEnabled ? 95 : 165;

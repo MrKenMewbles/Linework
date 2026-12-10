@@ -103,7 +103,7 @@ function createVoidGridTexture(maxAnisotropy: number): THREE.CanvasTexture {
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(60, 60);
-  tex.anisotropy = Math.min(4, maxAnisotropy);
+  tex.anisotropy = Math.max(1, Math.min(2, maxAnisotropy));
   return tex;
 }
 
@@ -166,6 +166,7 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
   const roadTunnelDashed = new THREE.MeshBasicMaterial({
     map: tunnelTex,
     transparent: true,
+    alphaTest: 0.1,
     opacity: 0.68,
     depthWrite: false,
   });
@@ -296,6 +297,7 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
   const contactShadow = new THREE.MeshBasicMaterial({
     map: shadowTex,
     transparent: true,
+    alphaTest: 0.08,
     depthWrite: false,
     opacity: 0.55,
   });

@@ -65,7 +65,7 @@ export const GRAPHICS_PRESETS: Record<Exclude<GraphicsPresetId, 'custom'>, Graph
     desireArcsAndEffects: false,
   },
   balanced: {
-    renderScale: 1.25,
+    renderScale: 1,
     shadows: 'medium',
     labelsDetail: 'all',
     desireArcsAndEffects: true,
@@ -150,10 +150,15 @@ export function loadAppSettings(): AppSettings {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const rawG = (parsed.graphics ?? {}) as Partial<Record<keyof GraphicsSettings, unknown>>;
+    const wasDefaultBalanced =
+      parsed.graphicsPreset === 'balanced' &&
+      (rawG.renderScale === 1.25 || rawG.renderScale === 1.5);
     const graphics: GraphicsSettings = {
-      renderScale: isValidRenderScale(rawG.renderScale)
-        ? rawG.renderScale
-        : fallback.graphics.renderScale,
+      renderScale: wasDefaultBalanced
+        ? GRAPHICS_PRESETS.balanced.renderScale
+        : isValidRenderScale(rawG.renderScale)
+          ? rawG.renderScale
+          : fallback.graphics.renderScale,
       shadows: parseShadowQuality(rawG.shadows, fallback.graphics.shadows),
       labelsDetail: isValidLabelsDetail(rawG.labelsDetail)
         ? rawG.labelsDetail

@@ -445,6 +445,7 @@ export class WorldOverlaysLayer {
         const riderMat = new THREE.SpriteMaterial({
           map: badgeTex,
           transparent: true,
+          alphaTest: 0.1,
           opacity: 0,
           depthTest: false,
           depthWrite: false,
@@ -514,6 +515,7 @@ export class WorldOverlaysLayer {
         const spMat = new THREE.SpriteMaterial({
           map: tex,
           transparent: true,
+          alphaTest: 0.1,
           depthTest: false,
           depthWrite: false,
         });
@@ -645,7 +647,9 @@ export class WorldOverlaysLayer {
       const spMat = new THREE.SpriteMaterial({
         map: tex,
         transparent: true,
+        alphaTest: 0.1,
         depthTest: false,
+        depthWrite: false,
       });
       const sp = new THREE.Sprite(spMat);
       sp.position.set(cx, 12, cz);

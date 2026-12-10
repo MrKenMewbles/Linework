@@ -140,7 +140,7 @@ const BILLBOARD_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     vec4 tex = texture2D(uAtlas, vUv);
-    if (tex.a < 0.02) discard;
+    if (tex.a < 0.1) discard;
     gl_FragColor = tex;
     #include <colorspace_fragment>
   }
@@ -154,6 +154,7 @@ function createBillboardMaterial(atlasTex: THREE.Texture): THREE.ShaderMaterial 
     vertexShader: BILLBOARD_VERTEX_SHADER,
     fragmentShader: BILLBOARD_FRAGMENT_SHADER,
     transparent: true,
+    alphaTest: 0.1,
     depthTest: false,
     depthWrite: false,
   });
@@ -1368,12 +1369,12 @@ export function buildTilePoiIconsGroup(
     }
   }
 
-  // Lazy per-tile Tier-0 detail card atlas (1 texture + 1 InstancedMesh for up to 24 desktop / 16 mobile cards)
+  // Lazy per-tile Tier-0 detail card atlas (1 texture + 1 InstancedMesh for up to 24 desktop / 12 mobile cards)
   const DETAIL_COLS = 3;
-  const DETAIL_ROWS = isMobile ? 6 : 8;
-  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 16 : 24;
+  const DETAIL_ROWS = isMobile ? 4 : 8;
+  const MAX_ACTIVE_DETAIL_PER_TILE = isMobile ? 12 : 24;
   const DETAIL_ATLAS_W = 1024;
-  const DETAIL_ATLAS_H = isMobile ? 768 : 1024;
+  const DETAIL_ATLAS_H = isMobile ? 512 : 1024;
   const DETAIL_CELL_W = Math.floor(DETAIL_ATLAS_W / DETAIL_COLS); // 341
   const DETAIL_CELL_H = Math.floor(DETAIL_ATLAS_H / DETAIL_ROWS); // 128
 
@@ -1610,11 +1611,20 @@ export function buildTilePoiIconsGroup(
         clearAllDetailSlots();
       }
       const iconScale = THREE.MathUtils.clamp(dist / 310, 0.88, 1.58);
+      const mobileMidMinorRadius = isMobile ? Math.max(300, dist * 1.25) : Infinity;
+      const mobileMidMinorRadiusSq = mobileMidMinorRadius * mobileMidMinorRadius;
       if (midStemMesh) midStemMesh.visible = true;
       if (midIconMesh) {
         for (let i = 0; i < midClusterEntries.length; i++) {
           const c = midClusterEntries[i];
-          const vis = !majorOnly || c.isMajor;
+          let vis = !majorOnly || c.isMajor;
+          if (vis && isMobile && !c.isMajor) {
+            const cdx = c.x - focusX;
+            const cdy = c.y - focusZ;
+            if (cdx * cdx + cdy * cdy > mobileMidMinorRadiusSq) {
+              vis = false;
+            }
+          }
           tmpPos.set(c.x, c.roofY + c.pinH + 3.0, c.y);
           if (vis) {
             const s = c.iconSize * iconScale;
@@ -1633,7 +1643,7 @@ export function buildTilePoiIconsGroup(
     // Tier 0: Close-zoom individual building POIs
     const tileDx = tileCenterX - focusX;
     const tileDy = tileCenterY - focusZ;
-    const maxTileDist = dist * 3.0 + 560;
+    const maxTileDist = isMobile ? dist * 2.2 + 380 : dist * 3.0 + 560;
     if (tileDx * tileDx + tileDy * tileDy > maxTileDist * maxTileDist) {
       individualGroup.visible = false;
       hasPendingDetails = false;
@@ -1644,9 +1654,18 @@ export function buildTilePoiIconsGroup(
     const iconScale = THREE.MathUtils.clamp(dist / 245, 0.72, 1.28);
     const detailScale = THREE.MathUtils.clamp(dist / 235, 0.62, 1.12);
 
-    const maxIconRadius = Math.max(380, dist * 2.0);
-    const maxIconRadiusSq = maxIconRadius * maxIconRadius;
-    const detailRadius = Math.max(240, dist * 1.45);
+    const maxMajorIconRadius = isMobile
+      ? Math.max(250, dist * 1.4)
+      : Math.max(380, dist * 2.0);
+    const maxMajorIconRadiusSq = maxMajorIconRadius * maxMajorIconRadius;
+    const maxMinorIconRadius = isMobile
+      ? Math.max(145, dist * 0.9)
+      : maxMajorIconRadius;
+    const maxMinorIconRadiusSq = maxMinorIconRadius * maxMinorIconRadius;
+
+    const detailRadius = isMobile
+      ? Math.max(150, dist * 0.98)
+      : Math.max(240, dist * 1.45);
     const detailRadiusSq = detailRadius * detailRadius;
     const evictRadius = detailRadius * 1.22;
     const evictRadiusSq = evictRadius * evictRadius;
@@ -1661,7 +1680,8 @@ export function buildTilePoiIconsGroup(
       const dx = e.x - focusX;
       const dy = e.y - focusZ;
       const dfSq = dx * dx + dy * dy;
-      const visible = (!majorOnly || e.isMajor) && dfSq <= maxIconRadiusSq;
+      const radiusLimitSq = e.isMajor ? maxMajorIconRadiusSq : maxMinorIconRadiusSq;
+      const visible = (!majorOnly || e.isMajor) && dfSq <= radiusLimitSq;
 
       if (e.stemVisible !== visible) {
         e.stemVisible = visible;

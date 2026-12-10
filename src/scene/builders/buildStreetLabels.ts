@@ -91,7 +91,7 @@ const STREET_LABEL_FRAGMENT_SHADER = /* glsl */ `
     if (vOpacity <= 0.01) discard;
     vec4 tex = texture2D(uAtlas, vUv);
     tex.a *= vOpacity;
-    if (tex.a < 0.02) discard;
+    if (tex.a < 0.1) discard;
     gl_FragColor = tex;
     #include <colorspace_fragment>
   }
@@ -360,7 +360,7 @@ export function buildTileStreetLabelsGroup(
 
     atlasTexture = new THREE.CanvasTexture(atlasCanvas);
     atlasTexture.colorSpace = THREE.SRGBColorSpace;
-    atlasTexture.anisotropy = Math.min(8, maxAnisotropy);
+    atlasTexture.anisotropy = Math.max(1, Math.min(4, maxAnisotropy));
     atlasTexture.minFilter = THREE.LinearMipmapLinearFilter;
     atlasTexture.magFilter = THREE.LinearFilter;
     atlasTexture.generateMipmaps = true;
@@ -382,6 +382,7 @@ export function buildTileStreetLabelsGroup(
       vertexShader: STREET_LABEL_VERTEX_SHADER,
       fragmentShader: STREET_LABEL_FRAGMENT_SHADER,
       transparent: true,
+      alphaTest: 0.1,
       depthTest: true,
       depthWrite: false,
       polygonOffset: true,
