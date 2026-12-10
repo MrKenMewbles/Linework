@@ -69,18 +69,18 @@ export class CameraRig {
   }
 
   zoomBy(factor: number): void {
-    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 110, 1700);
+    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 48, 1700);
   }
 
   applyWheel(deltaY: number): void {
     const factor = deltaY > 0 ? 1.12 : 0.89;
-    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 110, 1750);
+    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 48, 1750);
   }
 
   focusPoint(x: number, y: number, dist?: number): void {
     this.targetGoal.set(x, 0, y);
     if (dist !== undefined) {
-      this.distanceGoal = THREE.MathUtils.clamp(dist, 120, 1600);
+      this.distanceGoal = THREE.MathUtils.clamp(dist, 48, 1600);
     }
   }
 
@@ -130,7 +130,7 @@ export class CameraRig {
   applyPinchZoom(ratio: number): void {
     if (!Number.isFinite(ratio) || ratio <= 0) return;
     const clampedRatio = THREE.MathUtils.clamp(ratio, 0.75, 1.35);
-    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * clampedRatio, 110, 1750);
+    this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * clampedRatio, 48, 1750);
   }
 
   applyTwistRotate(deltaRad: number): void {
@@ -222,7 +222,7 @@ export class CameraRig {
     );
     this.camera.lookAt(this.target);
 
-    const targetNear = Math.max(4, (this.distance - 150) * 0.06);
+    const targetNear = Math.max(2, (this.distance - 130) * 0.06);
     const targetFar = Math.max(3500, this.distance * 4.2);
     if (
       Math.abs(targetNear - this.camera.near) / Math.max(1e-4, this.camera.near) > 0.01 ||

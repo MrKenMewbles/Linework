@@ -11,6 +11,7 @@ import {
   type LineEditDemandOverlay,
   type LiveBusPose,
   type LiveRuntimeSyncPayload,
+  type ModeSplitDetailedAnalytics,
   type SerializedSaveData,
   type StopCatchmentSummary,
   type StopDesireTarget,
@@ -49,6 +50,8 @@ import { SeededRng } from './prng';
 import { computeRoadGraphTrafficLoads } from './traffic';
 import {
   computeLineDetailedAnalytics,
+  computeLineModeSplitAnalytics,
+  computeNetworkModeSplitAnalytics,
   computeStopCatchmentStats,
   computeStopDetailedAnalytics,
 } from './analytics';
@@ -160,6 +163,7 @@ export class CoreEngine {
       totalPassengersAbandoned: 0,
       operatingSurplusCents: 0,
       operatingPerHourCents: 0,
+      hourlyHistory: [],
     };
 
     this.state = {
@@ -223,6 +227,7 @@ export class CoreEngine {
       totalPassengersAbandoned: 0,
       operatingSurplusCents: 0,
       operatingPerHourCents: 0,
+      hourlyHistory: [],
     };
 
     this.state.companies[companyId] = company;
@@ -281,6 +286,14 @@ export class CoreEngine {
 
   getLineEditDemandOverlay(lineId: string): LineEditDemandOverlay | null {
     return computeLineEditDemandOverlay(this.state, this.router, lineId);
+  }
+
+  getModeSplitAnalytics(lineId: string | null, companyId = this.activeCompanyId): ModeSplitDetailedAnalytics {
+    if (lineId) {
+      const lineSplit = computeLineModeSplitAnalytics(this.state, this.router, lineId);
+      if (lineSplit) return lineSplit;
+    }
+    return computeNetworkModeSplitAnalytics(this.state, this.router, companyId);
   }
 
   private getCachedStopCatchment = (stop: StopState): StopCatchmentSummary => {
@@ -491,8 +504,10 @@ export class CoreEngine {
   }
 
   private stepFixed(dtSimSec: number): void {
+    const prevHourIndex = Math.floor(this.state.simTimeSec / 3600);
     const prevDayIndex = Math.floor(this.state.simTimeSec / 86400);
     this.state.simTimeSec += dtSimSec;
+    const nextHourIndex = Math.floor(this.state.simTimeSec / 3600);
     const nextDayIndex = Math.floor(this.state.simTimeSec / 86400);
 
     updateLineDemandRampUp(this.state, dtSimSec);
@@ -525,9 +540,16 @@ export class CoreEngine {
     );
 
     if (nextDayIndex > prevDayIndex) {
+      const closingDay = this.state.day;
       this.state.day += 1;
       for (const company of Object.values(this.state.companies)) {
         processDailyLoanPayments(company, this.finance);
+      }
+      if (nextHourIndex > prevHourIndex) {
+        const closingHourOfDay = ((prevHourIndex % 24) + 24) % 24;
+        this.finance.recordHourlySnapshot(this.state, prevHourIndex, closingDay, closingHourOfDay);
+      }
+      for (const company of Object.values(this.state.companies)) {
         this.finance.rolloverDay(company, this.state.day);
       }
       for (const bus of Object.values(this.state.buses)) {
@@ -544,6 +566,14 @@ export class CoreEngine {
         for (const leg of line.legs) leg.todayRidersCarried = 0;
         for (const leg of line.returnLegs) leg.todayRidersCarried = 0;
       }
+    } else if (nextHourIndex > prevHourIndex) {
+      const completedHourOfDay = ((prevHourIndex % 24) + 24) % 24;
+      this.finance.recordHourlySnapshot(
+        this.state,
+        prevHourIndex,
+        this.state.day,
+        completedHourOfDay
+      );
     }
 
     this.surplusTickAccum += dtSimSec;

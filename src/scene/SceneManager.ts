@@ -16,6 +16,7 @@ import {
   type OverlayMapMode,
   type PlannedStopDraft,
   type RoadGraph,
+  type RoadProjectionResult,
   type StopDesireTarget,
   type StopKind,
   type TileKey,
@@ -144,6 +145,7 @@ interface BusRenderEntry {
   badgeSprite: THREE.Sprite;
   hitProxy: THREE.Mesh;
   selectionRing: THREE.Mesh;
+  headlightBeamMesh: THREE.Mesh | null;
   updateLoad: (occupancy: number, capacity: number) => void;
   dispose: () => void;
   x: number;
@@ -436,9 +438,9 @@ export class SceneManager {
     this.stopPool = createStopGeometryPool(this.materials);
     this.poiPool = createPoiSharedResourcePool();
 
-    this.busHitGeo = new THREE.BoxGeometry(22, 9.5, 9.5);
+    this.busHitGeo = new THREE.BoxGeometry(15.5, 7.0, 6.2);
     this.busHitMat = new THREE.MeshBasicMaterial({ visible: false });
-    this.busSelRingGeo = new THREE.RingGeometry(11.5, 14.5, 32);
+    this.busSelRingGeo = new THREE.RingGeometry(7.2, 9.4, 32);
     this.busSelRingGeo.rotateX(-Math.PI / 2);
     this.busSelRingMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
@@ -493,12 +495,19 @@ export class SceneManager {
     this.ghostBayMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
-      opacity: 0.68,
+      opacity: 0.58,
       depthWrite: false,
     });
-    const ghostBay = new THREE.Mesh(new THREE.BoxGeometry(15.5, 0.7, 4.6), this.ghostBayMat);
-    ghostBay.position.set(0, 0.4, 0.8);
+    const ghostBay = new THREE.Mesh(new THREE.BoxGeometry(15.0, 0.65, 4.6), this.ghostBayMat);
+    ghostBay.position.set(0, 0.35, 0.85);
+    ghostBay.renderOrder = 22;
     this.hoverGhostGroup.add(ghostBay);
+
+    const ghostCanopy = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.35, 3.6), this.ghostBayMat);
+    ghostCanopy.position.set(0, 5.1, 1.0);
+    ghostCanopy.rotation.x = -0.06;
+    ghostCanopy.renderOrder = 22;
+    this.hoverGhostGroup.add(ghostCanopy);
 
     const arrowShape = new THREE.Shape();
     arrowShape.moveTo(5.2, 0);
@@ -514,14 +523,23 @@ export class SceneManager {
     this.ghostArrowMat = new THREE.MeshBasicMaterial({
       color: 0x7dd3fc,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.92,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     const ghostArrow = new THREE.Mesh(ghostArrowGeo, this.ghostArrowMat);
-    ghostArrow.position.set(0, 0.88, -2.8);
-    ghostArrow.renderOrder = 20;
+    ghostArrow.position.set(0, 0.72, -2.6);
+    ghostArrow.renderOrder = 22;
     this.hoverGhostGroup.add(ghostArrow);
+
+    const ghostTotem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.62, 0.72, 8.2, 10),
+      this.ghostArrowMat
+    );
+    ghostTotem.position.set(6.2, 4.4, 0.2);
+    ghostTotem.renderOrder = 22;
+    this.hoverGhostGroup.add(ghostTotem);
+
     this.hoverGhostGroup.visible = false;
     this.scene.add(this.hoverGhostGroup);
 
@@ -1454,15 +1472,22 @@ export class SceneManager {
     return `${name} · ${classes || 'road'}${hasTram ? ' · рельсы' : ''} · ${dirLabel} · deg=${adj.length}`;
   }
 
-  private updateGhostStyle(): void {
+  private updateGhostStyle(isValid = true): void {
     const isTram =
       this.tool === 'place_tram_stop' ||
       ((this.tool === 'plan_line' || this.tool === 'edit_line') && this.planMode === 'tram');
     const isTrolley =
       (this.tool === 'plan_line' || this.tool === 'edit_line') && this.planMode === 'trolleybus';
-    this.ghostBayMat.color.setHex(isTram ? 0xf59e0b : isTrolley ? 0x10b981 : 0x38bdf8);
-    this.ghostArrowMat.color.setHex(isTram ? 0xfde68a : isTrolley ? 0x6ee7b7 : 0x7dd3fc);
-    this.hoverGhostGroup.scale.set(isTram ? 1.25 : 1.0, 1, 1);
+    if (!isValid) {
+      this.ghostBayMat.color.setHex(0xef4444);
+      this.ghostArrowMat.color.setHex(0xfca5a5);
+    } else {
+      this.ghostBayMat.color.setHex(isTram ? 0xf59e0b : isTrolley ? 0x10b981 : 0x38bdf8);
+      this.ghostArrowMat.color.setHex(isTram ? 0xfde68a : isTrolley ? 0x6ee7b7 : 0x7dd3fc);
+    }
+    const camDist = this.cameraRig.getDistance();
+    const bodyScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 220) / 760, 1.0, 2.15);
+    this.hoverGhostGroup.scale.set((isTram ? 1.25 : 1.0) * bodyScale, bodyScale, bodyScale);
     refreshFrozenSubtree(this.hoverGhostGroup);
   }
 
@@ -1558,9 +1583,10 @@ export class SceneManager {
     aliveIds.clear();
     const smooth = 1 - Math.exp(-14 * dt);
     const camDist = this.cameraRig.getDistance();
+    const showHeadlightBeams = camDist <= 520;
 
-    const bodyScale = THREE.MathUtils.clamp(0.95 + Math.max(0, camDist - 170) / 470, 0.95, 3.2);
-    const badgeScale = THREE.MathUtils.clamp(camDist / 255, 0.86, 4.25);
+    const bodyScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 160) / 260, 1.0, 5.2);
+    const badgeScale = THREE.MathUtils.clamp(camDist / 255, 0.34, 5.8);
 
     for (const p of poses) {
       aliveIds.add(p.id);
@@ -1585,7 +1611,7 @@ export class SceneManager {
           this.materials
         );
         const hitProxy = new THREE.Mesh(this.busHitGeo, this.busHitMat);
-        hitProxy.position.set(0, 4.5, 0);
+        hitProxy.position.set(0, 2.5, 0);
         hitProxy.matrixAutoUpdate = false;
         hitProxy.updateMatrix();
         hitProxy.userData = { busId: p.id };
@@ -1611,6 +1637,7 @@ export class SceneManager {
           badgeSprite: built.badgeSprite,
           hitProxy,
           selectionRing,
+          headlightBeamMesh: built.headlightBeamMesh,
           updateLoad: built.updateLoad,
           dispose: () => {
             built.dispose();
@@ -1626,6 +1653,10 @@ export class SceneManager {
         this.busModels.set(p.id, entry);
         this.busesRoot.add(entry.group);
         newlyCreated = true;
+      }
+
+      if (entry.headlightBeamMesh && entry.headlightBeamMesh.visible !== showHeadlightBeams) {
+        entry.headlightBeamMesh.visible = showHeadlightBeams;
       }
 
       entry.updateLoad(p.occupancy, p.capacity);
@@ -1704,7 +1735,11 @@ export class SceneManager {
           entry.selectionRing.scale.setScalar(bodyScale);
         }
 
-        entry.badgeSprite.position.set(0, 7.6 * bodyScale + 5.2 * badgeScale, 0);
+        entry.badgeSprite.position.set(
+          0,
+          4.4 * bodyScale + 4.4 * Math.min(badgeScale, 4.5),
+          0
+        );
         entry.badgeSprite.scale.set(22.5 * badgeScale, nextBadgeH, 1);
         // Targeted matrix update ONLY for moving/scaled vehicles (scene matrixWorldAutoUpdate is false)
         entry.group.updateMatrixWorld(true);
@@ -1774,15 +1809,46 @@ export class SceneManager {
     for (const h of this.stopModels.values()) proxies.push(h.hitProxy);
     if (proxies.length === 0) return null;
     const hits = this.raycaster.intersectObjects(proxies, false);
-    if (hits.length > 0 && hits[0].object.userData?.stopId) {
-      return hits[0].object.userData.stopId as string;
+    if (hits.length > 0) {
+      if (groundPt) {
+        let bestId: string | null = null;
+        let bestCurbDist = Infinity;
+        for (const hit of hits) {
+          const sid = hit.object.userData?.stopId as string | undefined;
+          if (!sid) continue;
+          const st = this.latestStops.get(sid);
+          const dCurb = st
+            ? Math.hypot(st.curbX - groundPt.x, st.curbY - groundPt.z)
+            : hit.distance;
+          if (dCurb < bestCurbDist) {
+            bestCurbDist = dCurb;
+            bestId = sid;
+          }
+        }
+        if (bestId) {
+          const picked = this.latestStops.get(bestId);
+          if (picked?.pairedStopId) {
+            const twin = this.latestStops.get(picked.pairedStopId);
+            if (twin) {
+              const dTwin = Math.hypot(twin.curbX - groundPt.x, twin.curbY - groundPt.z);
+              if (dTwin + 0.25 < bestCurbDist) {
+                return twin.id;
+              }
+            }
+          }
+          return bestId;
+        }
+      }
+      if (hits[0].object.userData?.stopId) {
+        return hits[0].object.userData.stopId as string;
+      }
     }
     if (isTouch && groundPt) {
       const hitRadius = THREE.MathUtils.clamp(this.cameraRig.getDistance() * 0.038, 12, 30);
       let bestId: string | null = null;
       let bestDist = hitRadius;
       for (const stop of this.latestStops.values()) {
-        const d = Math.hypot(stop.x - groundPt.x, stop.y - groundPt.z);
+        const d = Math.hypot(stop.curbX - groundPt.x, stop.curbY - groundPt.z);
         if (d < bestDist) {
           bestDist = d;
           bestId = stop.id;
@@ -1791,6 +1857,34 @@ export class SceneManager {
       return bestId;
     }
     return null;
+  }
+
+  /**
+   * During line planning/editing, if the cursor hits an unpaired stop's wide hitProxy
+   * while actually pointing on the opposite curb of a two-way street, yield to road placement
+   * so the player can place the paired opposite-direction stop instead of duplicating the first one.
+   */
+  private resolvePlacementStopHover(
+    rawStopId: string | null,
+    groundPt: THREE.Vector3 | null,
+    proj: RoadProjectionResult | null
+  ): string | null {
+    if (!rawStopId || !groundPt || !proj) return rawStopId;
+    const stop = this.latestStops.get(rawStopId);
+    if (!stop || !proj.isValidStopSpot) return rawStopId;
+
+    const sameCorridorLimit = proj.isOneWay ? 32 : 20;
+    const sameRoadSpot = Math.hypot(proj.snapX - stop.x, proj.snapY - stop.y) < sameCorridorLimit;
+    const oppositeHeading = Math.cos(proj.headingRad - stop.headingRad) < -0.5;
+    const differentCurb = Math.hypot(proj.curbX - stop.curbX, proj.curbY - stop.curbY) >= 4.0;
+    if (!stop.pairedStopId && sameRoadSpot && oppositeHeading && differentCurb) {
+      const distToProjCurb = Math.hypot(groundPt.x - proj.curbX, groundPt.z - proj.curbY);
+      const distToStopCurb = Math.hypot(groundPt.x - stop.curbX, groundPt.z - stop.curbY);
+      if (distToProjCurb < distToStopCurb) {
+        return null;
+      }
+    }
+    return rawStopId;
   }
 
   private buildPlacementTarget(
@@ -1918,7 +2012,8 @@ export class SceneManager {
     this.lastPointerPos = { x: e.clientX, y: e.clientY };
 
     const groundPt = this.screenToGround(e.clientX, e.clientY);
-    this.hoveredStopId = this.pickStopAtPointer(groundPt, false);
+    const rawHoveredStopId = this.pickStopAtPointer(groundPt, false);
+    this.hoveredStopId = rawHoveredStopId;
 
     const isPlacingStop =
       this.tool === 'place_bus_stop' ||
@@ -1931,24 +2026,6 @@ export class SceneManager {
         this.tool === 'place_tram_stop' ||
         ((this.tool === 'plan_line' || this.tool === 'edit_line') && this.planMode === 'tram');
 
-      if ((this.tool === 'plan_line' || this.tool === 'edit_line') && this.hoveredStopId) {
-        this.hoverGhostGroup.visible = false;
-        const hoveredStop = this.latestStops.get(this.hoveredStopId);
-        if (hoveredStop) {
-          const qKey = `stop_${hoveredStop.id}`;
-          if (this.lastHoverDesireKey !== qKey) {
-            this.lastHoverDesireKey = qKey;
-            this.callbacks.onHoverStopPlacement?.({ x: hoveredStop.x, y: hoveredStop.y });
-          }
-        }
-        this.callbacks.onHoverInfo?.(
-          this.tool === 'edit_line'
-            ? 'Кликните, чтобы вставить существующую станцию в маршрут (€0)'
-            : 'Кликните, чтобы добавить существующую станцию в план (€0)'
-        );
-        return;
-      }
-
       const proj = projectPointToRoadGraph(
         this.currentRoadGraph,
         groundPt.x,
@@ -1956,20 +2033,45 @@ export class SceneManager {
         46,
         isTram
       );
+
+      if (this.tool === 'plan_line' || this.tool === 'edit_line') {
+        const resolvedHoverStopId = this.resolvePlacementStopHover(rawHoveredStopId, groundPt, proj);
+        this.hoveredStopId = resolvedHoverStopId;
+        if (resolvedHoverStopId) {
+          this.hoverGhostGroup.visible = false;
+          const hoveredStop = this.latestStops.get(resolvedHoverStopId);
+          if (hoveredStop) {
+            const qKey = `stop_${hoveredStop.id}`;
+            if (this.lastHoverDesireKey !== qKey) {
+              this.lastHoverDesireKey = qKey;
+              this.callbacks.onHoverStopPlacement?.({ x: hoveredStop.x, y: hoveredStop.y });
+            }
+          }
+          this.callbacks.onHoverInfo?.(
+            hoveredStop
+              ? this.tool === 'edit_line'
+                ? `Кликните, чтобы вставить «${hoveredStop.name}» в маршрут (€0)`
+                : `Кликните, чтобы добавить «${hoveredStop.name}» в план (€0)`
+              : this.tool === 'edit_line'
+                ? 'Кликните, чтобы вставить существующую станцию в маршрут (€0)'
+                : 'Кликните, чтобы добавить существующую станцию в план (€0)'
+          );
+          return;
+        }
+      }
+
       if (proj) {
-        this.hoverGhostGroup.position.set(proj.curbX, 0.35, proj.curbY);
+        this.hoverGhostGroup.position.set(proj.curbX, 0.15, proj.curbY);
         this.hoverGhostGroup.rotation.y = -proj.headingRad;
         this.hoverGhostGroup.visible = true;
-        refreshFrozenSubtree(this.hoverGhostGroup);
 
         if (!proj.isValidStopSpot) {
-          this.ghostBayMat.color.setHex(0xef4444);
-          this.ghostArrowMat.color.setHex(0xfca5a5);
+          this.updateGhostStyle(false);
           this.callbacks.onHoverInfo?.(
             `⛔ ${proj.invalidReason ?? 'Нельзя ставить остановку здесь'}`
           );
         } else {
-          this.updateGhostStyle();
+          this.updateGhostStyle(true);
           const qKey = `${Math.round(proj.snapX / 18)}_${Math.round(proj.snapY / 18)}`;
           if (this.lastHoverDesireKey !== qKey) {
             this.lastHoverDesireKey = qKey;
@@ -2027,6 +2129,7 @@ export class SceneManager {
         const n = this.currentRoadGraph.nodes[nodeId];
         this.hoverGhostGroup.position.set(n.x, 1.4, n.y);
         this.hoverGhostGroup.rotation.y = 0;
+        this.hoverGhostGroup.scale.setScalar(1);
         this.hoverGhostGroup.visible = true;
         refreshFrozenSubtree(this.hoverGhostGroup);
         this.callbacks.onHoverInfo?.(this.describeRoadNode(nodeId));
@@ -2169,7 +2272,13 @@ export class SceneManager {
     }
 
     if (this.tool === 'plan_line' || this.tool === 'edit_line') {
-      const hitStop = this.pickStopAtPointer(groundPt, isTouch);
+      const isTram = this.planMode === 'tram';
+      const rawHitStop = this.pickStopAtPointer(groundPt, isTouch);
+      const proj =
+        groundPt && this.currentRoadGraph
+          ? projectPointToRoadGraph(this.currentRoadGraph, groundPt.x, groundPt.z, 46, isTram)
+          : null;
+      const hitStop = this.resolvePlacementStopHover(rawHitStop, groundPt, proj);
       if (hitStop) {
         if (this.tool === 'edit_line') {
           this.callbacks.onEditLinePickExistingStop?.(hitStop);
@@ -2179,7 +2288,7 @@ export class SceneManager {
         return;
       }
       if (groundPt) {
-        const stopKind: StopKind = this.planMode === 'tram' ? 'tram' : 'bus';
+        const stopKind: StopKind = isTram ? 'tram' : 'bus';
         const payload = this.buildPlacementTarget(stopKind, groundPt);
         if (payload) {
           if (this.tool === 'edit_line') {

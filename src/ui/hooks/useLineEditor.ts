@@ -186,18 +186,34 @@ export function useLineEditor({
         return;
       }
 
+      const worldState = transport.getWorldState();
+      let resolvedExistingStopId = existingStopId;
+      if (resolvedExistingStopId) {
+        const clickedStop = worldState.stops[resolvedExistingStopId];
+        if (
+          clickedStop?.pairedStopId &&
+          lineBefore.stopIds.includes(resolvedExistingStopId) &&
+          !lineBefore.stopIds.includes(clickedStop.pairedStopId)
+        ) {
+          const twinStop = worldState.stops[clickedStop.pairedStopId];
+          if (twinStop) {
+            resolvedExistingStopId = twinStop.id;
+          }
+        }
+      }
+
       const insertIndex =
         editInsertIndexRef.current !== null
           ? Math.max(0, Math.min(lineBefore.stopIds.length, editInsertIndexRef.current))
           : lineBefore.stopIds.length;
 
       const res = await sendCommand(
-        existingStopId
+        resolvedExistingStopId
           ? {
               type: 'INSERT_STOP_INTO_LINE',
               lineId,
               insertIndex,
-              existingStopId,
+              existingStopId: resolvedExistingStopId,
             }
           : {
               type: 'INSERT_STOP_INTO_LINE',

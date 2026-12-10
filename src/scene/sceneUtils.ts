@@ -164,21 +164,29 @@ export function computeWindowPercentile(
  * Eliminates Three.js scene-graph traversal overhead in `requestAnimationFrame`.
  */
 export function freezeStaticSubtree(root: THREE.Object3D): void {
-  root.updateMatrix();
-  root.updateMatrixWorld(true);
   root.traverse((obj) => {
     obj.matrixAutoUpdate = false;
     obj.matrixWorldAutoUpdate = false;
   });
+  refreshFrozenSubtree(root);
 }
 
 /**
  * Forces a one-shot matrix refresh on a frozen subtree (or single object) after
  * an explicit transform/visibility mutation while keeping auto-updates disabled.
+ * Must compute matrixWorld manually because Three.js Object3D.updateMatrixWorld
+ * skips multiplication when matrixWorldAutoUpdate is false.
  */
 export function refreshFrozenSubtree(root: THREE.Object3D): void {
-  root.updateMatrix();
-  root.updateMatrixWorld(true);
+  root.traverse((obj) => {
+    obj.updateMatrix();
+    if (obj.parent) {
+      obj.matrixWorld.multiplyMatrices(obj.parent.matrixWorld, obj.matrix);
+    } else {
+      obj.matrixWorld.copy(obj.matrix);
+    }
+    obj.matrixWorldNeedsUpdate = false;
+  });
 }
 
 /**

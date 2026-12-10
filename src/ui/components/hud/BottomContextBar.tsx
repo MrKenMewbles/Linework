@@ -30,6 +30,7 @@ interface BottomContextBarProps {
   toasts: ToastNotice[];
   plan: BlueprintPlanState;
   canAffordPlan: boolean;
+  isSandbox?: boolean;
   selectedBus: GameHudSnapshot['buses'][number] | null;
   isSelectedBusMine: boolean;
   followBus: boolean;
@@ -66,6 +67,7 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   toasts,
   plan,
   canAffordPlan,
+  isSandbox = false,
   selectedBus,
   isSelectedBusMine,
   followBus,
@@ -237,7 +239,11 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
                     canAffordPlan ? 'text-white' : 'text-rose-400'
                   }`}
                 >
-                  {plan.forecast ? fmtEuro(plan.forecast.totalBuildCostCents) : '€0'}
+                  {isSandbox
+                    ? 'Бесплатно'
+                    : plan.forecast
+                      ? fmtEuro(plan.forecast.totalBuildCostCents)
+                      : '€0'}
                 </div>
               </div>
             </div>
@@ -357,7 +363,11 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
               >
                 <Check className="w-4 h-4" />
                 <span className="font-mono tabular-nums">
-                  {plan.forecast ? fmtEuro(plan.forecast.totalBuildCostCents) : '€0'}
+                  {isSandbox
+                    ? 'Построить'
+                    : plan.forecast
+                      ? fmtEuro(plan.forecast.totalBuildCostCents)
+                      : '€0'}
                 </span>
               </button>
 
@@ -601,13 +611,6 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
             <span className="text-emerald-400">↑{selectedStop.todayBoardings}</span>
             {' / '}
             <span className="text-amber-300">↓{selectedStop.todayAlightings}</span>
-          </span>
-          <span
-            className="text-slate-400 hidden lg:inline font-mono tabular-nums"
-            title="Оценка числа жителей, рабочих мест и точек OSM в радиусе 280 м"
-          >
-            ~{selectedStop.estimatedResidents} жит. · ~{selectedStop.estimatedJobs} раб. ·{' '}
-            {selectedStop.poiCount} POI
           </span>
           <span className="text-slate-400 hidden md:inline">
             Линии:{' '}

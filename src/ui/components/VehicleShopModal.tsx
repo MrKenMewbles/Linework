@@ -12,6 +12,7 @@ import {
   type TransitMode,
 } from '../../core';
 import { InfoTip, ModeGlyph } from './InfoTip';
+import { PipMeter, type PipTone } from './charts/FinanceSvgCharts';
 import { fmtEuro } from '../utils/format';
 
 interface VehicleShopModalProps {
@@ -60,9 +61,32 @@ const VEHICLE_ROLE_BADGES: Record<BusModelId, Array<{ label: string; tone: RoleB
   ],
   tram_modern: [
     { label: '100% без пробок', tone: 'emerald' },
-    { label: 'Мин. €/место', tone: 'sky' },
+    { label: 'Макс. вместимость', tone: 'sky' },
   ],
 };
+
+interface VehicleRatings {
+  agility: number;
+  trafficResilience: number;
+  ecoComfort: number;
+}
+
+const VEHICLE_RATINGS: Record<BusModelId, VehicleRatings> = {
+  minibus: { agility: 5, trafficResilience: 3, ecoComfort: 2 },
+  diesel: { agility: 3, trafficResilience: 2, ecoComfort: 3 },
+  articulated: { agility: 2, trafficResilience: 2, ecoComfort: 3 },
+  electric: { agility: 4, trafficResilience: 3, ecoComfort: 5 },
+  trolleybus: { agility: 4, trafficResilience: 3, ecoComfort: 4 },
+  trolleybus_artic: { agility: 2, trafficResilience: 2, ecoComfort: 4 },
+  tram_classic: { agility: 2, trafficResilience: 5, ecoComfort: 3 },
+  tram_modern: { agility: 3, trafficResilience: 5, ecoComfort: 5 },
+};
+
+function getPipTone(val: number): PipTone {
+  if (val >= 4) return 'emerald';
+  if (val >= 3) return 'sky';
+  return 'amber';
+}
 
 const ROLE_BADGE_TONE_CLASSES: Record<RoleBadgeTone, string> = {
   emerald: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
@@ -466,57 +490,43 @@ export const VehicleShopModal: React.FC<VehicleShopModalProps> = ({
 
                 <p className="text-xs text-slate-400 mb-3 leading-relaxed">{m.description}</p>
 
-                {/* Visual Stat Bars */}
-                <div className="space-y-1.5 text-[11px] mb-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Вместимость</span>
-                    <div className="flex items-center gap-2 flex-1 max-w-[140px]">
-                      <div className="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                        <div
-                          className="h-full bg-sky-400 rounded-full"
-                          style={{ width: `${Math.min(100, (m.capacity / 215) * 100)}%` }}
-                        />
-                      </div>
-                      <span className="font-mono tabular-nums text-white w-12 text-right">
-                        {m.capacity} чел
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Скорость</span>
-                    <div className="flex items-center gap-2 flex-1 max-w-[140px]">
-                      <div className="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-400 rounded-full"
-                          style={{ width: `${Math.min(100, (m.maxSpeedKmh / 56) * 100)}%` }}
-                        />
-                      </div>
-                      <span className="font-mono tabular-nums text-white w-12 text-right">
-                        {m.maxSpeedKmh} км/ч
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between text-slate-400 pt-0.5">
-                    <span className="flex items-center gap-1">
-                      {m.mode === 'bus' && m.id !== 'electric' ? 'Топливо / износ' : 'Энергия / износ'}
+                {/* Compact Specs & TF3 PipMeters */}
+                <div className="space-y-2 text-[11px] mb-3.5">
+                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-800/80">
+                    <span className="text-slate-400">
+                      Вмест. <strong className="text-white font-mono tabular-nums">{m.capacity} чел</strong>
+                    </span>
+                    <span className="flex items-center gap-1 text-slate-300 font-mono tabular-nums">
+                      {preset.infiniteCash ? '€0/д' : `${fmtEuro(dailyUpkeepCents)}/д`}
                       <InfoTip
-                        align="left"
-                        text="Первое число — расход топлива или энергии и износ за 1 км пробега. Второе — фиксированное ежедневное обслуживание и работа водителя."
+                        align="right"
+                        text={`Фиксированное содержание ${fmtEuro(dailyUpkeepCents)}/день плюс переменный расход €${(perKmCostCents / 100).toFixed(2)} за 1 км пробега (с учётом сложности).`}
                       />
                     </span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      €{(perKmCostCents / 100).toFixed(2)}/км · {fmtEuro(dailyUpkeepCents)}/д
-                    </span>
                   </div>
 
-                  <div className="flex items-center justify-between text-slate-400">
-                    <span>Содержание на 1 место</span>
-                    <span className="font-mono tabular-nums text-sky-300">
-                      €{(dailyUpkeepCents / 100 / Math.max(1, m.capacity)).toFixed(2)}/место/д
-                    </span>
-                  </div>
+                  {(() => {
+                    const ratings = VEHICLE_RATINGS[m.id];
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400">Манёвренность</span>
+                          <PipMeter value={ratings.agility} tone={getPipTone(ratings.agility)} />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400">Устойчивость к пробкам</span>
+                          <PipMeter
+                            value={ratings.trafficResilience}
+                            tone={getPipTone(ratings.trafficResilience)}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400">Комфорт и эко</span>
+                          <PipMeter value={ratings.ecoComfort} tone={getPipTone(ratings.ecoComfort)} />
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Action Button */}

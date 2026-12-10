@@ -11,6 +11,7 @@ import {
   type LiveBusPose,
   type LiveRuntimeSyncPayload,
   type MapTileProvider,
+  type ModeSplitDetailedAnalytics,
   type NormalizedTileData,
   type SerializedSaveData,
   type StopDesireTarget,
@@ -685,6 +686,13 @@ export class WebSocketGameTransport implements IGameTransport {
 
   getLineEditDemandOverlay(lineId: string): LineEditDemandOverlay | null {
     return this.mirrorEngine.getLineEditDemandOverlay(lineId);
+  }
+
+  getModeSplitAnalytics(
+    lineId: string | null,
+    companyId = this.companyId
+  ): ModeSplitDetailedAnalytics {
+    return this.mirrorEngine.getModeSplitAnalytics(lineId, companyId);
   }
 
   subscribeSnapshot(listener: SnapshotListener): () => void {

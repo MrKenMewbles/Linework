@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import {
   CRISIS_GRANT_CENTS,
+  ECONOMY_CONFIG,
+  getDifficultyPreset,
   type CityContract,
   type GameHudSnapshot,
   type TileKey,
@@ -43,6 +45,10 @@ export const ContractsPanel: React.FC<ContractsPanelProps> = ({
   showExpansion = true,
 }) => {
   const contracts = snapshot.contracts ?? [];
+  const isSandbox = getDifficultyPreset(snapshot.difficulty).infiniteCash;
+  const grantThresholdStr = Math.round(
+    ECONOMY_CONFIG.crisisGrantMaxCashCents / 100
+  ).toLocaleString('ru-RU');
 
   return (
     <div className="space-y-3">
@@ -54,8 +60,8 @@ export const ContractsPanel: React.FC<ContractsPanelProps> = ({
             <span>Муниципальная субсидия доступна</span>
           </div>
           <p className="text-[11px] text-amber-100/85 leading-relaxed">
-            Бюджет ниже €1 000 при убыточной работе и отсутствии кредитов. Город готов выделить
-            разовый антикризисный грант на перезапуск маршрутов.
+            Бюджет ниже €{grantThresholdStr} при убыточной работе и отсутствии кредитов. Город
+            готов выделить разовый антикризисный грант на перезапуск маршрутов.
           </p>
           <button
             onClick={onClaimCrisisGrant}
@@ -195,7 +201,7 @@ export const ContractsPanel: React.FC<ContractsPanelProps> = ({
             {snapshot.unlockableNeighbors.slice(0, 6).map((n) => {
               const cx = (n.boundsMeters.minX + n.boundsMeters.maxX) * 0.5;
               const cy = (n.boundsMeters.minY + n.boundsMeters.maxY) * 0.5;
-              const affordable = snapshot.cashCents >= n.costCents;
+              const affordable = isSandbox || snapshot.cashCents >= n.costCents;
               return (
                 <div
                   key={n.tileKey}
@@ -211,9 +217,9 @@ export const ContractsPanel: React.FC<ContractsPanelProps> = ({
                   <button
                     onClick={() => onUnlockTile(n.tileKey)}
                     disabled={!affordable}
-                    className="px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-mono font-semibold text-[11px] cursor-pointer disabled:cursor-not-allowed shrink-0"
+                    className="px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-mono font-semibold text-[11px] cursor-pointer disabled:cursor-not-allowed shrink-0 whitespace-nowrap"
                   >
-                    {fmtEuro(n.costCents)}
+                    {isSandbox ? 'Бесплатно' : fmtEuro(n.costCents)}
                   </button>
                 </div>
               );

@@ -47,7 +47,7 @@ function findSameCurbDuplicateStop(
     const curbDist = Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY);
     if (curbDist >= 16) return false;
     const oppositeHeading = Math.cos(s.headingRad - proj.headingRad) < -0.5;
-    if (oppositeHeading && curbDist >= 5.5) return false;
+    if (oppositeHeading && curbDist >= 4.0) return false;
     return true;
   });
 }
@@ -62,7 +62,7 @@ function findOppositeUnpairedStop(
     const curbDist = Math.hypot(s.curbX - proj.curbX, s.curbY - proj.curbY);
     const centerDist = Math.hypot(s.x - proj.snapX, s.y - proj.snapY);
     const oppositeHeading = Math.cos(s.headingRad - proj.headingRad) < -0.5;
-    return oppositeHeading && curbDist >= 5.5 && centerDist < 18;
+    return oppositeHeading && curbDist >= 4.0 && centerDist < 18;
   });
 }
 
@@ -311,7 +311,7 @@ export function handleBuildPlannedLine(
       const curbDist = Math.hypot(p.curbX - proj.curbX, p.curbY - proj.curbY);
       if (curbDist >= 16) return false;
       const oppositeHeading = Math.cos(p.headingRad - proj.headingRad) < -0.5;
-      if (oppositeHeading && curbDist >= 5.5) return false;
+      if (oppositeHeading && curbDist >= 4.0) return false;
       return true;
     });
     if (veryClosePlanned) {
@@ -327,7 +327,7 @@ export function handleBuildPlannedLine(
       const curbDist = Math.hypot(p.curbX - proj.curbX, p.curbY - proj.curbY);
       const centerDist = Math.hypot(p.snapX - proj.snapX, p.snapY - proj.snapY);
       const oppositeHeading = Math.cos(p.headingRad - proj.headingRad) < -0.5;
-      return oppositeHeading && curbDist >= 5.5 && centerDist < 18;
+      return oppositeHeading && curbDist >= 4.0 && centerDist < 18;
     });
     if (oppositePlanned) {
       const pairKey = `pair_planned:${oppositePlanned.key}`;

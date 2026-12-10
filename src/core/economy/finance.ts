@@ -1,7 +1,9 @@
 import type {
+  CompanyHourlyPoint,
   CompanyState,
   DailyLedger,
   LedgerCategory,
+  LineHourlyPoint,
   LinePerformance,
   WorldState,
 } from '../state';
@@ -10,6 +12,7 @@ import { ECONOMY_CONFIG, TIME_CONFIG, scaleOpexCents } from '../config/balance';
 import { integrateDemandCurveSec } from '../sim/demand';
 
 export const MAX_LEDGER_DAYS = ECONOMY_CONFIG.maxLedgerDays;
+export const MAX_HOURLY_POINTS = 48;
 export const STOP_DAILY_UPKEEP_CENTS = ECONOMY_CONFIG.stopDailyUpkeepCents;
 export const TRAM_STOP_DAILY_UPKEEP_CENTS = ECONOMY_CONFIG.tramStopDailyUpkeepCents;
 
@@ -49,6 +52,7 @@ export function createEmptyLinePerformance(lineId: string): LinePerformance {
     lastDayBoardings: 0,
     avgOccupancyPct: 0,
     headwayMin: 0,
+    hourlyHistory: [],
   };
 }
 
@@ -141,11 +145,166 @@ function computeDailyInfraUpkeepByCompany(state: WorldState): Map<string, number
   return totals;
 }
 
+interface CompanyLedgerSnapshot {
+  fareRevenueCents: number;
+  subsidyRevenueCents: number;
+  opexCents: number;
+  capexCents: number;
+  passengersCarried: number;
+}
+
+interface LinePerfSnapshot {
+  revenueCents: number;
+  costCents: number;
+  boardings: number;
+}
+
 export class FinanceManager {
   private fractionalAccum = new Map<string, number>();
+  private prevHourLedger = new Map<string, CompanyLedgerSnapshot>();
+  private prevHourLinePerf = new Map<string, Map<string, LinePerfSnapshot>>();
 
   reset(): void {
     this.fractionalAccum.clear();
+    this.prevHourLedger.clear();
+    this.prevHourLinePerf.clear();
+  }
+
+  /**
+   * Aligns hourly cumulative baselines after loading a serialized save so the first
+   * recorded hour after load captures only the new delta rather than the whole day so far.
+   */
+  syncHourlyBaselines(state: WorldState): void {
+    this.prevHourLedger.clear();
+    this.prevHourLinePerf.clear();
+    for (const company of Object.values(state.companies)) {
+      const l = company.todayLedger;
+      this.prevHourLedger.set(company.id, {
+        fareRevenueCents: l.fareRevenueCents,
+        subsidyRevenueCents: l.subsidyRevenueCents ?? 0,
+        opexCents:
+          l.busUpkeepCents + l.busFuelCents + l.stopUpkeepCents + l.loanInterestCents,
+        capexCents: l.capexCents,
+        passengersCarried: l.passengersCarried,
+      });
+      const lineMap = new Map<string, LinePerfSnapshot>();
+      for (const [lineId, perf] of Object.entries(company.linePerformance)) {
+        lineMap.set(lineId, {
+          revenueCents: perf.todayRevenueCents,
+          costCents: perf.todayCostCents,
+          boardings: perf.todayBoardings,
+        });
+      }
+      this.prevHourLinePerf.set(company.id, lineMap);
+    }
+  }
+
+  /**
+   * Passively records an in-game hourly telemetry snapshot into CompanyState.hourlyHistory
+   * and each LinePerformance.hourlyHistory (capped at 48 hours). Never mutates finances.
+   */
+  recordHourlySnapshot(
+    state: WorldState,
+    simHourIndex: number,
+    dayForPoint: number,
+    hourOfDay: number
+  ): void {
+    for (const company of Object.values(state.companies)) {
+      if (company.lastRecordedSimHour !== undefined && simHourIndex <= company.lastRecordedSimHour) {
+        continue;
+      }
+
+      const l = company.todayLedger;
+      const curFare = l.fareRevenueCents;
+      const curSubsidy = l.subsidyRevenueCents ?? 0;
+      const curOpex =
+        l.busUpkeepCents + l.busFuelCents + l.stopUpkeepCents + l.loanInterestCents;
+      const curCapex = l.capexCents;
+      const curPax = l.passengersCarried;
+
+      const prev = this.prevHourLedger.get(company.id) ?? {
+        fareRevenueCents: 0,
+        subsidyRevenueCents: 0,
+        opexCents: 0,
+        capexCents: 0,
+        passengersCarried: 0,
+      };
+
+      const fareDelta = Math.max(0, curFare - prev.fareRevenueCents);
+      const subsidyDelta = Math.max(0, curSubsidy - prev.subsidyRevenueCents);
+      const opexDelta = Math.max(0, curOpex - prev.opexCents);
+      const capexDelta = Math.max(0, curCapex - prev.capexCents);
+      const paxDelta = Math.max(0, curPax - prev.passengersCarried);
+
+      this.prevHourLedger.set(company.id, {
+        fareRevenueCents: curFare,
+        subsidyRevenueCents: curSubsidy,
+        opexCents: curOpex,
+        capexCents: curCapex,
+        passengersCarried: curPax,
+      });
+
+      if (!Array.isArray(company.hourlyHistory)) {
+        company.hourlyHistory = [];
+      }
+      const point: CompanyHourlyPoint = {
+        simHourIndex,
+        day: dayForPoint,
+        hourOfDay,
+        fareRevenueCents: fareDelta,
+        subsidyRevenueCents: subsidyDelta,
+        opexCents: opexDelta,
+        netOperatingCents: fareDelta + subsidyDelta - opexDelta,
+        capexCents: capexDelta,
+        cashCents: company.cashCents,
+        passengersCarried: paxDelta,
+      };
+      company.hourlyHistory.push(point);
+      if (company.hourlyHistory.length > MAX_HOURLY_POINTS) {
+        company.hourlyHistory.shift();
+      }
+      company.lastRecordedSimHour = simHourIndex;
+
+      let prevLines = this.prevHourLinePerf.get(company.id);
+      if (!prevLines) {
+        prevLines = new Map<string, LinePerfSnapshot>();
+        this.prevHourLinePerf.set(company.id, prevLines);
+      }
+
+      for (const [lineId, perf] of Object.entries(company.linePerformance)) {
+        const prevLine = prevLines.get(lineId) ?? {
+          revenueCents: 0,
+          costCents: 0,
+          boardings: 0,
+        };
+        const revDelta = Math.max(0, perf.todayRevenueCents - prevLine.revenueCents);
+        const costDelta = Math.max(0, perf.todayCostCents - prevLine.costCents);
+        const boardingsDelta = Math.max(0, perf.todayBoardings - prevLine.boardings);
+
+        prevLines.set(lineId, {
+          revenueCents: perf.todayRevenueCents,
+          costCents: perf.todayCostCents,
+          boardings: perf.todayBoardings,
+        });
+
+        if (!Array.isArray(perf.hourlyHistory)) {
+          perf.hourlyHistory = [];
+        }
+        const linePoint: LineHourlyPoint = {
+          simHourIndex,
+          day: dayForPoint,
+          hourOfDay,
+          revenueCents: revDelta,
+          costCents: costDelta,
+          netCents: revDelta - costDelta,
+          boardings: boardingsDelta,
+        };
+        perf.hourlyHistory.push(linePoint);
+        if (perf.hourlyHistory.length > MAX_HOURLY_POINTS) {
+          perf.hourlyHistory.shift();
+        }
+      }
+    }
   }
 
   /**
@@ -392,6 +551,14 @@ export class FinanceManager {
       company.ledgerHistory.shift();
     }
     company.todayLedger = createEmptyLedger(newDay);
+    this.prevHourLedger.set(company.id, {
+      fareRevenueCents: 0,
+      subsidyRevenueCents: 0,
+      opexCents: 0,
+      capexCents: 0,
+      passengersCarried: 0,
+    });
+    this.prevHourLinePerf.delete(company.id);
 
     for (const perf of Object.values(company.linePerformance)) {
       perf.lastDayRevenueCents = perf.todayRevenueCents;

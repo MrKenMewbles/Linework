@@ -39,7 +39,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  DEFAULT_FARE_CENTS,
   TIME_CONFIG,
   getDifficultyPreset,
   type BusModelId,
@@ -102,6 +101,8 @@ interface GameHUDProps {
   muted: boolean;
   toggleMute: () => void;
   toasts: ToastNotice[];
+  globalFareDraft: number;
+  vehicleShopOpen: boolean;
   onOpenSettings: () => void;
   onOpenArchitecture: () => void;
   onOpenTutorial: () => void;
@@ -120,6 +121,7 @@ interface GameHUDProps {
     setLineColor: (lineId: string, color: string) => void;
     setCompanyColor: (color: string) => void;
     setAllFares: (fareCents: number) => void;
+    setGlobalFareDraft: (fareCents: number) => void;
     toggleHeadwayHold: (lineId: string) => void;
     buildBusLane: (lineId: string) => void;
     claimCrisisGrant: () => void;
@@ -145,6 +147,10 @@ interface GameHUDProps {
     saveGame: (download?: boolean) => void;
     openLineStats: (lineId: string | null) => void;
     openStopStats: (stopId: string | null) => void;
+    openFinanceModal: () => void;
+    openModeSplit: (lineId?: string | null) => void;
+    openVehicleShop: (lineId?: string) => void;
+    closeVehicleShop: () => void;
     setLineLoadMap: (lineId: string | null) => void;
     openLineEditor: (lineId: string, initialInsertIndex?: number | null) => void;
     closeLineEditor: () => void;
@@ -229,6 +235,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   muted,
   toggleMute,
   toasts,
+  globalFareDraft,
+  vehicleShopOpen,
   onOpenSettings,
   onOpenArchitecture,
   onOpenTutorial,
@@ -238,8 +246,6 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   const [mobileCityTab, setMobileCityTab] = useState<MobileCityTab>('contracts');
   const [menuOpen, setMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [shopOpen, setShopOpen] = useState(false);
-  const [globalFareDraft, setGlobalFareDraft] = useState<number>(DEFAULT_FARE_CENTS);
   const [dismissedEventIds, setDismissedEventIds] = useState<string[]>([]);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -305,7 +311,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         }
         clearDebugProbe();
         setMenuOpen(false);
-        setShopOpen(false);
+        actions.closeVehicleShop();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -415,13 +421,19 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 {difficultyPreset.shortName}
               </span>
               <span className="hidden md:inline text-slate-700">|</span>
-              <span
-                className="font-mono tabular-nums font-semibold text-white text-xs md:text-sm"
-                title={difficultyPreset.infiniteCash ? 'Песочница: бесконечный бюджет' : 'Текущий баланс'}
+              <button
+                type="button"
+                onClick={actions.openFinanceModal}
+                className="inline-flex items-center gap-1.5 rounded-lg px-1.5 py-0.5 -mx-1 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                title={
+                  difficultyPreset.infiniteCash
+                    ? 'Песочница: открыть финансовый центр'
+                    : 'Открыть финансовый центр'
+                }
               >
-                {difficultyPreset.infiniteCash ? '∞' : fmtEuro(snapshot.cashCents)}
-              </span>
-              <span className="inline-flex items-center gap-1">
+                <span className="font-mono tabular-nums font-semibold text-white text-xs md:text-sm">
+                  {difficultyPreset.infiniteCash ? '∞' : fmtEuro(snapshot.cashCents)}
+                </span>
                 <span
                   className={`font-mono tabular-nums text-[11px] md:text-xs ${
                     surplusPositive ? 'text-emerald-400' : 'text-rose-400'
@@ -429,13 +441,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 >
                   {fmtEuro(snapshot.operatingSurplusCents, true)}/д
                 </span>
-                <span className="hidden md:inline-flex">
-                  <InfoTip
-                    side="bottom"
-                    align="left"
-                    text="Операционная прибыль за текущий день: выручка с билетов минус обслуживание транспорта, топливо/энергия, остановки и проценты по кредитам."
-                  />
-                </span>
+              </button>
+              <span className="hidden md:inline-flex">
+                <InfoTip
+                  side="bottom"
+                  align="left"
+                  text="Операционная прибыль за текущий день: билеты + субсидии города минус обслуживание транспорта, топливо/энергия, инфраструктура (остановки, полосы, пути) и проценты по кредитам."
+                />
               </span>
               <span className="md:hidden text-slate-600">·</span>
               <span className="md:hidden font-mono tabular-nums text-[11px] text-slate-300">
@@ -1070,11 +1082,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             >
               <ClipboardCheck className="w-4 h-4" />
               {(activeContractsCount > 0 || snapshot.crisisGrantAvailable) && (
-                <span
-                  className={`absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full text-slate-950 text-[9px] font-bold font-mono flex items-center justify-center ${
-                    snapshot.crisisGrantAvailable ? 'bg-amber-400 animate-pulse' : 'bg-amber-400'
-                  }`}
-                >
+                <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-bold font-mono flex items-center justify-center">
                   {snapshot.crisisGrantAvailable ? '!' : activeContractsCount}
                 </span>
               )}
@@ -1116,7 +1124,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             <div className="w-6 h-px bg-slate-700/80 my-1" />
 
             <button
-              onClick={() => setShopOpen(true)}
+              onClick={() => actions.openVehicleShop()}
               title="Автосалон и депо — купить автобус, троллейбус или трамвай"
               aria-label="Открыть автосалон"
               className="w-9 h-9 rounded-xl flex items-center justify-center bg-emerald-600/25 border border-emerald-500/60 text-emerald-300 hover:bg-emerald-500 hover:text-slate-950 transition-colors cursor-pointer"
@@ -1165,7 +1173,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <div className="flex items-center gap-1">
                   {openPanel === 'fleet' && (
                     <button
-                      onClick={() => setShopOpen(true)}
+                      onClick={() => actions.openVehicleShop()}
                       title="Купить новый транспорт в автосалоне"
                       aria-label="Автосалон"
                       className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold cursor-pointer"
@@ -1189,6 +1197,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 {openPanel === 'lines' && (
                   <LinesPanel
                     cashCents={snapshot.cashCents}
+                    difficulty={snapshot.difficulty}
                     isSandbox={difficultyPreset.infiniteCash}
                     myLines={myLines}
                     competitorLines={competitorLines}
@@ -1219,13 +1228,14 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     onToggleHeadwayHold={actions.toggleHeadwayHold}
                     onBuildBusLane={actions.buildBusLane}
                     onDeleteLine={actions.deleteLine}
-                    onOpenShop={() => setShopOpen(true)}
+                    onOpenShop={() => actions.openVehicleShop()}
                   />
                 )}
 
                 {openPanel === 'fleet' && (
                   <FleetPanel
                     myBuses={myBuses}
+                    lines={myLines}
                     selectedBusId={selectedBusId}
                     onSelectBus={actions.selectBus}
                     onSellBus={actions.sellBus}
@@ -1236,10 +1246,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   <FinancePanel
                     snapshot={snapshot}
                     globalFareDraft={globalFareDraft}
-                    setGlobalFareDraft={setGlobalFareDraft}
+                    setGlobalFareDraft={actions.setGlobalFareDraft}
                     onSetAllFares={actions.setAllFares}
-                    onTakeLoan={actions.takeLoan}
-                    onRepayLoan={actions.repayLoan}
+                    onOpenFinanceModal={actions.openFinanceModal}
+                    onOpenModeSplit={() => actions.openModeSplit(null)}
                   />
                 )}
 
@@ -1316,7 +1326,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <Building2 className="w-4 h-4" />
                 <span className="text-[11px] font-medium">Город</span>
                 {snapshot.crisisGrantAvailable && (
-                  <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                  <span className="absolute top-1.5 right-2 w-2 h-2 rounded-full bg-amber-400" />
                 )}
               </button>
             </div>
@@ -1349,6 +1359,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           {openPanel === 'lines' && (
             <LinesPanel
               cashCents={snapshot.cashCents}
+              difficulty={snapshot.difficulty}
               isSandbox={difficultyPreset.infiniteCash}
               myLines={myLines}
               competitorLines={competitorLines}
@@ -1393,7 +1404,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               onDeleteLine={actions.deleteLine}
               onOpenShop={() => {
                 setOpenPanel(null);
-                setShopOpen(true);
+                actions.openVehicleShop();
               }}
             />
           )}
@@ -1403,7 +1414,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               <button
                 onClick={() => {
                   setOpenPanel(null);
-                  setShopOpen(true);
+                  actions.openVehicleShop();
                 }}
                 className="w-full min-h-[44px] flex items-center justify-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer"
               >
@@ -1412,6 +1423,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </button>
               <FleetPanel
                 myBuses={myBuses}
+                lines={myLines}
                 selectedBusId={selectedBusId}
                 onSelectBus={(id, follow) => {
                   setOpenPanel(null);
@@ -1465,10 +1477,16 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <FinancePanel
                   snapshot={snapshot}
                   globalFareDraft={globalFareDraft}
-                  setGlobalFareDraft={setGlobalFareDraft}
+                  setGlobalFareDraft={actions.setGlobalFareDraft}
                   onSetAllFares={actions.setAllFares}
-                  onTakeLoan={actions.takeLoan}
-                  onRepayLoan={actions.repayLoan}
+                  onOpenFinanceModal={() => {
+                    setOpenPanel(null);
+                    actions.openFinanceModal();
+                  }}
+                  onOpenModeSplit={() => {
+                    setOpenPanel(null);
+                    actions.openModeSplit(null);
+                  }}
                 />
               )}
 
@@ -1573,6 +1591,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           toasts={toasts}
           plan={plan}
           canAffordPlan={canAffordPlan}
+          isSandbox={difficultyPreset.infiniteCash}
           selectedBus={selectedBus}
           isSelectedBusMine={isSelectedBusMine}
           followBus={followBus}
@@ -1613,8 +1632,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       />
 
       <VehicleShopModal
-        open={shopOpen}
-        onClose={() => setShopOpen(false)}
+        open={vehicleShopOpen}
+        onClose={actions.closeVehicleShop}
         cashCents={snapshot.cashCents}
         starRating={snapshot.starRating}
         difficulty={snapshot.difficulty}

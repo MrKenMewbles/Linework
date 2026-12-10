@@ -125,6 +125,61 @@ export interface ModeSplitBreakdown {
   primaryLossReason: 'none' | 'slow_wait' | 'congestion' | 'transfers' | 'high_fare' | 'short_walk';
 }
 
+export interface CompanyHourlyPoint {
+  simHourIndex: number;
+  day: number;
+  hourOfDay: number;
+  fareRevenueCents: number;
+  subsidyRevenueCents: number;
+  opexCents: number;
+  netOperatingCents: number;
+  capexCents: number;
+  cashCents: number;
+  passengersCarried: number;
+}
+
+export interface LineHourlyPoint {
+  simHourIndex: number;
+  day: number;
+  hourOfDay: number;
+  revenueCents: number;
+  costCents: number;
+  netCents: number;
+  boardings: number;
+}
+
+export interface ModeSplitFactor {
+  id: string;
+  label: string;
+  impactPct: number;
+  detail: string;
+  actionHint?: string;
+  kind?: 'loss' | 'opportunity';
+}
+
+export interface ModeSplitDetailedAnalytics {
+  scope: 'line' | 'network';
+  targetLineId?: string;
+  targetLineCode?: string;
+  targetLineName?: string;
+  targetLineColor?: string;
+  targetMode?: TransitMode;
+  hasActiveService: boolean;
+  isBroken: boolean;
+  busCount: number;
+  chosenPct: number;
+  carPct: number;
+  walkPct: number;
+  otherOrLostPct: number;
+  avgWaitMin: number;
+  avgTrafficDelayMin: number;
+  fareCents: number;
+  baseFareCents: number;
+  primaryDiagnosis: string;
+  positiveFactors: ModeSplitFactor[];
+  lossFactors: ModeSplitFactor[];
+}
+
 export interface DemandCellAnalytics {
   cellId: string;
   x: number;
@@ -308,6 +363,7 @@ export interface LineDetailedAnalytics {
   totalCatchmentResidents: number;
   totalCatchmentJobs: number;
   totalCatchmentPois: number;
+  hourlyHistory?: LineHourlyPoint[];
 }
 
 export interface StopDestinationGroup {
@@ -417,6 +473,7 @@ export interface LinePerformance {
   lastDayBoardings: number;
   avgOccupancyPct: number;
   headwayMin: number;
+  hourlyHistory?: LineHourlyPoint[];
 }
 
 export interface CompanyLoan {
@@ -660,6 +717,10 @@ export interface CompanyState {
   operatingSurplusCents: number;
   /** Smooth hourly equivalent (cents/hour) computed from rolling daily surplus */
   operatingPerHourCents: number;
+  /** Passive hourly financial telemetry ring buffer (up to 48 in-game hours) */
+  hourlyHistory?: CompanyHourlyPoint[];
+  /** Last integer sim hour index recorded into hourlyHistory */
+  lastRecordedSimHour?: number;
 }
 
 export interface CityConfig {
@@ -855,6 +916,7 @@ export interface GameHudSnapshot {
   loans: CompanyLoan[];
   todayLedger: DailyLedger;
   ledgerHistory: DailyLedger[];
+  hourlyHistory?: CompanyHourlyPoint[];
   milestones: MilestoneProgress[];
   contracts: CityContract[];
   crisisGrantAvailable: boolean;
@@ -902,6 +964,8 @@ export interface SerializedSaveData {
       completedContractCount?: number;
       contractBonusStars?: number;
       crisisGrantUsed?: boolean;
+      hourlyHistory?: CompanyHourlyPoint[];
+      lastRecordedSimHour?: number;
     }
   >;
   stops: Array<{
@@ -956,4 +1020,5 @@ export interface LiveRuntimeSyncPayload {
   simTimeSec: number;
   legRiders: Record<string, { outbound: number[]; return: number[] }>;
   stopWaiting: Record<string, Array<{ destId: string; lineId: string; count: number }>>;
+  lineHourlyHistory?: Record<string, LineHourlyPoint[]>;
 }

@@ -22,6 +22,8 @@ import {
   MIN_FARE_CENTS,
   TRANSIT_MODE_LABELS,
   computeFareDemandFactor,
+  getDifficultyPreset,
+  type DifficultyId,
   type GameHudSnapshot,
   type LineEditDemandOverlay,
   type StopHudInfo,
@@ -35,6 +37,7 @@ import { ColorPickerField } from '../ColorPickerField';
 
 interface LinesPanelProps {
   cashCents: number;
+  difficulty?: DifficultyId;
   isSandbox?: boolean;
   myLines: GameHudSnapshot['lines'];
   competitorLines: GameHudSnapshot['lines'];
@@ -70,6 +73,7 @@ interface LinesPanelProps {
 
 export const LinesPanel: React.FC<LinesPanelProps> = ({
   cashCents,
+  difficulty,
   isSandbox = false,
   myLines,
   competitorLines,
@@ -102,6 +106,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
   onDeleteLine,
   onOpenShop,
 }) => {
+  const fareSensitivityMult = getDifficultyPreset(difficulty).fareSensitivityMult;
   const myLineIds = myLines.map((l) => l.id);
   const compLineIds = competitorLines.map((l) => l.id);
   const anyMyVisible = myLines.some((l) => !hiddenLineIds.has(l.id));
@@ -215,6 +220,10 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
             const isHidden = hiddenLineIds.has(line.id);
             const profit =
               line.performance.todayRevenueCents - line.performance.todayCostCents;
+            const occPct = Math.max(
+              0,
+              Math.min(100, Math.round(line.performance.avgOccupancyPct))
+            );
             return (
               <div
                 key={line.id}
@@ -235,7 +244,7 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                     }
                   }
                 }}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-left transition-colors cursor-pointer ${
+                className={`w-full p-2.5 rounded-xl border text-left transition-colors cursor-pointer space-y-2 ${
                   isHidden ? 'opacity-55' : ''
                 } ${
                   line.isBroken
@@ -247,86 +256,113 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                       : 'bg-slate-900/75 border-slate-800 text-slate-300 hover:border-slate-600'
                 }`}
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: line.color }}
-                  />
-                  <ModeGlyph mode={line.mode} className="w-4 h-4 text-slate-300 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="font-semibold text-white truncate flex items-center gap-1.5">
-                      <span>{line.code}</span>
-                      {line.isBroken && (
-                        <AlertTriangle
-                          className="w-3.5 h-3.5 text-rose-400 shrink-0"
-                          aria-label="Конфликт маршрута"
-                        />
-                      )}
-                      <span className="font-normal text-slate-400">
-                        · {line.stopIds.length} ост · {line.busCount} ТС
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
-                      {line.isBroken ? (
-                        <span className="text-rose-300 font-sans">
-                          Остановлена: конфликт маршрута
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 mt-1"
+                      style={{ backgroundColor: line.color }}
+                    />
+                    <ModeGlyph mode={line.mode} className="w-4 h-4 text-slate-300 shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono font-bold text-white shrink-0">
+                          {line.code}
                         </span>
+                        <span className="text-slate-200 font-medium truncate">
+                          {line.name}
+                        </span>
+                        {line.isBroken && (
+                          <AlertTriangle
+                            className="w-3.5 h-3.5 text-rose-400 shrink-0"
+                            aria-label="Конфликт маршрута"
+                          />
+                        )}
+                      </div>
+                      {line.isBroken ? (
+                        <div className="text-[11px] text-rose-300 mt-0.5 truncate">
+                          Конфликт трассы · проверьте остановки
+                        </div>
                       ) : (
-                        <>
-                          Загр. {Math.round(line.performance.avgOccupancyPct)}% ·{' '}
-                          {line.performance.todayBoardings} пас/д
-                          {line.avgTrafficDelayMin !== undefined && line.avgTrafficDelayMin >= 0.3 && (
-                            <span className="text-amber-300">
-                              {' '}
-                              · +{line.avgTrafficDelayMin.toFixed(1)}м пробки
-                            </span>
-                          )}
-                        </>
+                        <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5 truncate">
+                          {line.busCount} ТС · {line.stopIds.length} ост.
+                          {line.performance.headwayMin > 0
+                            ? ` · ~${
+                                line.performance.headwayMin < 10
+                                  ? line.performance.headwayMin.toFixed(1)
+                                  : Math.round(line.performance.headwayMin)
+                              } мин`
+                            : ''}
+                        </div>
                       )}
                     </div>
                   </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span
+                      className={`font-mono tabular-nums text-xs font-semibold mr-0.5 ${
+                        profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {fmtEuro(profit, true)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        focusLineOnMap(line);
+                      }}
+                      title="Перейти к этой линии на 3D-карте"
+                      aria-label="Показать линию на карте"
+                      className="p-1 rounded-lg text-sky-300 hover:text-white hover:bg-sky-500/25 transition-colors cursor-pointer"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleLineVisibility(line.id);
+                      }}
+                      title={isHidden ? 'Показать линию на карте' : 'Скрыть линию на карте'}
+                      aria-label={isHidden ? 'Показать линию' : 'Скрыть линию'}
+                      className={`p-1 rounded-lg transition-colors cursor-pointer ${
+                        isHidden
+                          ? 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                          : 'text-slate-300 hover:text-white hover:bg-slate-700/80'
+                      }`}
+                    >
+                      {isHidden ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <span
-                    className={`font-mono tabular-nums font-semibold mr-0.5 ${
-                      profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                    }`}
-                  >
-                    {fmtEuro(profit, true)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      focusLineOnMap(line);
-                    }}
-                    title="Перейти к этой линии на 3D-карте"
-                    aria-label="Показать линию на карте"
-                    className="p-1 rounded-lg text-sky-300 hover:text-white hover:bg-sky-500/25 transition-colors cursor-pointer"
-                  >
-                    <Crosshair className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleLineVisibility(line.id);
-                    }}
-                    title={isHidden ? 'Показать линию на карте' : 'Скрыть линию на карте'}
-                    aria-label={isHidden ? 'Показать линию' : 'Скрыть линию'}
-                    className={`p-1 rounded-lg transition-colors cursor-pointer ${
-                      isHidden
-                        ? 'text-slate-500 hover:text-slate-200 hover:bg-slate-800'
-                        : 'text-slate-300 hover:text-white hover:bg-slate-700/80'
-                    }`}
-                  >
-                    {isHidden ? (
-                      <EyeOff className="w-3.5 h-3.5" />
-                    ) : (
-                      <Eye className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
+
+                {!line.isBroken && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-slate-400">Загрузка салона</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-200">
+                        {occPct}%
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-950 border border-slate-700/80 overflow-hidden">
+                      {occPct > 0 && (
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            occPct >= 85
+                              ? 'bg-rose-500'
+                              : occPct >= 45
+                                ? 'bg-amber-400'
+                                : 'bg-sky-400'
+                          }`}
+                          style={{ width: `${Math.max(4, occPct)}%` }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })}
@@ -452,8 +488,8 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                 <span className="font-semibold text-white truncate">{selectedLine.name}</span>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                <span className="font-mono tabular-nums text-slate-400">
-                  {(selectedLine.totalLengthMeters / 1000).toFixed(2)} км
+                <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                  {selectedLine.busCount} ТС · {(selectedLine.totalLengthMeters / 1000).toFixed(1)} км
                 </span>
                 <button
                   type="button"
@@ -600,15 +636,15 @@ export const LinesPanel: React.FC<LinesPanelProps> = ({
                   </button>
                   <span
                     className={`text-[10px] font-mono tabular-nums pl-1.5 border-l border-slate-600 ${
-                      computeFareDemandFactor(selectedLine.fareCents) >= 0.95
+                      computeFareDemandFactor(selectedLine.fareCents, fareSensitivityMult) >= 0.95
                         ? 'text-emerald-400'
-                        : computeFareDemandFactor(selectedLine.fareCents) >= 0.55
+                        : computeFareDemandFactor(selectedLine.fareCents, fareSensitivityMult) >= 0.55
                           ? 'text-amber-300'
                           : 'text-rose-400'
                     }`}
                     title="Отклик пассажиропотока на текущий тариф"
                   >
-                    {Math.round(computeFareDemandFactor(selectedLine.fareCents) * 100)}%
+                    {Math.round(computeFareDemandFactor(selectedLine.fareCents, fareSensitivityMult) * 100)}%
                   </span>
                 </div>
               </div>

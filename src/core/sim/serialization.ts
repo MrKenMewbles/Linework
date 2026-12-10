@@ -7,6 +7,7 @@ import {
   type CompanyState,
   type CompetitorHudInfo,
   type GameHudSnapshot,
+  type LineHourlyPoint,
   type LiveBusPose,
   type LiveRuntimeSyncPayload,
   type SerializedSaveData,
@@ -175,10 +176,20 @@ export function buildLiveRuntimeSync(state: WorldState): LiveRuntimeSyncPayload 
     stopWaiting[stop.id] = Array.from(grouped.values());
   }
 
+  const lineHourlyHistory: Record<string, LineHourlyPoint[]> = {};
+  for (const company of Object.values(state.companies)) {
+    for (const [lineId, perf] of Object.entries(company.linePerformance)) {
+      if (perf.hourlyHistory && perf.hourlyHistory.length > 0) {
+        lineHourlyHistory[lineId] = perf.hourlyHistory.map((pt) => ({ ...pt }));
+      }
+    }
+  }
+
   return {
     simTimeSec: state.simTimeSec,
     legRiders,
     stopWaiting,
+    lineHourlyHistory,
   };
 }
 
@@ -202,6 +213,9 @@ export function applyLiveRuntimeSync(
     myCompany.totalPassengersCarried = snapshot.totalPassengersCarried;
     myCompany.todayLedger = { ...snapshot.todayLedger };
     myCompany.ledgerHistory = snapshot.ledgerHistory.map((d) => ({ ...d }));
+    if (Array.isArray(snapshot.hourlyHistory)) {
+      myCompany.hourlyHistory = snapshot.hourlyHistory.map((h) => ({ ...h }));
+    }
     myCompany.contracts = (snapshot.contracts ?? []).map((c) => ({ ...c }));
   }
 
@@ -253,6 +267,18 @@ export function applyLiveRuntimeSync(
       }
       for (let i = 0; i < line.returnLegs.length; i++) {
         line.returnLegs[i].todayRidersCarried = counts.return[i] ?? 0;
+      }
+    }
+
+    if (liveRuntime.lineHourlyHistory) {
+      for (const [lineId, points] of Object.entries(liveRuntime.lineHourlyHistory)) {
+        const line = state.lines[lineId];
+        if (!line) continue;
+        const owner = state.companies[line.companyId];
+        if (!owner) continue;
+        const perf = owner.linePerformance[lineId] ?? createEmptyLinePerformance(lineId);
+        perf.hourlyHistory = points.map((pt) => ({ ...pt }));
+        owner.linePerformance[lineId] = perf;
       }
     }
 
@@ -480,6 +506,7 @@ export function buildHudSnapshot(
     loans: company.loans.map((l) => ({ ...l })),
     todayLedger: { ...company.todayLedger },
     ledgerHistory: company.ledgerHistory.map((d) => ({ ...d })),
+    hourlyHistory: (company.hourlyHistory ?? []).map((h) => ({ ...h })),
     milestones,
     contracts: (company.contracts ?? []).map((c) => ({ ...c })),
     crisisGrantAvailable: isCrisisGrantAvailable(company, state.city.difficulty),
@@ -504,7 +531,12 @@ export function serializeWorld(
   for (const [cid, c] of Object.entries(state.companies)) {
     const linePerformance: Record<string, ReturnType<typeof createEmptyLinePerformance>> = {};
     for (const [lid, perf] of Object.entries(c.linePerformance)) {
-      linePerformance[lid] = { ...perf };
+      linePerformance[lid] = {
+        ...perf,
+        hourlyHistory: Array.isArray(perf.hourlyHistory)
+          ? perf.hourlyHistory.map((pt) => ({ ...pt }))
+          : [],
+      };
     }
     companies[cid] = {
       id: c.id,
@@ -530,6 +562,10 @@ export function serializeWorld(
       completedContractCount: c.completedContractCount ?? 0,
       contractBonusStars: c.contractBonusStars ?? 0,
       crisisGrantUsed: Boolean(c.crisisGrantUsed),
+      hourlyHistory: Array.isArray(c.hourlyHistory)
+        ? c.hourlyHistory.map((h) => ({ ...h }))
+        : [],
+      lastRecordedSimHour: c.lastRecordedSimHour,
     };
   }
 
@@ -643,6 +679,9 @@ export function loadSerializedWorld(
           ...perf,
           todaySubsidyCents: perf.todaySubsidyCents ?? 0,
           todayPaxKm: perf.todayPaxKm ?? 0,
+          hourlyHistory: Array.isArray(perf.hourlyHistory)
+            ? perf.hourlyHistory.map((pt) => ({ ...pt }))
+            : [],
         };
       }
     }
@@ -658,6 +697,10 @@ export function loadSerializedWorld(
       completedContractCount: c.completedContractCount ?? 0,
       contractBonusStars: c.contractBonusStars ?? 0,
       crisisGrantUsed: Boolean(c.crisisGrantUsed),
+      hourlyHistory: Array.isArray(c.hourlyHistory)
+        ? c.hourlyHistory.map((h) => ({ ...h }))
+        : [],
+      lastRecordedSimHour: typeof c.lastRecordedSimHour === 'number' ? c.lastRecordedSimHour : undefined,
     };
   }
 
@@ -830,5 +873,6 @@ export function loadSerializedWorld(
 
   assignDemandCellsToStops(state);
   router.invalidate();
+  finance.syncHourlyBaselines(state);
   return state;
 }

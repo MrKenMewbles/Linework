@@ -224,7 +224,7 @@ export function handleRepayLoan(
 
 /**
  * Checks whether the one-time municipal crisis bailout (€2,500) is unlocked:
- * enabled on this difficulty, cash < €1,000, negative operating surplus, and no further loans can be taken.
+ * enabled on this difficulty, cash below ECONOMY_CONFIG.crisisGrantMaxCashCents, negative operating surplus, and no further loans can be taken.
  */
 export function isCrisisGrantAvailable(
   company: CompanyState,
@@ -257,9 +257,10 @@ export function handleClaimCrisisGrant(
     return { ok: false, reason: 'Антикризисный грант уже был получен ранее' };
   }
   if (!isCrisisGrantAvailable(company, ctx.state.city.difficulty)) {
+    const thresholdEur = Math.round(ECONOMY_CONFIG.crisisGrantMaxCashCents / 100).toLocaleString('ru-RU');
     return {
       ok: false,
-      reason: 'Грант доступен только при дефиците (< €1 000), убытке и исчерпанных кредитах',
+      reason: `Грант доступен только при дефиците (< €${thresholdEur}), убытке и исчерпанных кредитах`,
     };
   }
   company.crisisGrantUsed = true;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CoreEngine,
+  DEFAULT_FARE_CENTS,
   ECONOMY_CONFIG,
   HttpMvtTileProvider,
   parseTileKey,
@@ -12,6 +13,7 @@ import {
   type LineDetailedAnalytics,
   type LoanTierId,
   type MapSearchResult,
+  type ModeSplitDetailedAnalytics,
   type OverlayMapMode,
   type SerializedSaveData,
   type SimSpeed,
@@ -101,6 +103,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [openLinesPanelSeq, setOpenLinesPanelSeq] = useState(0);
   const [lineAnalytics, setLineAnalytics] = useState<LineDetailedAnalytics | null>(null);
   const [stopAnalytics, setStopAnalytics] = useState<StopDetailedAnalytics | null>(null);
+  const [financeModalOpen, setFinanceModalOpen] = useState(false);
+  const [modeSplitTargetLineId, setModeSplitTargetLineId] = useState<string | null | undefined>(
+    undefined
+  );
+  const [modeSplitAnalytics, setModeSplitAnalytics] = useState<ModeSplitDetailedAnalytics | null>(
+    null
+  );
+  const [globalFareDraft, setGlobalFareDraft] = useState<number>(DEFAULT_FARE_CENTS);
+  const [vehicleShopOpen, setVehicleShopOpen] = useState(false);
   const [initialRoomCode] = useState<string>(() => readRoomCodeFromUrl());
   const [multiplayer, setMultiplayer] = useState<MultiplayerSessionInfo | null>(null);
   const [hasSavedGame, setHasSavedGame] = useState(() => {
@@ -123,6 +134,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const lineStatsLineRef = useRef<string | null>(null);
   const stopStatsStopRef = useRef<string | null>(null);
   const lineLoadLineRef = useRef<string | null>(null);
+  const modeSplitTargetRef = useRef<string | null | undefined>(undefined);
+  const fareDraftDirtyRef = useRef<boolean>(false);
   const lastAnalyticsRefreshMsRef = useRef<number>(0);
   const overlayModeRef = useRef<OverlayMapMode>('none');
   const desireArcsVisibleRef = useRef<boolean>(true);
@@ -380,6 +393,51 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     }
   }, []);
 
+  const openFinanceModal = useCallback(() => {
+    setFinanceModalOpen(true);
+  }, []);
+
+  const closeFinanceModal = useCallback(() => {
+    setFinanceModalOpen(false);
+  }, []);
+
+  const openModeSplit = useCallback((lineId: string | null = null) => {
+    modeSplitTargetRef.current = lineId;
+    setModeSplitTargetLineId(lineId);
+    const data = transportRef.current?.getModeSplitAnalytics(lineId) ?? null;
+    setModeSplitAnalytics(data);
+  }, []);
+
+  const selectModeSplitLine = useCallback((lineId: string | null) => {
+    modeSplitTargetRef.current = lineId;
+    setModeSplitTargetLineId(lineId);
+    const data = transportRef.current?.getModeSplitAnalytics(lineId) ?? null;
+    setModeSplitAnalytics(data);
+  }, []);
+
+  const closeModeSplit = useCallback(() => {
+    modeSplitTargetRef.current = undefined;
+    setModeSplitTargetLineId(undefined);
+    setModeSplitAnalytics(null);
+  }, []);
+
+  const updateGlobalFareDraft = useCallback((fareCents: number) => {
+    fareDraftDirtyRef.current = true;
+    setGlobalFareDraft(fareCents);
+  }, []);
+
+  const openVehicleShop = useCallback(
+    (lineId?: string) => {
+      if (lineId) selectLine(lineId);
+      setVehicleShopOpen(true);
+    },
+    [selectLine]
+  );
+
+  const closeVehicleShop = useCallback(() => {
+    setVehicleShopOpen(false);
+  }, []);
+
   const teardownSession = useCallback(() => {
     sessionUnsubRef.current?.();
     sessionUnsubRef.current = null;
@@ -408,11 +466,18 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     lineStatsLineRef.current = null;
     stopStatsStopRef.current = null;
     lineLoadLineRef.current = null;
+    modeSplitTargetRef.current = undefined;
+    fareDraftDirtyRef.current = false;
     setLineStatsModalLineId(null);
     setStopStatsModalStopId(null);
     setLineLoadMapLineId(null);
     setLineAnalytics(null);
     setStopAnalytics(null);
+    setFinanceModalOpen(false);
+    setModeSplitTargetLineId(undefined);
+    setModeSplitAnalytics(null);
+    setGlobalFareDraft(DEFAULT_FARE_CENTS);
+    setVehicleShopOpen(false);
     lineEditor.resetLineEditor();
     blueprint.resetPlan();
   }, [blueprint.resetPlan, lineEditor.resetLineEditor]);
@@ -537,6 +602,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
     const unsubSnap = transport.subscribeSnapshot((snap) => {
       setSnapshot(snap);
+      if (!fareDraftDirtyRef.current) {
+        const ownFirst = snap.lines.find((l) => l.companyId === snap.companyId);
+        setGlobalFareDraft(ownFirst ? ownFirst.fareCents : DEFAULT_FARE_CENTS);
+      }
       const ws = transport.getWorldState();
 
       let analytics;
@@ -567,8 +636,12 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
 
       const statsLineId = lineStatsLineRef.current;
       const loadLineId = lineLoadLineRef.current;
+      const modeSplitTarget = modeSplitTargetRef.current;
       if (
-        (statsLineId || loadLineId || stopStatsStopRef.current) &&
+        (statsLineId ||
+          loadLineId ||
+          stopStatsStopRef.current ||
+          modeSplitTarget !== undefined) &&
         now - lastAnalyticsRefreshMsRef.current > 1200
       ) {
         lastAnalyticsRefreshMsRef.current = now;
@@ -603,6 +676,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
             stopStatsStopRef.current = null;
             setStopStatsModalStopId(null);
           }
+        }
+        if (modeSplitTarget !== undefined) {
+          let ms = transport.getModeSplitAnalytics(modeSplitTarget);
+          if (!ms && modeSplitTarget !== null) {
+            modeSplitTargetRef.current = null;
+            setModeSplitTargetLineId(null);
+            ms = transport.getModeSplitAnalytics(null);
+          }
+          setModeSplitAnalytics(ms);
         }
       }
 
@@ -1114,6 +1196,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setAllFares: (fareCents: number) => {
       void sendCommand({ type: 'SET_ALL_FARES', fareCents }).then((res) => {
         if (res.ok) {
+          fareDraftDirtyRef.current = false;
+          setGlobalFareDraft(fareCents);
           pushToast(
             `Единый тариф €${(fareCents / 100).toFixed(2)}/км применён ко всем линиям`,
             'success'
@@ -1235,6 +1319,14 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     setLineStops: lineEditor.setLineStops,
     toggleLineVisibility,
     setLinesVisibility,
+    setGlobalFareDraft: updateGlobalFareDraft,
+    openFinanceModal,
+    closeFinanceModal,
+    openModeSplit,
+    selectModeSplitLine,
+    closeModeSplit,
+    openVehicleShop,
+    closeVehicleShop,
   };
 
   return {
@@ -1266,6 +1358,11 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     openLinesPanelSeq,
     lineAnalytics,
     stopAnalytics,
+    financeModalOpen,
+    modeSplitTargetLineId,
+    modeSplitAnalytics,
+    globalFareDraft,
+    vehicleShopOpen,
     debugGraphVisible,
     toggleDebugGraph,
     debugProbe,

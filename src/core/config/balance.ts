@@ -60,8 +60,8 @@ const BE_LOAD_24H = 0.20;
 const BE_VEHICLE_OPEX_SHARE = 0.92; // 92% of 20% BE load -> vehicle OPEX (18.4% load)
 const BE_STOPS_OPEX_SHARE = 0.08; // 8% (~2% per stop × 4 stops) -> stop upkeep (1.6% load)
 const GOOD_LOAD_24H = 0.40;
-const ACTIONS_PER_REAL_MIN_REF_BUS = 0.06;
-const VEHICLE_COST_ACTIONS = 5.0;
+const ACTIONS_PER_REAL_MIN_REF_BUS = 0.09;
+const VEHICLE_COST_ACTIONS = 4.0;
 
 const REF_BUS_CAPACITY = 55;
 const REF_BUS_MAX_SPEED_KMH = 50;

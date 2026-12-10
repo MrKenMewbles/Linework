@@ -156,6 +156,10 @@ export class LocalGameTransport implements IGameTransport {
     return this.engine.getLineEditDemandOverlay(lineId);
   }
 
+  getModeSplitAnalytics(lineId: string | null, companyId = this.companyId) {
+    return this.engine.getModeSplitAnalytics(lineId, companyId);
+  }
+
   subscribeSnapshot(listener: SnapshotListener): () => void {
     this.snapshotListeners.add(listener);
     listener(this.getSnapshot());

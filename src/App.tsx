@@ -7,6 +7,8 @@ import { ArchitectureModal } from './ui/components/ArchitectureModal';
 import { TutorialModal } from './ui/components/TutorialModal';
 import { LineAnalyticsModal } from './ui/components/LineAnalyticsModal';
 import { StopAnalyticsModal } from './ui/components/StopAnalyticsModal';
+import { FinanceModal } from './ui/components/FinanceModal';
+import { ModeSplitModal } from './ui/components/ModeSplitModal';
 import { SettingsModal } from './ui/components/SettingsModal';
 import { DevToolsProfiler } from './ui/components/DevToolsProfiler';
 
@@ -47,6 +49,11 @@ export default function App() {
     openLinesPanelSeq,
     lineAnalytics,
     stopAnalytics,
+    financeModalOpen,
+    modeSplitTargetLineId,
+    modeSplitAnalytics,
+    globalFareDraft,
+    vehicleShopOpen,
     debugGraphVisible,
     toggleDebugGraph,
     debugProbe,
@@ -150,6 +157,8 @@ export default function App() {
           muted={muted}
           toggleMute={toggleMute}
           toasts={toasts}
+          globalFareDraft={globalFareDraft}
+          vehicleShopOpen={vehicleShopOpen}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenArchitecture={() => setArchOpen(true)}
           onOpenTutorial={() => setTutorialOpen(true)}
@@ -193,6 +202,10 @@ export default function App() {
         onClose={() => actions.openLineStats(null)}
         onToggleLoadMap={(lineId) => actions.setLineLoadMap(lineId)}
         onBuildBusLane={(lineId) => actions.buildBusLane(lineId)}
+        onOpenModeSplit={(lineId) => {
+          actions.openLineStats(null);
+          actions.openModeSplit(lineId);
+        }}
         onSelectStop={(stopId) => {
           selectStop(stopId);
           actions.openStopStats(stopId);
@@ -282,6 +295,38 @@ export default function App() {
           }
         }}
       />
+
+      {snapshot && (
+        <FinanceModal
+          open={financeModalOpen}
+          onClose={actions.closeFinanceModal}
+          snapshot={snapshot}
+          globalFareDraft={globalFareDraft}
+          setGlobalFareDraft={actions.setGlobalFareDraft}
+          onSetAllFares={actions.setAllFares}
+          onTakeLoan={actions.takeLoan}
+          onRepayLoan={actions.repayLoan}
+          onClaimCrisisGrant={actions.claimCrisisGrant}
+          onOpenLineStats={(lineId) => actions.openLineStats(lineId)}
+          onOpenModeSplit={(lineId) => {
+            actions.closeFinanceModal();
+            actions.openModeSplit(lineId);
+          }}
+        />
+      )}
+
+      {snapshot && (
+        <ModeSplitModal
+          open={modeSplitTargetLineId !== undefined}
+          onClose={actions.closeModeSplit}
+          analytics={modeSplitAnalytics}
+          myLines={snapshot.lines.filter((l) => l.companyId === snapshot.companyId)}
+          selectedTargetLineId={modeSplitTargetLineId ?? null}
+          onSelectTargetLineId={actions.selectModeSplitLine}
+          onOpenLineEditor={(lineId) => actions.openLineEditor(lineId)}
+          onOpenShopForLine={(lineId) => actions.openVehicleShop(lineId)}
+        />
+      )}
 
       <SettingsModal
         open={settingsOpen}

@@ -22,6 +22,7 @@ import {
   type LineDetailedAnalytics,
 } from '../../core';
 import { InfoTip, ModeGlyph } from './InfoTip';
+import { SmoothProfitAreaChart } from './charts/FinanceSvgCharts';
 import { fmtDist, fmtEuro, fmtEuroExact, POI_KIND_LABELS } from '../utils/format';
 
 interface LineAnalyticsModalProps {
@@ -33,6 +34,7 @@ interface LineAnalyticsModalProps {
   onClose: () => void;
   onToggleLoadMap: (lineId: string) => void;
   onBuildBusLane?: (lineId: string) => void;
+  onOpenModeSplit?: (lineId: string) => void;
   onSelectStop: (stopId: string) => void;
   onFocusLine?: (lineId: string) => void;
   onFocusStop?: (stopId: string) => void;
@@ -61,6 +63,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
   onClose,
   onToggleLoadMap,
   onBuildBusLane,
+  onOpenModeSplit,
   onSelectStop,
   onFocusLine,
   onFocusStop,
@@ -75,6 +78,14 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
     analytics.trafficBottleneckLegIndex !== null
       ? analytics.legs[analytics.trafficBottleneckLegIndex]
       : null;
+  const hourlyProfitPoints = (analytics.hourlyHistory ?? []).map((pt) => ({
+    label: `${String(pt.hourOfDay).padStart(2, '0')}:00`,
+    subLabel: `День ${pt.day} · ${String(pt.hourOfDay).padStart(2, '0')}:00`,
+    netCents: pt.netCents,
+    revenueCents: pt.revenueCents,
+    costCents: pt.costCents,
+    pax: pt.boardings,
+  }));
 
   return (
     <div
@@ -118,6 +129,17 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 shrink-0">
+            {onOpenModeSplit && (
+              <button
+                type="button"
+                onClick={() => onOpenModeSplit(analytics.lineId)}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                title="Почему пассажиры выбирают эту линию или личные авто"
+              >
+                <Compass className="w-3.5 h-3.5 text-emerald-300" />
+                <span>Выбор пассажиров</span>
+              </button>
+            )}
             {onFocusLine && (
               <button
                 type="button"
@@ -337,6 +359,25 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
             </div>
           )}
 
+          {/* TF3 Line Profit Curve (48h) */}
+          <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3 sm:p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                <BarChart3 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Динамика прибыли линии (48ч)</span>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                Доход {fmtEuroExact(analytics.todayRevenueCents)} · Расход{' '}
+                {fmtEuroExact(analytics.todayCostCents)}
+              </div>
+            </div>
+            <SmoothProfitAreaChart
+              points={hourlyProfitPoints}
+              height={165}
+              emptyMessage="График прибыли линии появится после завершения первого игрового часа."
+            />
+          </div>
+
           {/* Main content: 1 column in portrait phone, 2 columns (3/5 + 2/5) in landscape phone & desktop */}
           <div className="grid grid-cols-1 landscape:grid-cols-5 lg:grid-cols-5 gap-3.5 sm:gap-4">
             {/* Left 3 columns: Route legs & stops */}
@@ -496,10 +537,6 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                                 </span>
                               )}
                             </div>
-                            {/* Shown inline under stop name in landscape / tablet / PC */}
-                            <div className="hidden landscape:block md:block text-[10px] text-slate-400 font-mono tabular-nums truncate mt-0.5">
-                              ~{st.estimatedResidents} жит. · ~{st.estimatedJobs} раб. · {st.poiCount} POI
-                            </div>
                           </div>
                         </div>
 
@@ -527,12 +564,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                       </div>
 
                       {/* Bottom row in portrait / Right block in landscape & desktop */}
-                      <div className="flex items-center justify-between landscape:justify-end md:justify-end gap-2 pl-7 landscape:pl-0 md:pl-0 font-mono tabular-nums text-[11px] shrink-0">
-                        {/* Demographics shown on Row 2 left in portrait mode */}
-                        <span className="landscape:hidden md:hidden text-[10px] text-slate-400 truncate">
-                          ~{st.estimatedResidents} жит. · ~{st.estimatedJobs} раб. · {st.poiCount} POI
-                        </span>
-
+                      <div className="flex items-center justify-end gap-2 pl-7 landscape:pl-0 md:pl-0 font-mono tabular-nums text-[11px] shrink-0">
                         <div className="flex items-center gap-2.5 shrink-0">
                           <span
                             className="text-slate-400"
@@ -640,12 +672,6 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                       +{analytics.transferAccessPct}%
                     </div>
                   </div>
-                </div>
-
-                <div className="pt-1 border-t border-slate-800/80 text-[11px] font-mono tabular-nums text-slate-300">
-                  В зоне линии: ~{analytics.totalCatchmentResidents.toLocaleString('ru-RU')} жит. · ~
-                  {analytics.totalCatchmentJobs.toLocaleString('ru-RU')} раб. ·{' '}
-                  {analytics.totalCatchmentPois} POI
                 </div>
 
                 <div className="text-xs">

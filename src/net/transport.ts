@@ -6,6 +6,7 @@ import type {
   LineDetailedAnalytics,
   LineEditDemandOverlay,
   LiveBusPose,
+  ModeSplitDetailedAnalytics,
   NormalizedTileData,
   SerializedSaveData,
   StopDesireTarget,
@@ -40,6 +41,7 @@ export interface IGameTransport {
   getLineAnalytics(lineId: string): LineDetailedAnalytics | null;
   getStopAnalytics(stopId: string): StopDetailedAnalytics | null;
   getLineEditDemandOverlay(lineId: string): LineEditDemandOverlay | null;
+  getModeSplitAnalytics(lineId: string | null, companyId?: string): ModeSplitDetailedAnalytics;
   subscribeSnapshot(listener: SnapshotListener): () => void;
   subscribeVisualEvents(listener: VisualEventListener): () => void;
   subscribeTileAdded(listener: TileAddedListener): () => void;

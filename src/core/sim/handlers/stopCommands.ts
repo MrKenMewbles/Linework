@@ -120,7 +120,7 @@ export function handleBuildStop(
   }
 
   // Allow opposite-side paired stop across a two-way street (different curb, opposite heading);
-  // reject same-side overlaps (<18m) or curb collisions (<5.5m)
+  // reject same-side overlaps (<18m) or curb collisions (<4.0m)
   let pairedTargetStop: StopState | undefined;
   for (const s of Object.values(state.stops)) {
     const curbDist = Math.hypot(s.curbX - curbX, s.curbY - curbY);
@@ -129,7 +129,7 @@ export function handleBuildStop(
     if (
       oppositeHeading &&
       s.stopKind === stopKind &&
-      curbDist >= 5.5 &&
+      curbDist >= 4.0 &&
       centerDist < 18 &&
       !s.pairedStopId
     ) {

@@ -313,9 +313,9 @@ export const LineEditorPanel: React.FC<LineEditorPanelProps> = ({
                         {st?.name ?? stopId}
                       </span>
                     </div>
-                    {st && (
+                    {st && st.waitingCount > 0 && (
                       <div className="text-[10px] text-slate-400 font-mono tabular-nums truncate">
-                        ~{st.estimatedResidents} жит. · {st.poiCount} POI · оч. {st.waitingCount}
+                        Очередь: {st.waitingCount}
                       </div>
                     )}
                   </button>
