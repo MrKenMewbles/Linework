@@ -5,6 +5,7 @@ import { TitleScreen } from './ui/components/TitleScreen';
 import { GameHUD } from './ui/components/GameHUD';
 import { ArchitectureModal } from './ui/components/ArchitectureModal';
 import { TutorialModal } from './ui/components/TutorialModal';
+import { GuidebookModal } from './ui/components/GuidebookModal';
 import { LineAnalyticsModal } from './ui/components/LineAnalyticsModal';
 import { StopAnalyticsModal } from './ui/components/StopAnalyticsModal';
 import { FinanceModal } from './ui/components/FinanceModal';
@@ -18,6 +19,7 @@ export default function App() {
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const [archOpen, setArchOpen] = useState(false);
   const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [guidebookOpen, setGuidebookOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const {
@@ -162,6 +164,7 @@ export default function App() {
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenArchitecture={() => setArchOpen(true)}
           onOpenTutorial={() => setTutorialOpen(true)}
+          onOpenGuidebook={() => setGuidebookOpen(true)}
           actions={actions}
         />
       )}
@@ -336,6 +339,7 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
       />
       <TutorialModal open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
+      <GuidebookModal open={guidebookOpen} onClose={() => setGuidebookOpen(false)} />
       <ArchitectureModal open={archOpen} onClose={() => setArchOpen(false)} />
     </div>
   );

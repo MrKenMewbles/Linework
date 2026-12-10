@@ -188,7 +188,7 @@ export interface DemandCellAnalytics {
   /** 0..1: high where many riders want destinations not yet covered by lines/capacity */
   potentialScore: number;
   coverageStatus: 'served' | 'unserved_stop' | 'uncovered';
-  /** 0..100: % of city demand reachable from this zone via the current transit network */
+  /** 0..100: tile-invariant network reach potential (Michaelis-Menten curve used by the demand simulation) */
   accessibilityPct: number;
 }
 
@@ -352,17 +352,23 @@ export interface LineDetailedAnalytics {
   busLaneCostCents: number;
   busLaneUpgradeMeters: number;
   hasBusLaneCoveragePct: number;
-  /** % of city demand within 280m walking distance of this line's stops */
+  /** 0..100: tile-invariant network reach potential from direct 280m walking catchment */
   directAccessPct: number;
-  /** Additional % of city demand reachable via 1+ transfers on other lines */
+  /** 0..100: additional network reach potential unlocked via 1+ transfers on other lines */
   transferAccessPct: number;
-  /** Total city demand reachable from this line (direct + transfer) */
+  /** 0..100: total tile-invariant network reach potential (direct + transfer) */
   totalAccessPct: number;
+  /** How many times transfers expand this line's reachable demand weight (e.g. 2.4x) */
+  networkReachMultiplier: number;
   transferLineCodes: string[];
   topNearbyPois: Array<{ name: string; kind: string; distMeters: number }>;
   totalCatchmentResidents: number;
   totalCatchmentJobs: number;
   totalCatchmentPois: number;
+  /** Additional residents reachable via transfers (outside direct 280m catchment) */
+  transferCatchmentResidents: number;
+  /** Additional jobs reachable via transfers (outside direct 280m catchment) */
+  transferCatchmentJobs: number;
   hourlyHistory?: LineHourlyPoint[];
 }
 

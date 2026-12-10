@@ -539,6 +539,7 @@ export function computeOverlayAnalytics(
   const cells = state.demandCells;
   if (cells.length === 0) return [];
 
+  const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
   const stops = Object.values(state.stops);
 
   // 1. Compute effective hourly seat capacity per line & per stop (accounts for vehicle capacity + frequency)
@@ -592,11 +593,7 @@ export function computeOverlayAnalytics(
     reachableFromStop.set(a, set);
   }
 
-  // 3. Pick top 48 city destination cells to evaluate unmet desire & accessibility cleanly in <2ms
-  const totalCityWeight = Math.max(
-    1,
-    cells.reduce((acc, c) => acc + c.totalWeight, 0)
-  );
+  // 3. Pick top 48 city destination cells to evaluate unmet desire & network reach cleanly in <2ms
   const topDests = [...cells]
     .sort((a, b) => b.totalWeight - a.totalWeight)
     .slice(0, 48);
@@ -659,7 +656,7 @@ export function computeOverlayAnalytics(
       }
     }
 
-    // Accessibility %: share of total city demand located near stops reachable from here
+    // Network reach potential (0..100): tile-invariant Michaelis-Menten curve matching the live passenger simulation
     let reachableDemandWeight = 0;
     if (reachableStops.size > 0) {
       for (const targetSid of reachableStops) {
@@ -668,7 +665,7 @@ export function computeOverlayAnalytics(
     }
     const accessibilityPct = Math.min(
       100,
-      Math.round((reachableDemandWeight / totalCityWeight) * 100)
+      Math.round(computeNetworkReachFactor(reachableDemandWeight, virtualMetroAttraction) * 100)
     );
 
     // Uncovered destination ratio weighted by gravity toward top city attractors

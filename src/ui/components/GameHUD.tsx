@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Award,
+  BookOpen,
   Building2,
   Bus,
   Car,
@@ -106,6 +107,7 @@ interface GameHUDProps {
   onOpenSettings: () => void;
   onOpenArchitecture: () => void;
   onOpenTutorial: () => void;
+  onOpenGuidebook: () => void;
   actions: {
     setSpeed: (s: SimSpeed) => void;
     startBlueprintPlan: (mode?: TransitMode) => void;
@@ -194,8 +196,8 @@ const OVERLAY_META: Record<
     ],
   },
   accessibility: {
-    label: 'Доступность города',
-    tip: 'До какой доли городских точек притяжения можно доехать из каждого района (включая пересадки).',
+    label: 'Охват сети',
+    tip: 'Сетевой потенциал (0–100%) каждого района с учётом пересадок — напрямую влияет на генерацию пассажиров и не падает при открытии новых тайлов.',
     legend: [
       { color: 'bg-emerald-500', text: '70–100%' },
       { color: 'bg-sky-400', text: '42–69%' },
@@ -240,6 +242,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onOpenSettings,
   onOpenArchitecture,
   onOpenTutorial,
+  onOpenGuidebook,
   actions,
 }) => {
   const [openPanel, setOpenPanel] = useState<SidePanelId | null>(null);
@@ -628,8 +631,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
 
               <button
+                onClick={onOpenGuidebook}
+                title="Гайдбук симуляции и механик"
+                aria-label="Гайдбук"
+                className="hidden md:flex w-10 h-10 items-center justify-center rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-slate-300 hover:text-sky-300 hover:border-slate-500 shadow-lg cursor-pointer"
+              >
+                <BookOpen className="w-4 h-4" />
+              </button>
+
+              <button
                 onClick={onOpenTutorial}
-                title="Обучение и справка"
+                title="Быстрое обучение"
                 aria-label="Обучение"
                 className="hidden md:flex w-10 h-10 items-center justify-center rounded-xl bg-[#0D1628]/95 border border-slate-700/75 text-slate-300 hover:text-sky-300 hover:border-slate-500 shadow-lg cursor-pointer"
               >
@@ -677,6 +689,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       <span className="text-[10px] font-mono text-slate-500 border border-slate-700/80 rounded px-1">
                         /
                       </span>
+                    </button>
+
+                    <button
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onOpenGuidebook();
+                      }}
+                      className="w-full flex items-center gap-2 px-3.5 py-2 text-left text-slate-200 hover:bg-slate-800/80 cursor-pointer"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 text-sky-400" />
+                      Гайдбук симуляции
                     </button>
 
                     <button
@@ -1512,8 +1535,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       },
                       {
                         id: 'accessibility',
-                        label: 'Доступность города',
-                        desc: 'Охват точек притяжения с пересадками',
+                        label: 'Охват сети',
+                        desc: 'Сетевой потенциал районов с пересадками',
                       },
                     ] as const
                   ).map((layer) => (

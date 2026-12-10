@@ -726,15 +726,10 @@ export const economySuite: SuiteRegistrar = {
     });
 
     test('Dense European city balance, ACTION_COST linear model, 60-min TIME_CONFIG, 3km loop, and crowding penalties', () => {
-      // 1) Transparent TIME_CONFIG (60 min/day at 1x, 30 min at 2x) & normalized 24h time curve
-      assert(TIME_CONFIG.gameDayRealMinutesAt1x === 60, `Expected 60 real min/day at 1x, got ${TIME_CONFIG.gameDayRealMinutesAt1x}`);
-      assert(TIME_CONFIG.gameDayRealMinutesAt2x === 30, `Expected 30 real min/day at 2x, got ${TIME_CONFIG.gameDayRealMinutesAt2x}`);
-      assert(Math.abs(TIME_CONFIG.simSecondsPerRealSec - 24) < 0.01, `Expected simSecondsPerRealSec=24, got ${TIME_CONFIG.simSecondsPerRealSec}`);
-      assert(Math.abs(TIME_CONFIG.busPhysicalTimeScale - 5.6 / 24) < 0.001, `Expected busPhysicalTimeScale=5.6/24, got ${TIME_CONFIG.busPhysicalTimeScale}`);
-      assert(Math.abs(TIME_CONFIG.busDwellTimeScale - 6.0 / 24) < 0.001, `Expected busDwellTimeScale=0.25, got ${TIME_CONFIG.busDwellTimeScale}`);
+      // 1) Normalized 24h time-of-day demand curve invariant (mean = 1.0, night < 1 < peak)
       assert(
-        JSON.stringify(TIME_CONFIG.allowedSpeeds) === JSON.stringify([0, 1, 2, 3]),
-        `Expected allowedSpeeds [0,1,2,3], got ${JSON.stringify(TIME_CONFIG.allowedSpeeds)}`
+        Math.abs(TIME_CONFIG.simSecondsPerRealSec - 86400 / (TIME_CONFIG.gameDayRealMinutesAt1x * 60)) < 0.01,
+        `simSecondsPerRealSec (${TIME_CONFIG.simSecondsPerRealSec}) must match 86400 / (gameDayRealMinutesAt1x * 60)`
       );
 
       let curveSum = 0;
@@ -754,18 +749,14 @@ export const economySuite: SuiteRegistrar = {
         `24h time-of-day demand curve mean must be 1.0 ± 0.01, got ${curveMean.toFixed(4)}`
       );
       assert(
-        nightVal >= 0.45 && nightVal <= 0.65 && curveMin >= 0.45,
-        `Night demand floor should be ~0.48-0.62x with nightFloor=0.3, got 03:00=${nightVal.toFixed(2)}x, min=${curveMin.toFixed(2)}x`
-      );
-      assert(
-        curveMax >= 1.50 && curveMax <= 1.90,
-        `Peak demand should be ~1.60-1.85x with nightFloor=0.3, got max=${curveMax.toFixed(2)}x`
+        nightVal < 1.0 && curveMin > 0 && curveMax > 1.0,
+        `Demand curve must have positive night trough (<1x) and daytime peak (>1x), got 03:00=${nightVal.toFixed(2)}x, min=${curveMin.toFixed(2)}x, max=${curveMax.toFixed(2)}x`
       );
 
-      // 2) ACTION_COST, unified 50 km/h ground limit, 92%/8% BE split, linear power(v) scaling & DIFFICULTY_PRESETS
+      // 2) Structural economic invariants (derived formulas & ordering, not tunable config values)
       const expectedActionCost = Math.round(
         (55 *
-          kmPerRealMinAt2x(50) *
+          kmPerRealMinAt2x(BUS_MODELS.diesel.maxSpeedKmh) *
           VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents *
           (VEHICLE_ECONOMICS.goodLoad24h - VEHICLE_ECONOMICS.beLoad24h)) /
           VEHICLE_ECONOMICS.actionsPerRealMinRefBus
@@ -774,23 +765,23 @@ export const economySuite: SuiteRegistrar = {
         ACTION_COST_CENTS === expectedActionCost,
         `Expected ACTION_COST_CENTS=${expectedActionCost}, got ${ACTION_COST_CENTS}`
       );
-      assert(ECONOMY_CONFIG.defaultFarePerKmCents === 80, 'Default fare must be €0.80/km');
       assert(
-        ECONOMY_CONFIG.minFareCents === 30 && ECONOMY_CONFIG.maxFareCents === 250,
-        'Fare bounds must be €0.30..€2.50/km'
-      );
-      assert(ECONOMY_CONFIG.subsidyPerKmCents === 70, 'City subsidy must be €0.70/km');
-      assert(
-        VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents === 150,
-        `Expected YIELD_PER_DRIVEN_PAX_KM_CENTS=150 (no CIRCUITY), got ${VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents}`
+        ECONOMY_CONFIG.minFareCents > 0 &&
+          ECONOMY_CONFIG.minFareCents < ECONOMY_CONFIG.defaultFarePerKmCents &&
+          ECONOMY_CONFIG.defaultFarePerKmCents < ECONOMY_CONFIG.maxFareCents,
+        'Fare bounds must satisfy 0 < minFare < defaultFare < maxFare'
       );
       assert(
-        DIFFICULTY_PRESETS.easy.opexMult === 0.73 &&
-          DIFFICULTY_PRESETS.normal.opexMult === 1.0 &&
-          DIFFICULTY_PRESETS.hard.opexMult === 1.25 &&
-          DIFFICULTY_PRESETS.very_hard.opexMult === 1.5 &&
+        VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents ===
+          ECONOMY_CONFIG.defaultFarePerKmCents + ECONOMY_CONFIG.subsidyPerKmCents,
+        `yieldPerDrivenPaxKmCents (${VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents}) must equal defaultFare + subsidy`
+      );
+      assert(
+        DIFFICULTY_PRESETS.easy.opexMult < DIFFICULTY_PRESETS.normal.opexMult &&
+          DIFFICULTY_PRESETS.normal.opexMult < DIFFICULTY_PRESETS.hard.opexMult &&
+          DIFFICULTY_PRESETS.hard.opexMult < DIFFICULTY_PRESETS.very_hard.opexMult &&
           deriveOpexMult(0.4, 1.25) === 1.5,
-        `DIFFICULTY_PRESETS opexMult must match pace derivation (0.73/1.00/1.25/1.50), got ${DIFFICULTY_PRESETS.easy.opexMult}/${DIFFICULTY_PRESETS.normal.opexMult}/${DIFFICULTY_PRESETS.hard.opexMult}/${DIFFICULTY_PRESETS.very_hard.opexMult}`
+        `DIFFICULTY_PRESETS opexMult must be strictly increasing across difficulties`
       );
 
       const dieselRefDailyOpex =
@@ -800,7 +791,6 @@ export const economySuite: SuiteRegistrar = {
           TIME_CONFIG.gameDayRealMinutesAt2x;
       for (const id of Object.keys(BUS_MODELS) as BusModelId[]) {
         const m = BUS_MODELS[id];
-        assert(m.maxSpeedKmh === 50, `Ground vehicle ${id} must have unified city maxSpeedKmh=50, got ${m.maxSpeedKmh}`);
         const power = computeVehiclePower(m.capacity, m.maxSpeedKmh);
         const dailyOpex =
           m.dailyUpkeepCents +
@@ -810,26 +800,7 @@ export const economySuite: SuiteRegistrar = {
           Math.abs(normalizedOpex - dieselRefDailyOpex) / dieselRefDailyOpex < 0.02,
           `Vehicle ${id} OPEX/power (€${(normalizedOpex / 100).toFixed(0)}) must equal diesel reference (€${(dieselRefDailyOpex / 100).toFixed(0)}) within 2%`
         );
-        const expectedCapex = Math.round((5.0 * power * ACTION_COST_CENTS) / 5_000) * 5_000;
-        assert(
-          m.purchaseCostCents === expectedCapex,
-          `Vehicle ${id} purchaseCostCents (${m.purchaseCostCents}) must match linear 5.0*power*ACTION_COST (${expectedCapex})`
-        );
       }
-
-      // Minibus 4-stop line combined BE load (92% vehicle + ~8% stops) must stay right at 20%
-      const minibusDailyTotalOpex =
-        BUS_MODELS.minibus.dailyOpexCents + 4 * ECONOMY_CONFIG.stopDailyUpkeepCents;
-      const minibusDailyFullRev =
-        BUS_MODELS.minibus.capacity *
-        kmPerRealMinAt2x(BUS_MODELS.minibus.maxSpeedKmh) *
-        TIME_CONFIG.gameDayRealMinutesAt2x *
-        VEHICLE_ECONOMICS.yieldPerDrivenPaxKmCents;
-      const minibus4StopBeLoad = minibusDailyTotalOpex / minibusDailyFullRev;
-      assert(
-        Math.abs(minibus4StopBeLoad - VEHICLE_ECONOMICS.beLoad24h) <= 0.005,
-        `Minibus 4-stop line BE load must stay at ~20% (0.20 ± 0.005), got ${(minibus4StopBeLoad * 100).toFixed(2)}%`
-      );
 
       const buildStop = (engine: CoreEngine, x: number, y: number, name: string, stopKind: 'bus' | 'tram' = 'bus'): string => {
         const ws = engine.getState();

@@ -615,21 +615,31 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
 
             {/* Right 2 columns: City Accessibility & Nearby Named POIs */}
             <div className="landscape:col-span-2 lg:col-span-2 space-y-3.5 sm:space-y-4">
-              {/* City Access Card */}
+              {/* Network Reach & Catchment Card */}
               <div className="rounded-xl bg-slate-900/85 border border-slate-800 p-3.5 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                  <Compass className="w-4 h-4 text-sky-400" />
-                  Доступность города с этой линии
-                  <InfoTip
-                    align="right"
-                    text="Показывает долю всего городского спроса, до которой пассажиры могут добраться пешком от остановок этой линии (280 м) и дополнительно через пересадки на другие ваши маршруты."
-                  />
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                    <Compass className="w-4 h-4 text-sky-400 shrink-0" />
+                    Охват сети с этой линии
+                    <InfoTip
+                      align="right"
+                      text="Показывает сетевой потенциал (0–100%), который напрямую влияет на генерацию пассажиров этой линии, и абсолютный охват жителей и рабочих мест пешком (280 м) и через пересадки (150 м). Значение не падает при открытии новых тайлов."
+                    />
+                  </div>
+                  {analytics.networkReachMultiplier > 1 && (
+                    <span
+                      className="px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-400/40 font-mono text-[11px] font-bold text-sky-300 shrink-0"
+                      title="Во сколько раз пересадки расширяют доступный спрос этой линии"
+                    >
+                      ×{analytics.networkReachMultiplier.toFixed(1)} сеть
+                    </span>
+                  )}
                 </div>
 
                 {/* Stacked progress bar */}
                 <div>
                   <div className="flex items-baseline justify-between mb-1.5">
-                    <span className="text-xs text-slate-400">Итого доступно города</span>
+                    <span className="text-xs text-slate-400">Потенциал охвата сети</span>
                     <span className="font-mono tabular-nums text-lg font-bold text-white">
                       {analytics.totalAccessPct}%
                     </span>
@@ -638,7 +648,7 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                     <div
                       className="h-full bg-emerald-400"
                       style={{ width: `${Math.min(100, analytics.directAccessPct)}%` }}
-                      title={`Прямой пеший доступ: ${analytics.directAccessPct}%`}
+                      title={`Прямой пеший охват: ${analytics.directAccessPct}%`}
                     />
                     <div
                       className="h-full bg-sky-400"
@@ -648,28 +658,39 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                           analytics.transferAccessPct
                         )}%`,
                       }}
-                      title={`Через пересадки: +${analytics.transferAccessPct}%`}
+                      title={`Бонус от пересадок: +${analytics.transferAccessPct}%`}
                     />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div className="p-2.5 rounded-lg bg-slate-950/75 border border-slate-800">
+                  <div className="p-2.5 rounded-lg bg-slate-950/75 border border-slate-800 space-y-1">
                     <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0" />
                       Пешком (280 м)
                     </div>
-                    <div className="mt-1 font-mono tabular-nums font-bold text-emerald-400 text-sm">
+                    <div className="font-mono tabular-nums font-bold text-emerald-400 text-sm">
                       {analytics.directAccessPct}%
                     </div>
+                    <div className="text-[10px] text-slate-400 leading-snug">
+                      {(analytics.totalCatchmentResidents + analytics.totalCatchmentJobs).toLocaleString('ru-RU')} жит./раб.
+                      {analytics.totalCatchmentPois > 0 && ` · ${analytics.totalCatchmentPois} POI`}
+                    </div>
                   </div>
-                  <div className="p-2.5 rounded-lg bg-slate-950/75 border border-slate-800">
+                  <div className="p-2.5 rounded-lg bg-slate-950/75 border border-slate-800 space-y-1">
                     <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                      <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
+                      <span className="w-2.5 h-2.5 rounded-full bg-sky-400 shrink-0" />
                       С пересадками
                     </div>
-                    <div className="mt-1 font-mono tabular-nums font-bold text-sky-300 text-sm">
+                    <div className="font-mono tabular-nums font-bold text-sky-300 text-sm">
                       +{analytics.transferAccessPct}%
+                    </div>
+                    <div className="text-[10px] text-slate-400 leading-snug">
+                      {analytics.transferCatchmentResidents + analytics.transferCatchmentJobs > 0
+                        ? `+${(
+                            analytics.transferCatchmentResidents + analytics.transferCatchmentJobs
+                          ).toLocaleString('ru-RU')} жит./раб.`
+                        : 'Нет доп. охвата'}
                     </div>
                   </div>
                 </div>

@@ -613,11 +613,7 @@ export function computeLineDetailedAnalytics(
     };
   });
 
-  // City accessibility breakdown: Direct walking catchment (280m) vs Transfer reach via other lines
-  const totalCityWeight = Math.max(
-    1,
-    state.demandCells.reduce((acc, c) => acc + c.totalWeight, 0)
-  );
+  // Network reach breakdown: Direct walking catchment (280m) vs Transfer reach via other lines
   const lineStopSet = new Set(line.stopIds);
   const lineStopObjs = line.stopIds
     .map((id) => state.stops[id])
@@ -702,12 +698,20 @@ export function computeLineDetailedAnalytics(
     }
   }
 
-  const directAccessPct = Math.min(100, Math.round((directWeight / totalCityWeight) * 100));
+  const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
+  const directAccessPct = Math.min(
+    100,
+    Math.round(computeNetworkReachFactor(directWeight, virtualMetroAttraction) * 100)
+  );
   const totalAccessPct = Math.min(
     100,
-    Math.round(((directWeight + transferWeight) / totalCityWeight) * 100)
+    Math.round(computeNetworkReachFactor(directWeight + transferWeight, virtualMetroAttraction) * 100)
   );
   const transferAccessPct = Math.max(0, totalAccessPct - directAccessPct);
+  const networkReachMultiplier =
+    directWeight > 0
+      ? Math.round(((directWeight + transferWeight) / directWeight) * 10) / 10
+      : 1;
 
   // Top named POIs within 260m of this line's stops
   const poiMap = new Map<string, { name: string; kind: string; distMeters: number; weight: number }>();
@@ -748,6 +752,7 @@ export function computeLineDetailedAnalytics(
 
   // Deduplicated union of residents, jobs & POIs within 280m of any stop on this line
   const lineCatchment = { residents: 0, jobs: 0 };
+  const transferCatchment = { residents: 0, jobs: 0 };
   let totalCatchmentPois = 0;
   if (lineStopObjs.length > 0) {
     const r2 = STOP_CATCHMENT_RADIUS_M * STOP_CATCHMENT_RADIUS_M;
@@ -766,9 +771,21 @@ export function computeLineDetailedAnalytics(
             break;
           }
         }
-        if (!inside) continue;
-        lineCatchment.residents += bldg.residents;
-        lineCatchment.jobs += bldg.jobs;
+        if (inside) {
+          lineCatchment.residents += bldg.residents;
+          lineCatchment.jobs += bldg.jobs;
+        } else if (transferStops.length > 0) {
+          for (let s = 0; s < transferStops.length; s++) {
+            const st = transferStops[s];
+            const dx = bldg.cx - st.x;
+            const dy = bldg.cy - st.y;
+            if (dx * dx + dy * dy <= r2) {
+              transferCatchment.residents += bldg.residents;
+              transferCatchment.jobs += bldg.jobs;
+              break;
+            }
+          }
+        }
       }
       for (let i = 0; i < idx.pois.length; i++) {
         const poi = idx.pois[i];
@@ -823,11 +840,14 @@ export function computeLineDetailedAnalytics(
     directAccessPct,
     transferAccessPct,
     totalAccessPct,
+    networkReachMultiplier,
     transferLineCodes: Array.from(transferLineCodesSet),
     topNearbyPois,
     totalCatchmentResidents: Math.round(lineCatchment.residents),
     totalCatchmentJobs: Math.round(lineCatchment.jobs),
     totalCatchmentPois,
+    transferCatchmentResidents: Math.round(transferCatchment.residents),
+    transferCatchmentJobs: Math.round(transferCatchment.jobs),
     hourlyHistory: (perf?.hourlyHistory ?? []).map((pt) => ({ ...pt })),
   };
 }
