@@ -1,20 +1,20 @@
 import * as THREE from 'three';
 
 export interface SceneMaterialLibrary {
-  baseVoid: THREE.MeshStandardMaterial;
-  roadCasing: THREE.MeshStandardMaterial;
-  roadSurfaceVertexColor: THREE.MeshStandardMaterial;
-  roadFootpath: THREE.MeshStandardMaterial;
+  baseVoid: THREE.MeshBasicMaterial;
+  roadCasing: THREE.MeshLambertMaterial;
+  roadSurfaceVertexColor: THREE.MeshLambertMaterial;
+  roadFootpath: THREE.MeshLambertMaterial;
   roadOneWayArrow: THREE.MeshBasicMaterial;
-  roadBridgeSurface: THREE.MeshStandardMaterial;
+  roadBridgeSurface: THREE.MeshLambertMaterial;
   roadTunnelDashed: THREE.MeshBasicMaterial;
   roadTramRail: THREE.MeshStandardMaterial;
-  roadTramSleeper: THREE.MeshStandardMaterial;
+  roadTramSleeper: THREE.MeshLambertMaterial;
   trolleyWire: THREE.MeshBasicMaterial;
   tramWire: THREE.MeshBasicMaterial;
   catenaryPole: THREE.MeshStandardMaterial;
   catenaryArm: THREE.MeshStandardMaterial;
-  buildingVertexColor: THREE.MeshStandardMaterial;
+  buildingVertexColor: THREE.MeshLambertMaterial;
   busGlass: THREE.MeshStandardMaterial;
   busRoof: THREE.MeshStandardMaterial;
   busTire: THREE.MeshStandardMaterial;
@@ -111,7 +111,10 @@ function createVoidGridTexture(maxAnisotropy: number): THREE.CanvasTexture {
  * Shared PBR material library for the per-tile MVT 3D city renderer.
  * Buildings are clean, windowless matte/satin architectural blocks; roads use strict Y-layering.
  */
-export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterialLibrary {
+export function createSceneMaterialLibrary(
+  maxAnisotropy: number,
+  envMap: THREE.Texture | null = null
+): SceneMaterialLibrary {
   const textures: THREE.Texture[] = [];
 
   const voidTex = createVoidGridTexture(maxAnisotropy);
@@ -120,41 +123,32 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
   const tunnelTex = createTunnelDashTexture();
   textures.push(voidTex, shadowTex, beamTex, tunnelTex);
 
-  const baseVoid = new THREE.MeshStandardMaterial({
+  const baseVoid = new THREE.MeshBasicMaterial({
     map: voidTex,
-    roughness: 0.96,
-    metalness: 0.02,
-    envMapIntensity: 0,
+    polygonOffset: true,
+    polygonOffsetFactor: 4,
+    polygonOffsetUnits: 4,
   });
 
-  const roadCasing = new THREE.MeshStandardMaterial({
+  const roadCasing = new THREE.MeshLambertMaterial({
     color: 0x0f1726,
-    roughness: 0.94,
-    metalness: 0.02,
-    envMapIntensity: 0,
     polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -2,
+    polygonOffsetFactor: 1.5,
+    polygonOffsetUnits: 1.5,
   });
 
-  const roadSurfaceVertexColor = new THREE.MeshStandardMaterial({
+  const roadSurfaceVertexColor = new THREE.MeshLambertMaterial({
     vertexColors: true,
-    roughness: 0.84,
-    metalness: 0.05,
-    envMapIntensity: 0,
     polygonOffset: true,
-    polygonOffsetFactor: -1.5,
-    polygonOffsetUnits: -3,
+    polygonOffsetFactor: 0.5,
+    polygonOffsetUnits: 0.5,
   });
 
-  const roadFootpath = new THREE.MeshStandardMaterial({
+  const roadFootpath = new THREE.MeshLambertMaterial({
     color: 0x4f4b42,
-    roughness: 0.96,
-    metalness: 0.0,
-    envMapIntensity: 0,
     polygonOffset: true,
-    polygonOffsetFactor: -0.5,
-    polygonOffsetUnits: -1,
+    polygonOffsetFactor: 2,
+    polygonOffsetUnits: 2,
   });
 
   // High-contrast ice-white directional arrow that stays crisp even through translucent transit ribbons
@@ -165,14 +159,11 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     depthWrite: false,
   });
 
-  const roadBridgeSurface = new THREE.MeshStandardMaterial({
+  const roadBridgeSurface = new THREE.MeshLambertMaterial({
     color: 0x6f87aa,
-    roughness: 0.78,
-    metalness: 0.08,
-    envMapIntensity: 0,
     polygonOffset: true,
-    polygonOffsetFactor: -2,
-    polygonOffsetUnits: -4,
+    polygonOffsetFactor: 0.5,
+    polygonOffsetUnits: 0.5,
   });
 
   const roadTunnelDashed = new THREE.MeshBasicMaterial({
@@ -189,13 +180,12 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     emissiveIntensity: 0.3,
     roughness: 0.22,
     metalness: 0.92,
+    envMap,
+    envMapIntensity: 0.55,
   });
 
-  const roadTramSleeper = new THREE.MeshStandardMaterial({
+  const roadTramSleeper = new THREE.MeshLambertMaterial({
     color: 0x1e293b,
-    roughness: 0.92,
-    metalness: 0.08,
-    envMapIntensity: 0,
   });
 
   const trolleyWire = new THREE.MeshBasicMaterial({
@@ -218,26 +208,29 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     color: 0x475569,
     roughness: 0.42,
     metalness: 0.78,
+    envMap,
+    envMapIntensity: 0.55,
   });
 
   const catenaryArm = new THREE.MeshStandardMaterial({
     color: 0x94a3b8,
     roughness: 0.34,
     metalness: 0.82,
+    envMap,
+    envMapIntensity: 0.55,
   });
 
   // Single vertex-colored architectural block material for all tile walls & roofs (1 draw call/tile)
-  const buildingVertexColor = new THREE.MeshStandardMaterial({
+  const buildingVertexColor = new THREE.MeshLambertMaterial({
     vertexColors: true,
-    roughness: 0.7,
-    metalness: 0.08,
-    envMapIntensity: 0.25,
   });
 
   const busGlass = new THREE.MeshStandardMaterial({
     color: 0x162436,
     roughness: 0.1,
     metalness: 0.72,
+    envMap,
+    envMapIntensity: 0.55,
   });
 
   const busRoof = new THREE.MeshStandardMaterial({
@@ -256,6 +249,8 @@ export function createSceneMaterialLibrary(maxAnisotropy: number): SceneMaterial
     color: 0xcbd5e1,
     roughness: 0.25,
     metalness: 0.85,
+    envMap,
+    envMapIntensity: 0.55,
   });
 
   const busTrim = new THREE.MeshStandardMaterial({

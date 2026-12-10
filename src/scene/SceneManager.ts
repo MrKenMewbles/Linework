@@ -247,8 +247,6 @@ export class SceneManager {
   private lastShadowCenterZ = Number.NaN;
   private lastShadowHalfExtent = -1;
   private shadowBoundsDirty = true;
-  private lastVehicleShadowUpdateMs = 0;
-  private lastLinesSignature = '';
 
   // Live graphics settings (adjustable at runtime without reload)
   private shadowQuality: ShadowQuality = 'medium';
@@ -428,10 +426,11 @@ export class SceneManager {
 
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envRenderTarget = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
-    this.scene.environment = this.envRenderTarget.texture;
-    this.scene.environmentIntensity = 0.55;
 
-    this.materials = createSceneMaterialLibrary(this.effectiveMaxAnisotropy);
+    this.materials = createSceneMaterialLibrary(
+      this.effectiveMaxAnisotropy,
+      this.envRenderTarget.texture
+    );
     this.busPool = createBusGeometryPool();
     this.stopPool = createStopGeometryPool(this.materials);
     this.poiPool = createPoiSharedResourcePool();
@@ -457,6 +456,7 @@ export class SceneManager {
     this.voidMesh = new THREE.Mesh(this.voidGeo, this.materials.baseVoid);
     this.voidMesh.position.y = -0.14;
     this.voidMesh.receiveShadow = false;
+    this.voidMesh.renderOrder = 0;
     this.scene.add(this.voidMesh);
 
     const hemi = new THREE.HemisphereLight(0xcbe3ff, 0x162238, 0.85);
@@ -746,18 +746,6 @@ export class SceneManager {
     this.syncStops(snapshot);
     this.lineLayer.sync(roadGraph, lines, this.cameraRig.getZoomBand());
 
-    let linesSig = '';
-    for (const key in lines) {
-      const l = lines[key];
-      linesSig += `${key}:${l.stopIds.join(',')}:${l.mode};`;
-    }
-    if (linesSig !== this.lastLinesSignature) {
-      this.lastLinesSignature = linesSig;
-      if (this.sunLight.castShadow) {
-        this.renderer.shadowMap.needsUpdate = true;
-      }
-    }
-
     this.overlaysLayer.syncNeighbors(snapshot.unlockableNeighbors);
     this.overlaysLayer.syncActiveEvents(snapshot.activeEvents);
   }
@@ -942,7 +930,7 @@ export class SceneManager {
       if (enabled) {
         const targetMapSize = this.isMobile
           ? 512
-          : settings.shadows === 'high'
+          : settings.shadows === 'high' && !this.isIntegratedGpu
             ? 2048
             : 1024;
         this.renderer.shadowMap.type = this.isMobile
@@ -1233,8 +1221,10 @@ export class SceneManager {
         // Apply stage override
         if (stage === 'shadows_off' && origShadowEnabled) {
           this.renderer.shadowMap.enabled = false;
+          this.renderer.shadowMap.needsUpdate = false;
           this.sunLight.castShadow = false;
           this.markAllMaterialsNeedsUpdate();
+          this.renderer.compile(this.scene, this.camera);
         } else if (stage === 'dpr_half') {
           this.renderer.setPixelRatio(0.5);
           this.onResize();
@@ -1301,6 +1291,7 @@ export class SceneManager {
           this.sunLight.castShadow = origCastShadow;
           this.markAllMaterialsNeedsUpdate();
           this.renderer.shadowMap.needsUpdate = true;
+          this.renderer.compile(this.scene, this.camera);
         } else if (stage === 'dpr_half') {
           this.renderer.setPixelRatio(origDpr);
           this.onResize();
@@ -2348,14 +2339,6 @@ export class SceneManager {
     const tCamEnd = performance.now();
 
     this.updateShadowFrustum(focusX, focusZ);
-    if (
-      this.sunLight.castShadow &&
-      this.busModels.size > 0 &&
-      frameStart - this.lastVehicleShadowUpdateMs >= 90
-    ) {
-      this.lastVehicleShadowUpdateMs = frameStart;
-      this.renderer.shadowMap.needsUpdate = true;
-    }
     const tShadowEnd = performance.now();
 
     // Throttle street label & POI LOD pass (~10 Hz, or ~6 Hz in eco mode, or immediately when dirty)

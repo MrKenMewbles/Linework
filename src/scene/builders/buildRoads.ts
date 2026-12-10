@@ -546,6 +546,7 @@ export function buildTileRoadsGroup(
     if (merged) {
       const mesh = new THREE.Mesh(merged, materials.roadFootpath);
       mesh.receiveShadow = true;
+      mesh.renderOrder = -2;
       group.add(mesh);
       disposables.push(merged);
     }
@@ -557,6 +558,7 @@ export function buildTileRoadsGroup(
     if (merged) {
       const mesh = new THREE.Mesh(merged, materials.roadCasing);
       mesh.receiveShadow = true;
+      mesh.renderOrder = -2;
       group.add(mesh);
       disposables.push(merged);
     }
@@ -568,6 +570,7 @@ export function buildTileRoadsGroup(
     if (merged) {
       const mesh = new THREE.Mesh(merged, materials.roadSurfaceVertexColor);
       mesh.receiveShadow = true;
+      mesh.renderOrder = -2;
       group.add(mesh);
       disposables.push(merged);
     }
@@ -580,6 +583,7 @@ export function buildTileRoadsGroup(
       const mesh = new THREE.Mesh(merged, materials.roadBridgeSurface);
       mesh.receiveShadow = true;
       mesh.castShadow = true;
+      mesh.renderOrder = -2;
       group.add(mesh);
       disposables.push(merged);
     }

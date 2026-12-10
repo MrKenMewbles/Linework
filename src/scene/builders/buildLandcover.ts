@@ -102,16 +102,17 @@ export function buildTileLandcoverMesh(
   const geo = new THREE.PlaneGeometry(width, height);
   geo.rotateX(-Math.PI / 2);
 
-  const mat = new THREE.MeshStandardMaterial({
+  const mat = new THREE.MeshLambertMaterial({
     map: texture,
-    roughness: 0.92,
-    metalness: 0.03,
-    envMapIntensity: 0,
+    polygonOffset: true,
+    polygonOffsetFactor: 3,
+    polygonOffsetUnits: 3,
   });
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.position.set((minX + maxX) * 0.5, 0.0, (minY + maxY) * 0.5);
   mesh.receiveShadow = true;
+  mesh.renderOrder = -1;
   mesh.name = `landcover_${tile.tileKey}`;
 
   return {

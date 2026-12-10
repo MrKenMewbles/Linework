@@ -1153,6 +1153,7 @@ export class TransitLineLayer {
           transparent: true,
           opacity: 0.34,
           depthWrite: false,
+          polygonOffset: false,
         });
         const mesh = new THREE.Mesh(merged, mat);
         mesh.renderOrder = 6;
@@ -1177,6 +1178,7 @@ export class TransitLineLayer {
         transparent: true,
         opacity: line.isBroken ? 0.36 : 0.62,
         depthWrite: false,
+        polygonOffset: false,
       });
       const ribbonMesh = new THREE.Mesh(merged, ribbonMat);
       ribbonMesh.renderOrder = baseOrder;
@@ -1198,6 +1200,7 @@ export class TransitLineLayer {
             transparent: true,
             opacity: line.isBroken ? 0.45 : 0.84,
             depthWrite: false,
+            polygonOffset: false,
           });
           chevronMesh = new THREE.Mesh(mergedChev, chevronMat);
           chevronMesh.renderOrder = 12;

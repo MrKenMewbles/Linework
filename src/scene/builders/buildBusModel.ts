@@ -66,7 +66,7 @@ function addWheelPair(
     const wheel = new THREE.Mesh(pool.wheelGeo, materials.busTire);
     wheel.position.set(xPos, 1.0 * scale, side * halfTrackZ);
     wheel.scale.setScalar(scale);
-    wheel.castShadow = true;
+    wheel.castShadow = false;
     parent.add(wheel);
 
     const rim = new THREE.Mesh(pool.rimGeo, materials.busRim);
@@ -221,7 +221,7 @@ function buildBusSection(
   // 1. Primary sculpted beveled hull
   const hullGeo = createSculptedHullGeometry(length, width, height, isFront, isRear, noseRake);
   const hull = new THREE.Mesh(hullGeo, liveryMat);
-  hull.castShadow = true;
+  hull.castShadow = false;
   hull.receiveShadow = true;
   section.add(hull);
 
@@ -244,7 +244,7 @@ function buildBusSection(
     materials.busRoof
   );
   roofCap.position.set((roofStartX + roofEndX) * 0.5, topY + 0.12, 0);
-  roofCap.castShadow = true;
+  roofCap.castShadow = false;
   section.add(roofCap);
 
   // 3. Asymmetric dark side windows
@@ -279,7 +279,7 @@ function buildBusSection(
       isElectric ? materials.busRim : materials.busRoof
     );
     hvacPod.position.set(hvacOffsetX, topY + 0.22 + hvacH * 0.5, 0);
-    hvacPod.castShadow = true;
+    hvacPod.castShadow = false;
     section.add(hvacPod);
 
     if (isElectric) {
@@ -447,7 +447,7 @@ function bakeBusTemplate(
         materials.busBellows
       );
       rib.position.set(-0.55 + r * 0.68, 0.9 + (height * 0.9) / 2, 0);
-      rib.castShadow = true;
+      rib.castShadow = false;
       tempRoot.add(rib);
     }
 
@@ -870,7 +870,7 @@ export function buildBusModel(
       part.geometry,
       part.material === 'livery' ? liveryMat : part.material
     );
-    mesh.castShadow = part.castShadow;
+    mesh.castShadow = false;
     mesh.receiveShadow = part.receiveShadow;
     mesh.renderOrder = part.renderOrder;
     // Static local identity matrix inside bodyGroup — only bodyGroup/root move

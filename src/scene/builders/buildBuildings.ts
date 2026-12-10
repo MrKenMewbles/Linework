@@ -202,6 +202,7 @@ export function buildTileBuildingsGroup(
       const mesh = new THREE.Mesh(mergedGeo, materials.buildingVertexColor);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      mesh.renderOrder = -3;
       group.add(mesh);
     }
   }
