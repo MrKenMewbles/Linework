@@ -1180,11 +1180,9 @@ function computeStopsDemandCoveragePct(state: WorldState, stopIds: Iterable<stri
   if (state.demandCells.length === 0 || stopsList.length === 0) return 0;
 
   const r2 = STOP_CATCHMENT_RADIUS_M * STOP_CATCHMENT_RADIUS_M;
-  let totalWeight = 0;
   let coveredWeight = 0;
   for (const cell of state.demandCells) {
     const w = cell.totalWeight;
-    totalWeight += w;
     for (let i = 0; i < stopsList.length; i++) {
       const dx = cell.x - stopsList[i].x;
       const dy = cell.y - stopsList[i].y;
@@ -1194,8 +1192,11 @@ function computeStopsDemandCoveragePct(state: WorldState, stopIds: Iterable<stri
       }
     }
   }
-  if (totalWeight <= 0) return 0;
-  return Math.min(100, Math.round((coveredWeight / totalWeight) * 100));
+  const { virtualMetroAttraction } = computeVirtualMetroAttraction(state);
+  return Math.min(
+    100,
+    Math.round(computeNetworkReachFactor(coveredWeight, virtualMetroAttraction) * 100)
+  );
 }
 
 function countLineTransferPeers(state: WorldState, lineId: string, companyId: string): number {
@@ -1426,6 +1427,55 @@ export function computeLineModeSplitAnalytics(
     preset.fareSensitivityMult
   );
 
+  // Real counterfactual Logit attribution against a neutral baseline bus (10 min headway, base fare, 0 traffic, modeBonus=1.0)
+  const refWaitSec = 10 * 0.45 * 60; // 4.5 min average wait
+  const refStep0 = evaluateWeightedLineModeSplit(
+    avgLegLenM,
+    line.totalLengthMeters,
+    refWaitSec,
+    avgCruiseMps,
+    1.0,
+    DEFAULT_FARE_CENTS,
+    0,
+    preset.fareSensitivityMult
+  );
+  const stepWait = evaluateWeightedLineModeSplit(
+    avgLegLenM,
+    line.totalLengthMeters,
+    waitSec,
+    avgCruiseMps,
+    1.0,
+    DEFAULT_FARE_CENTS,
+    0,
+    preset.fareSensitivityMult
+  );
+  const stepFare = evaluateWeightedLineModeSplit(
+    avgLegLenM,
+    line.totalLengthMeters,
+    waitSec,
+    avgCruiseMps,
+    1.0,
+    line.fareCents,
+    0,
+    preset.fareSensitivityMult
+  );
+  const stepTraffic = evaluateWeightedLineModeSplit(
+    avgLegLenM,
+    line.totalLengthMeters,
+    waitSec,
+    avgCruiseMps,
+    1.0,
+    line.fareCents,
+    avgTrafficDelaySec,
+    preset.fareSensitivityMult
+  );
+
+  const baselinePct = Math.round(refStep0.transitPct);
+  const waitDelta = Math.round(stepWait.transitPct - refStep0.transitPct);
+  const fareDelta = Math.round(stepFare.transitPct - stepWait.transitPct);
+  const trafficDelta = Math.round(stepTraffic.transitPct - stepFare.transitPct);
+  const modeDelta = Math.round(baseSplit.transitPct - stepTraffic.transitPct);
+
   const boarded = perf?.todayBoardings ?? 0;
   const abandoned = perf?.todayAbandoned ?? 0;
   const avgOcc = Math.round(perf?.avgOccupancyPct ?? 0);
@@ -1440,6 +1490,57 @@ export function computeLineModeSplitAnalytics(
     baseSplit.walkPct,
     lostRaw
   );
+  const crowdDelta = shares.chosenPct - Math.round(baseSplit.transitPct);
+
+  const attribution = {
+    baselinePct,
+    finalPct: shares.chosenPct,
+    steps: [
+      {
+        id: 'wait',
+        label: 'Интервал / ожидание',
+        valueLabel: `${effHeadwayMin.toFixed(1)} мин (ожид. ${avgWaitMin.toFixed(1)} м)`,
+        deltaPct: waitDelta,
+      },
+      {
+        id: 'fare',
+        label: 'Тариф',
+        valueLabel: `€${(line.fareCents / 100).toFixed(2)}/км (база €${(DEFAULT_FARE_CENTS / 100).toFixed(2)})`,
+        deltaPct: fareDelta,
+      },
+      {
+        id: 'traffic',
+        label: line.mode === 'tram' ? 'Пробки (трамвай)' : 'Потери в пробках',
+        valueLabel:
+          line.mode === 'tram'
+            ? 'Иммунитет'
+            : avgTrafficDelayMin > 0
+              ? `+${avgTrafficDelayMin.toFixed(1)} мин/перегон`
+              : 'Свободно',
+        deltaPct: trafficDelta,
+      },
+      ...(line.mode !== 'bus'
+        ? [
+            {
+              id: 'mode',
+              label: line.mode === 'tram' ? 'Комфорт трамвая' : 'Комфорт троллейбуса',
+              valueLabel: line.mode === 'tram' ? 'Надёжность +12%' : 'Надёжность +4%',
+              deltaPct: modeDelta,
+            },
+          ]
+        : []),
+      ...(crowdDelta < 0 || shares.otherOrLostPct > 0
+        ? [
+            {
+              id: 'crowding',
+              label: 'Перегрузка / отказы',
+              valueLabel: avgOcc >= 85 ? `Салон ${avgOcc}%` : `Отказы ${shares.otherOrLostPct}%`,
+              deltaPct: crowdDelta,
+            },
+          ]
+        : []),
+    ],
+  };
 
   const positiveFactors: ModeSplitFactor[] = [];
   const lossFactors: ModeSplitFactor[] = [];
@@ -1448,33 +1549,33 @@ export function computeLineModeSplitAnalytics(
     positiveFactors.push({
       id: 'tram_priority',
       label: 'Независимость от пробок',
-      impactPct: 16,
+      impactPct: Math.max(4, modeDelta + 6),
       detail: 'Трамвайная линия не теряет время в автомобильных заторах.',
     });
   } else if (busLaneCoveragePct >= 50) {
     positiveFactors.push({
       id: 'bus_lanes',
       label: `Выделенные полосы (${busLaneCoveragePct}%)`,
-      impactPct: Math.max(6, Math.round(busLaneCoveragePct * 0.14)),
+      impactPct: Math.max(4, Math.round(busLaneCoveragePct * 0.1)),
       detail: 'Выделенная полоса срезает задержки на загруженных улицах на 80%.',
     });
   }
 
-  if (effHeadwayMin <= 8.5) {
+  if (waitDelta >= 2) {
     positiveFactors.push({
       id: 'frequent_headway',
-      label: `Короткое ожидание (${avgWaitMin.toFixed(1)} мин)`,
-      impactPct: Math.max(8, Math.round((10 - effHeadwayMin) * 2.5)),
-      detail: `Интервал ${effHeadwayMin.toFixed(1)} мин уверенно конкурирует с поездкой на авто.`,
+      label: `Частое движение (${effHeadwayMin.toFixed(1)} мин)`,
+      impactPct: waitDelta,
+      detail: `Короткое ожидание (${avgWaitMin.toFixed(1)} мин) переманивает пассажиров с авто.`,
     });
   }
 
-  if (line.fareCents <= DEFAULT_FARE_CENTS) {
+  if (fareDelta >= 2) {
     positiveFactors.push({
       id: 'fair_tariff',
       label: `Выгодный тариф (€${(line.fareCents / 100).toFixed(2)}/км)`,
-      impactPct: line.fareCents < DEFAULT_FARE_CENTS ? 12 : 7,
-      detail: 'Стоимость проезда не отпугивает массовых пассажиров.',
+      impactPct: fareDelta,
+      detail: 'Низкая цена билета заметно повышает привлекательность поездки.',
     });
   }
 
@@ -1482,16 +1583,16 @@ export function computeLineModeSplitAnalytics(
     positiveFactors.push({
       id: 'direct_corridor',
       label: 'Прямая связь районов',
-      impactPct: Math.max(5, Math.round(shares.chosenPct * 0.35)),
+      impactPct: Math.max(5, Math.round(shares.chosenPct * 0.25)),
       detail: `Маршрут соединяет ${line.stopIds.length} ост. без необходимости пересадки.`,
     });
   }
 
-  if (avgTrafficDelaySec >= 42 && line.mode !== 'tram') {
+  if (trafficDelta <= -2 && line.mode !== 'tram') {
     lossFactors.push({
       id: 'traffic_delay',
-      label: `Потери в пробках (+${avgTrafficDelayMin.toFixed(1)} мин/перегон)`,
-      impactPct: Math.min(35, Math.max(8, Math.round(avgTrafficDelaySec / 8))),
+      label: `Потери в пробках (+${avgTrafficDelayMin.toFixed(1)} мин)`,
+      impactPct: Math.abs(trafficDelta),
       detail: 'Стояние в общем потоке делает личный автомобиль быстрее.',
       actionHint:
         busLaneCoveragePct < 80
@@ -1501,124 +1602,87 @@ export function computeLineModeSplitAnalytics(
     });
   }
 
-  if (effHeadwayMin > 9.5) {
+  if (waitDelta <= -2) {
     lossFactors.push({
       id: 'long_wait',
-      label: `Долгое ожидание (~${avgWaitMin.toFixed(1)} мин)`,
-      impactPct: Math.min(38, Math.max(8, Math.round((effHeadwayMin - 7) * 2.2))),
-      detail: `Интервал ${effHeadwayMin.toFixed(1)} мин заставляет пассажиров уходить на авто.`,
+      label: `Редкий интервал (${effHeadwayMin.toFixed(1)} мин)`,
+      impactPct: Math.abs(waitDelta),
+      detail: `Ожидание ~${avgWaitMin.toFixed(1)} мин заставляет пассажиров уходить на авто.`,
       actionHint: 'Добавьте ещё транспорт на линию или включите удержание интервала.',
       kind: 'loss',
     });
   }
 
-  if (line.fareCents > DEFAULT_FARE_CENTS * 1.18) {
+  if (fareDelta <= -2) {
     const overPct = Math.round(((line.fareCents - DEFAULT_FARE_CENTS) / DEFAULT_FARE_CENTS) * 100);
     lossFactors.push({
       id: 'high_fare',
-      label: `Завышенный тариф (+${overPct}%)`,
-      impactPct: Math.min(32, Math.max(7, Math.round(overPct * 0.45))),
-      detail: `€${(line.fareCents / 100).toFixed(2)}/км при базе €${(DEFAULT_FARE_CENTS / 100).toFixed(2)}/км снижает долю ОТ.`,
+      label: `Высокий тариф (+${overPct}%)`,
+      impactPct: Math.abs(fareDelta),
+      detail: `€${(line.fareCents / 100).toFixed(2)}/км при базе €${(DEFAULT_FARE_CENTS / 100).toFixed(2)}/км снижает долю транспорта.`,
       actionHint: 'Снизьте тариф в финансовом центре или параметрах линии.',
       kind: 'loss',
     });
   }
 
-  if (shares.otherOrLostPct >= 5 || avgOcc >= 85) {
+  if (crowdDelta <= -2 || shares.otherOrLostPct >= 5 || avgOcc >= 85) {
     lossFactors.push({
       id: 'overcrowding',
       label: avgOcc >= 85 ? `Перегрузка салона (${avgOcc}%)` : 'Отказы на остановках',
-      impactPct: Math.max(5, shares.otherOrLostPct),
+      impactPct: Math.max(Math.abs(crowdDelta), shares.otherOrLostPct),
       detail: 'Пассажиры не помещаются в салон или устают ждать на перегруженных остановках.',
       actionHint: 'Выпустите более вместительные модели или увеличьте частоту.',
       kind: 'loss',
     });
   }
 
-  if (shares.walkPct >= 22) {
-    lossFactors.push({
-      id: 'walk_comp',
-      label: 'Короткие пешие дистанции',
-      impactPct: shares.walkPct,
-      detail: 'На коротких перегонах в центре часть горожан предпочитает идти пешком.',
-      actionHint: 'Увеличьте шаг между остановками на окраинах или добавьте дальние кварталы.',
-      kind: 'loss',
-    });
-  }
-
-  // Always add actionable network/coverage growth opportunities up to 2..4 cards total
-  const lineCoveragePct = computeStopsDemandCoveragePct(state, line.stopIds);
+  const lineReachPct = computeStopsDemandCoveragePct(state, line.stopIds);
   const transferPeersCount = countLineTransferPeers(state, line.id, line.companyId);
   const unpairedStopsCount = countUnpairedLineStops(state, line.stopIds, line.isLoop);
 
-  if (lossFactors.length < 4 && lineCoveragePct < 85) {
-    lossFactors.push({
-      id: 'coverage_expansion',
-      label: `Охват города линией — ${lineCoveragePct}%`,
-      impactPct: Math.max(8, Math.min(35, Math.round((100 - lineCoveragePct) * 0.35))),
-      detail: `${100 - lineCoveragePct}% жилых и рабочих кварталов пока вне пешего радиуса остановок этой линии.`,
-      actionHint: 'Добавьте новые остановки в соседних кварталах или продлите линию к точкам спроса.',
-      kind: 'opportunity',
-    });
-  }
-
-  if (lossFactors.length < 4 && transferPeersCount === 0) {
+  if (lossFactors.length < 3 && transferPeersCount === 0) {
     lossFactors.push({
       id: 'transfer_synergy',
       label: 'Нет пересадок на другие линии',
-      impactPct: 16,
-      detail: 'Изолированный маршрут даёт меньше вариантов поездок, чем связанная сеть с пересадками.',
-      actionHint: 'Проведите новую линию с общей или близкой пересадочной остановкой (≤150 м) — общий поток вырастет.',
+      impactPct: 12,
+      detail: 'Изолированный маршрут охватывает меньше целей поездок, чем связанная сеть.',
+      actionHint: 'Проведите смежную линию с пересадкой ≤150 м — поток вырастет на обеих линиях.',
       kind: 'opportunity',
     });
   }
 
-  if (lossFactors.length < 4 && unpairedStopsCount > 0) {
+  if (lossFactors.length < 3 && unpairedStopsCount > 0) {
     lossFactors.push({
       id: 'unpaired_stops',
       label: `Односторонние участки (${unpairedStopsCount} ост.)`,
-      impactPct: Math.min(22, 6 + unpairedStopsCount * 4),
-      detail: 'Пропуск остановок на встречной полосе увеличивает холостой пробег и теряет обратный поток.',
-      actionHint: 'Ставьте парные остановки на противоположной стороне улицы и включайте их в обратный путь.',
+      impactPct: Math.min(18, 4 + unpairedStopsCount * 3),
+      detail: 'Пропуск остановок на встречной полосе теряет обратный поток и удлиняет рейсы.',
+      actionHint: 'Ставьте парные остановки на противоположной стороне улицы.',
       kind: 'opportunity',
     });
   }
 
-  if (lossFactors.length < 2 && shares.carPct >= 15) {
+  if (lossFactors.length < 3 && lineReachPct < 75) {
     lossFactors.push({
-      id: 'car_capture_reserve',
-      label: `Резерв пересадки с авто (${shares.carPct}%)`,
-      impactPct: Math.max(6, Math.round(shares.carPct * 0.4)),
-      detail: 'Часть жителей всё ещё выбирает личный автомобиль для поездок по коридору.',
-      actionHint:
-        line.mode !== 'tram' && busLaneCoveragePct < 60
-          ? 'Выделенная полоса и сокращение интервала ускорят рейсы и переманят водителей.'
-          : 'Сократите интервал дополнительной машиной или свяжите маршрут пересадками.',
+      id: 'coverage_expansion',
+      label: `Сетевой охват линии — ${lineReachPct}%`,
+      impactPct: Math.max(6, Math.round((100 - lineReachPct) * 0.25)),
+      detail: 'Продление маршрута к крупным точкам притяжения увеличит потенциал линии.',
+      actionHint: 'Добавьте остановки в плотных кварталах или у крупных POI.',
       kind: 'opportunity',
     });
   }
 
-  if (lossFactors.length < 2) {
-    lossFactors.push({
-      id: 'network_synergy_reserve',
-      label: 'Расширение пересадочного каркаса',
-      impactPct: 10,
-      detail: 'Новые пересадочные узлы и магистрали повышают привлекательность всей транспортной системы.',
-      actionHint: 'Подключайте новые районы смежными маршрутами с удобными пересадками.',
-      kind: 'opportunity',
-    });
-  }
-
-  const finalLossFactors = lossFactors.slice(0, 4);
+  const finalLossFactors = lossFactors.slice(0, 3);
   const firstHardLoss = finalLossFactors.find((f) => f.kind !== 'opportunity');
 
   let primaryDiagnosis = '';
-  if (shares.chosenPct >= 58) {
+  if (shares.chosenPct >= 55) {
     primaryDiagnosis = `Сильный маршрут: ${shares.chosenPct}% поездок в коридоре выбирают линию ${line.code}.`;
   } else if (firstHardLoss) {
-    primaryDiagnosis = `${firstHardLoss.label} — главный фактор потерь на линии ${line.code}.`;
+    primaryDiagnosis = `${firstHardLoss.label} (−${firstHardLoss.impactPct} п.п.) — главный фактор потерь на линии ${line.code}.`;
   } else {
-    primaryDiagnosis = `Линия ${line.code} удерживает ${shares.chosenPct}% поездок; главный резерв роста — расширение охвата и пересадок.`;
+    primaryDiagnosis = `Линия ${line.code} удерживает ${shares.chosenPct}% поездок; главный резерв — частота движения и пересадки.`;
   }
 
   return {
@@ -1640,6 +1704,7 @@ export function computeLineModeSplitAnalytics(
     fareCents: line.fareCents,
     baseFareCents: DEFAULT_FARE_CENTS,
     primaryDiagnosis,
+    attribution,
     positiveFactors,
     lossFactors: finalLossFactors,
   };

@@ -596,8 +596,9 @@ function handleBusStopArrival(
     bus.todayBoardings += boardedCount;
     if (company) {
       company.totalPassengersCarried += boardedCount;
-      // Quiet electric trolleybuses earn +15% rider comfort / satisfaction gain
-      const satisfactionGainMult = spec.mode === 'trolleybus' ? 1.15 : 1.0;
+      // Quiet electric trolleybuses and electric buses earn +15% rider comfort / satisfaction gain
+      const satisfactionGainMult =
+        spec.mode === 'trolleybus' || spec.id === 'electric' ? 1.15 : 1.0;
       company.satisfaction = Math.min(
         100,
         company.satisfaction + boardedCount * 0.14 * satisfactionGainMult

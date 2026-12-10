@@ -146,11 +146,11 @@ export const LineAnalyticsModal: React.FC<LineAnalyticsModalProps> = ({
                 type="button"
                 onClick={() => onOpenModeSplit(analytics.lineId)}
                 className="flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-2 sm:py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap min-w-0"
-                title="Почему пассажиры выбирают эту линию или личные авто"
+                title="Почему пассажиры выбирают эту линию, личные авто или пешком"
               >
                 <Compass className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                <span className="hidden sm:inline">Выбор пассажиров</span>
-                <span className="sm:hidden truncate">Выбор</span>
+                <span className="hidden sm:inline">Доля ОТ vs авто</span>
+                <span className="sm:hidden truncate">Доля ОТ</span>
               </button>
             )}
             {onFocusLine && (

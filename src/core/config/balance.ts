@@ -387,18 +387,18 @@ export const DEMAND_CONFIG = {
 
   /** Multinomial Logit mode-split parameters (Transit vs Walk vs Private Car) */
   logit: {
-    beta: 0.0032,
+    beta: 0.0036,
     walkSpeedMps: 1.35,
     walkFatigueStartMeters: 600,
     walkFatigueDivisorMeters: 140,
     walkFatigueExponent: 1.85,
     walkFatigueWeightSec: 180,
     carSpeedMps: 7.2,
-    carBaseCostSec: 680,
+    carBaseCostSec: 540,
     accessEgressSec: 155,
     transferFrictionSec: 110,
     fareBaseEquivSec: 175,
-    fareOverBasePenaltySec: 280,
+    fareOverBasePenaltySec: 340,
     minTransitCostSec: 160,
     /** Floor / ceiling of the transit Logit share for any useful (non-stub) trip */
     minModeShare: 0.03,

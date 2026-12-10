@@ -157,6 +157,22 @@ export interface ModeSplitFactor {
   kind?: 'loss' | 'opportunity';
 }
 
+export interface ModeSplitAttributionStep {
+  id: string;
+  label: string;
+  valueLabel: string;
+  /** Signed percentage-point contribution (e.g. +8, -5, 0) computed from the live Logit model */
+  deltaPct: number;
+}
+
+export interface ModeSplitAttribution {
+  /** Reference transit share (%) for a neutral baseline bus (10 min headway, base fare, no traffic) */
+  baselinePct: number;
+  /** Resulting transit share (%) after applying all active factors */
+  finalPct: number;
+  steps: ModeSplitAttributionStep[];
+}
+
 export interface ModeSplitDetailedAnalytics {
   scope: 'line' | 'network';
   targetLineId?: string;
@@ -176,6 +192,7 @@ export interface ModeSplitDetailedAnalytics {
   fareCents: number;
   baseFareCents: number;
   primaryDiagnosis: string;
+  attribution?: ModeSplitAttribution;
   positiveFactors: ModeSplitFactor[];
   lossFactors: ModeSplitFactor[];
 }

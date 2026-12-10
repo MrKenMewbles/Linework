@@ -710,21 +710,26 @@ export const ModeSplitDonutChart: React.FC<{
   walkPct: number;
   otherOrLostPct: number;
   accentColor?: string;
-}> = ({ chosenPct, carPct, walkPct, otherOrLostPct, accentColor = '#10b981' }) => {
+}> = ({ chosenPct, carPct, walkPct, otherOrLostPct }) => {
   const size = 148;
   const r = 54;
   const c = 2 * Math.PI * r;
+  const transitColor = '#10b981'; // Emerald — always distinct from Walk (violet) & Car (amber)
+  const carColor = '#f59e0b';
+  const walkColor = '#a78bfa';
+  const lostColor = '#f43f5e';
+
   const segments = [
-    { key: 'chosen', label: 'Транспорт', pct: chosenPct, color: accentColor },
-    { key: 'car', label: 'Авто', pct: carPct, color: '#f59e0b' },
-    { key: 'walk', label: 'Пешком', pct: walkPct, color: '#38bdf8' },
-    { key: 'lost', label: 'Потеряно / отказ', pct: otherOrLostPct, color: '#f43f5e' },
+    { key: 'chosen', label: 'Транспорт', pct: chosenPct, color: transitColor },
+    { key: 'car', label: 'Личные авто', pct: carPct, color: carColor },
+    { key: 'walk', label: 'Пешком', pct: walkPct, color: walkColor },
+    { key: 'lost', label: 'Отказы', pct: otherOrLostPct, color: lostColor },
   ].filter((s) => s.pct > 0);
 
   let offset = 0;
 
   return (
-    <div className="flex flex-col sm:flex-row items-center gap-5">
+    <div className="flex flex-col sm:flex-row items-center gap-4 sm:gap-5">
       <div className="relative shrink-0" style={{ width: size, height: size }}>
         <svg viewBox={`0 0 ${size} ${size}`} className="w-full h-full -rotate-90">
           <circle
@@ -756,19 +761,19 @@ export const ModeSplitDonutChart: React.FC<{
             );
           })}
         </svg>
-        <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-3">
           <span className="font-mono tabular-nums text-2xl font-bold text-white leading-none">
             {chosenPct}%
           </span>
-          <span className="text-[10px] text-slate-400 mt-1 uppercase tracking-wide">
-            выбор ОТ
+          <span className="text-[10px] text-emerald-300/90 mt-1 font-medium leading-tight">
+            на транспорте
           </span>
         </div>
       </div>
 
       <div className="flex-1 w-full space-y-2.5">
         {/* 100% stacked horizontal bar */}
-        <div className="h-3 w-full rounded-full bg-slate-900 overflow-hidden flex border border-slate-800">
+        <div className="h-2.5 w-full rounded-full bg-slate-900 overflow-hidden flex border border-slate-800">
           {segments.map((seg) => (
             <div
               key={seg.key}
@@ -778,17 +783,17 @@ export const ModeSplitDonutChart: React.FC<{
           ))}
         </div>
 
-        <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
           {[
-            { label: 'Общественный транспорт', pct: chosenPct, color: accentColor },
-            { label: 'Личные авто', pct: carPct, color: '#f59e0b' },
-            { label: 'Пешком', pct: walkPct, color: '#38bdf8' },
-            { label: 'Отказы / простой', pct: otherOrLostPct, color: '#f43f5e' },
+            { label: 'Транспорт', pct: chosenPct, color: transitColor },
+            { label: 'Личные авто', pct: carPct, color: carColor },
+            { label: 'Пешком', pct: walkPct, color: walkColor },
+            { label: 'Отказы', pct: otherOrLostPct, color: lostColor },
           ].map((item) => (
             <div key={item.label} className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-1.5 text-slate-300 truncate">
                 <span
-                  className="w-2.5 h-2.5 rounded-sm shrink-0"
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: item.color }}
                 />
                 <span className="truncate">{item.label}</span>
