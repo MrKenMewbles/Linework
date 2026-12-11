@@ -90,6 +90,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [selectedStopId, setSelectedStopId] = useState<string | null>(null);
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
   const [followBus, setFollowBusState] = useState(false);
+  const [cabinView, setCabinViewState] = useState(false);
   const [overlayMode, setOverlayModeState] = useState<OverlayMapMode>('none');
   const [settings, setSettingsState] = useState<AppSettings>(() => loadAppSettings());
   const [desireArcsVisible, setDesireArcsVisible] = useState<boolean>(
@@ -263,6 +264,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       setSelectedBusId(busId);
       const shouldFollow = Boolean(busId && follow);
       setFollowBusState(shouldFollow);
+      setCabinViewState(false);
+      sceneRef.current?.setCabinView(false);
       sceneRef.current?.setSelectedBus(busId, shouldFollow);
       if (busId) {
         selectedStopRef.current = null;
@@ -278,7 +281,23 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     if (!selectedBusRef.current) return;
     setFollowBusState((prev) => {
       const next = !prev;
+      if (!next) {
+        setCabinViewState(false);
+        sceneRef.current?.setCabinView(false);
+      }
       sceneRef.current?.setFollowBus(next);
+      return next;
+    });
+  }, []);
+
+  const toggleCabinView = useCallback(() => {
+    if (!selectedBusRef.current) return;
+    setCabinViewState((prev) => {
+      const next = !prev;
+      if (next) {
+        setFollowBusState(true);
+      }
+      sceneRef.current?.setCabinView(next);
       return next;
     });
   }, []);
@@ -572,7 +591,10 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         selectLine(lineId);
         bumpOpenLinesPanel();
       },
-      onFollowCanceled: () => setFollowBusState(false),
+      onFollowCanceled: () => {
+        setFollowBusState(false);
+        setCabinViewState(false);
+      },
       onClickStop: (stopId) => {
         selectBus(null, false);
         setSelectedStopId((prev) => {
@@ -656,6 +678,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
         selectedBusRef.current = null;
         setSelectedBusId(null);
         setFollowBusState(false);
+        setCabinViewState(false);
+        scene.setCabinView(false);
         scene.setSelectedBus(null, false);
       }
 
@@ -1352,6 +1376,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     },
     selectBus,
     toggleFollowBus,
+    toggleCabinView,
     unlockTile: (tileKey: TileKey) => void sendCommand({ type: 'UNLOCK_TILE', tileKey }),
     takeLoan: (tierId: LoanTierId) => {
       void sendCommand({ type: 'TAKE_LOAN', tierId }).then((res) => {
@@ -1365,10 +1390,15 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     },
     zoomIn: () => sceneRef.current?.zoomBy(0.78),
     zoomOut: () => sceneRef.current?.zoomBy(1.28),
-    resetCamera: () => sceneRef.current?.resetCamera(),
+    resetCamera: () => {
+      setCabinViewState(false);
+      sceneRef.current?.resetCamera();
+    },
     rotateCameraBy: (deltaRad: number) => sceneRef.current?.rotateCameraBy(deltaRad),
     focusPoint: (x: number, y: number, dist?: number) => {
       setFollowBusState(false);
+      setCabinViewState(false);
+      sceneRef.current?.setCabinView(false);
       sceneRef.current?.setFollowBus(false);
       sceneRef.current?.focusPoint(x, y, dist);
     },
@@ -1379,6 +1409,8 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     },
     focusSearchResult: (result: MapSearchResult) => {
       setFollowBusState(false);
+      setCabinViewState(false);
+      sceneRef.current?.setCabinView(false);
       sceneRef.current?.setFollowBus(false);
       const targetDist = result.kind === 'street' ? 290 : 210;
       sceneRef.current?.focusPoint(result.x, result.y, targetDist);
@@ -1441,6 +1473,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     selectStop,
     selectedBusId,
     followBus,
+    cabinView,
     plan: blueprint.plan,
     editingLineId: lineEditor.editingLineId,
     editInsertIndex: lineEditor.editInsertIndex,

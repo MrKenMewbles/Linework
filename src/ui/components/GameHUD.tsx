@@ -90,6 +90,7 @@ interface GameHUDProps {
   selectStop: (id: string | null) => void;
   selectedBusId: string | null;
   followBus: boolean;
+  cabinView: boolean;
   plan: BlueprintPlanState;
   editingLineId: string | null;
   editInsertIndex: number | null;
@@ -144,6 +145,7 @@ interface GameHUDProps {
     sellBus: (busId: string) => void;
     selectBus: (busId: string | null, follow?: boolean) => void;
     toggleFollowBus: () => void;
+    toggleCabinView: () => void;
     unlockTile: (tileKey: TileKey) => void;
     takeLoan: (tierId: LoanTierId) => void;
     repayLoan: (loanId: string) => void;
@@ -232,6 +234,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   selectStop,
   selectedBusId,
   followBus,
+  cabinView,
   plan,
   editingLineId,
   editInsertIndex,
@@ -300,6 +303,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       }
       if (e.code === 'KeyG') {
         toggleDebugGraph();
+      } else if (e.code === 'KeyC' && selectedBusId && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        actions.toggleCabinView();
       } else if (e.code === 'Space') {
         e.preventDefault();
         if (!multiplayer || multiplayer.isHost) {
@@ -308,6 +314,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       } else if (e.code === 'Escape') {
         if (searchOpen) {
           setSearchOpen(false);
+          return;
+        }
+        if (cabinView) {
+          actions.toggleCabinView();
           return;
         }
         if (plan.active) {
@@ -336,6 +346,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [
     actions,
+    cabinView,
     clearDebugProbe,
     editInsertIndex,
     editingLineId,
@@ -1752,6 +1763,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           selectedBus={selectedBus}
           isSelectedBusMine={isSelectedBusMine}
           followBus={followBus}
+          cabinView={cabinView}
           myLines={myLines}
           competitorLines={competitorLines}
           hiddenLineIds={hiddenLineSet}
@@ -1772,6 +1784,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           onCancelBlueprintPlan={actions.cancelBlueprintPlan}
           onAssignBus={actions.assignBus}
           onToggleFollowBus={actions.toggleFollowBus}
+          onToggleCabinView={actions.toggleCabinView}
           onSellBus={actions.sellBus}
           onSelectBus={actions.selectBus}
           onArmLineInsertAt={actions.armLineInsertAt}

@@ -34,6 +34,7 @@ interface BottomContextBarProps {
   selectedBus: GameHudSnapshot['buses'][number] | null;
   isSelectedBusMine: boolean;
   followBus: boolean;
+  cabinView: boolean;
   myLines: GameHudSnapshot['lines'];
   competitorLines: GameHudSnapshot['lines'];
   hiddenLineIds: ReadonlySet<string>;
@@ -54,6 +55,7 @@ interface BottomContextBarProps {
   onCancelBlueprintPlan: () => void;
   onAssignBus: (busId: string, lineId: string) => void;
   onToggleFollowBus: () => void;
+  onToggleCabinView: () => void;
   onSellBus: (busId: string) => void;
   onSelectBus: (busId: string | null, follow?: boolean) => void;
   onArmLineInsertAt: (index: number | null) => void;
@@ -71,6 +73,7 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   selectedBus,
   isSelectedBusMine,
   followBus,
+  cabinView,
   myLines,
   competitorLines,
   hiddenLineIds,
@@ -91,6 +94,7 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
   onCancelBlueprintPlan,
   onAssignBus,
   onToggleFollowBus,
+  onToggleCabinView,
   onSellBus,
   onSelectBus,
   onArmLineInsertAt,
@@ -489,6 +493,24 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
 
           <div className="flex items-center gap-1.5 pl-1 border-l border-slate-700/80">
             <button
+              onClick={onToggleCabinView}
+              title={
+                cabinView
+                  ? 'Выйти из вида кабины (C / Esc)'
+                  : 'Вид из кабины водителя (C · тяните экран, чтобы осмотреться)'
+              }
+              aria-label="Вид из кабины"
+              className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                cabinView
+                  ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
+                  : 'bg-slate-800 border-slate-700 text-slate-200 hover:border-emerald-400/60 hover:text-white'
+              }`}
+            >
+              <Eye className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">{cabinView ? 'Выйти из кабины' : 'Кабина'}</span>
+            </button>
+
+            <button
               onClick={onToggleFollowBus}
               title={
                 followBus
@@ -497,7 +519,7 @@ export const BottomContextBar: React.FC<BottomContextBarProps> = ({
               }
               aria-label="Следовать камерой"
               className={`p-2 rounded-xl border transition-colors cursor-pointer ${
-                followBus
+                followBus && !cabinView
                   ? 'bg-sky-500 text-slate-950 border-sky-400'
                   : 'bg-slate-800 border-slate-700 text-slate-300 hover:border-slate-500'
               }`}

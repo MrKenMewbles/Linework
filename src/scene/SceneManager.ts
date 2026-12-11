@@ -39,6 +39,7 @@ import {
 import {
   buildBusModel,
   createBusGeometryPool,
+  getVehicleCabinCamera,
   type BusGeometryPool,
 } from './builders/buildBusModel';
 import {
@@ -160,6 +161,7 @@ interface BusRenderEntry {
   selectionRing: THREE.Mesh;
   headlightBeamMesh: THREE.Mesh | null;
   updateLoad: (occupancy: number, capacity: number) => void;
+  setInteriorVisible: (visible: boolean) => void;
   dispose: () => void;
   x: number;
   y: number;
@@ -917,6 +919,19 @@ export class SceneManager {
   setFollowBus(follow: boolean): void {
     const followId = follow && this.selectedBusId ? this.selectedBusId : null;
     this.cameraRig.setFollowBus(followId);
+  }
+
+  setCabinView(enabled: boolean): void {
+    if (enabled && this.selectedBusId) {
+      const entry = this.busModels.get(this.selectedBusId);
+      this.cameraRig.setFollowBus(
+        this.selectedBusId,
+        entry ? { x: entry.x, z: entry.z } : undefined
+      );
+      this.cameraRig.setCabinView(true);
+    } else {
+      this.cameraRig.setCabinView(false);
+    }
   }
 
   setSelectedLineId(lineId: string | null): void {
@@ -1855,7 +1870,16 @@ export class SceneManager {
     aliveIds.clear();
     const smooth = 1 - Math.exp(-14 * dt);
     const camDist = this.cameraRig.getDistance();
+    const cabinBusId = this.cameraRig.isCabinViewActive()
+      ? this.cameraRig.getFollowBusId()
+      : null;
     const showHeadlightBeams = camDist <= 520;
+    const interiorLodDist = this.isMobile ? 105 : 130;
+    const interiorLodDistSq = interiorLodDist * interiorLodDist;
+    const allowAnyInterior = camDist <= interiorLodDist;
+    const camX = this.camera.position.x;
+    const camY = this.camera.position.y;
+    const camZ = this.camera.position.z;
     const suspensionActive =
       this.effectsEnabled &&
       camDist <= SUSPENSION_LOD_MAX_CAM_DIST &&
@@ -1916,6 +1940,7 @@ export class SceneManager {
           selectionRing,
           headlightBeamMesh: built.headlightBeamMesh,
           updateLoad: built.updateLoad,
+          setInteriorVisible: built.setInteriorVisible,
           dispose: () => {
             built.dispose();
           },
@@ -1943,6 +1968,22 @@ export class SceneManager {
 
       if (entry.headlightBeamMesh && entry.headlightBeamMesh.visible !== showHeadlightBeams) {
         entry.headlightBeamMesh.visible = showHeadlightBeams;
+      }
+
+      const isCabinBus = cabinBusId === p.id;
+      if (isCabinBus) {
+        entry.setInteriorVisible(true);
+      } else if (allowAnyInterior && shouldBeVisible) {
+        const dx = entry.x - camX;
+        const dy = entry.y - camY;
+        const dz = entry.z - camZ;
+        entry.setInteriorVisible(dx * dx + dy * dy + dz * dz <= interiorLodDistSq);
+      } else {
+        entry.setInteriorVisible(false);
+      }
+
+      if (entry.badgeSprite.visible === isCabinBus) {
+        entry.badgeSprite.visible = !isCabinBus;
       }
 
       entry.updateLoad(p.occupancy, p.capacity);
@@ -2016,10 +2057,11 @@ export class SceneManager {
         entry.pitchVel = 0;
       }
 
-      const isSelected = this.selectedBusId === p.id;
+      const isSelected = this.selectedBusId === p.id && !isCabinBus;
       const selChanged = entry.selectionRing.visible !== isSelected;
       entry.selectionRing.visible = isSelected;
 
+      const effectiveBodyScale = isCabinBus ? 1.0 : bodyScale;
       const nextBadgeH = 7.6 * badgeScale;
       const moved =
         newlyCreated ||
@@ -2030,7 +2072,7 @@ export class SceneManager {
         Math.abs(entry.angle - prevAngle) > 1e-4 ||
         Math.abs(entry.roll - prevRoll) > 1e-4 ||
         Math.abs(entry.pitch - prevPitch) > 1e-4 ||
-        Math.abs(bodyScale - prevBodyScale) > 1e-4 ||
+        Math.abs(effectiveBodyScale - prevBodyScale) > 1e-4 ||
         Math.abs(nextBadgeH - prevBadgeScale) > 1e-3;
 
       if (moved) {
@@ -2038,20 +2080,31 @@ export class SceneManager {
         entry.bodyGroup.rotation.y = -entry.angle;
         entry.bodyGroup.rotation.x = entry.roll;
         entry.bodyGroup.rotation.z = entry.pitch;
-        entry.bodyGroup.scale.setScalar(bodyScale);
+        entry.bodyGroup.scale.setScalar(effectiveBodyScale);
 
         if (isSelected) {
-          entry.selectionRing.scale.setScalar(bodyScale);
+          entry.selectionRing.scale.setScalar(effectiveBodyScale);
         }
 
         entry.badgeSprite.position.set(
           0,
-          4.4 * bodyScale + 4.4 * Math.min(badgeScale, 4.5),
+          4.4 * effectiveBodyScale + 4.4 * Math.min(badgeScale, 4.5),
           0
         );
         entry.badgeSprite.scale.set(22.5 * badgeScale, nextBadgeH, 1);
         // Targeted matrix update ONLY for moving/scaled vehicles (scene matrixWorldAutoUpdate is false)
         entry.group.updateMatrixWorld(true);
+      }
+
+      if (isCabinBus) {
+        if (!moved) {
+          entry.group.updateMatrixWorld(true);
+        }
+        this.cameraRig.updateCabinPose(
+          dt,
+          entry.bodyGroup.matrixWorld,
+          getVehicleCabinCamera(entry.modelId)
+        );
       }
     }
 
@@ -2299,7 +2352,9 @@ export class SceneManager {
 
       if (this.isPointerDown && this.primaryPointerId === e.pointerId) {
         this.draggedDistance += Math.hypot(dx, dy);
-        if (this.isRotating) {
+        if (this.cameraRig.isCabinViewActive()) {
+          this.cameraRig.applyCabinLook(dx, dy);
+        } else if (this.isRotating) {
           this.cameraRig.applyDragRotate(dx, dy);
         } else {
           if (this.draggedDistance > 8) {

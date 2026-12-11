@@ -31,8 +31,22 @@ export class CameraRig {
   private keysPressed = new Set<string>();
   private followBusId: string | null = null;
 
+  // First-person cabin view state (zero per-frame allocations)
+  private cabinView = false;
+  private cabinLookYaw = 0;
+  private cabinLookYawGoal = 0;
+  private cabinLookPitch = -0.05;
+  private cabinLookPitchGoal = -0.05;
+  private cabinFov = 66;
+  private readonly defaultFov: number;
+  private readonly cabinEyeBuf = new THREE.Vector3();
+  private readonly cabinLookBuf = new THREE.Vector3();
+  private readonly cabinForwardBuf = new THREE.Vector3();
+  private readonly cabinUpBuf = new THREE.Vector3();
+
   constructor(camera: THREE.PerspectiveCamera) {
     this.camera = camera;
+    this.defaultFov = camera.fov;
   }
 
   setMobilePitchLock(enabled: boolean): void {
@@ -49,7 +63,7 @@ export class CameraRig {
   }
 
   getDistance(): number {
-    return this.distance;
+    return this.isCabinViewActive() ? 12 : this.distance;
   }
 
   getYaw(): number {
@@ -68,11 +82,62 @@ export class CameraRig {
     return this.followBusId;
   }
 
+  isCabinViewActive(): boolean {
+    return this.cabinView && this.followBusId !== null;
+  }
+
+  setCabinView(enabled: boolean): void {
+    if (enabled && !this.followBusId) {
+      this.cabinView = false;
+      return;
+    }
+    this.cabinView = enabled;
+    if (enabled) {
+      this.cabinLookYaw = 0;
+      this.cabinLookYawGoal = 0;
+      this.cabinLookPitch = -0.05;
+      this.cabinLookPitchGoal = -0.05;
+      this.cabinFov = 66;
+    } else {
+      this.restoreOrbitCameraParams();
+    }
+  }
+
+  private restoreOrbitCameraParams(): void {
+    this.camera.up.set(0, 1, 0);
+    if (Math.abs(this.camera.fov - this.defaultFov) > 0.01) {
+      this.camera.fov = this.defaultFov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  applyCabinLook(dx: number, dy: number): void {
+    this.cabinLookYawGoal = THREE.MathUtils.clamp(
+      this.cabinLookYawGoal + dx * 0.0055,
+      -2.25,
+      2.25
+    );
+    this.cabinLookPitchGoal = THREE.MathUtils.clamp(
+      this.cabinLookPitchGoal - dy * 0.0045,
+      -0.48,
+      0.52
+    );
+  }
+
+  applyCabinWheel(deltaY: number): void {
+    const step = deltaY > 0 ? 3.5 : -3.5;
+    this.cabinFov = THREE.MathUtils.clamp(this.cabinFov + step, 48, 84);
+  }
+
   zoomBy(factor: number): void {
     this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 48, 1700);
   }
 
   applyWheel(deltaY: number): void {
+    if (this.isCabinViewActive()) {
+      this.applyCabinWheel(deltaY);
+      return;
+    }
     const factor = deltaY > 0 ? 1.12 : 0.89;
     this.distanceGoal = THREE.MathUtils.clamp(this.distanceGoal * factor, 48, 1750);
   }
@@ -85,6 +150,10 @@ export class CameraRig {
   }
 
   reset(): void {
+    if (this.cabinView) {
+      this.cabinView = false;
+      this.restoreOrbitCameraParams();
+    }
     this.targetGoal.set(0, 0, 0);
     this.yawGoal = -0.32;
     this.pitchGoal = this.mobilePitchLock
@@ -95,6 +164,10 @@ export class CameraRig {
 
   setFollowBus(busId: string | null, initialPos?: { x: number; z: number }): void {
     this.followBusId = busId;
+    if (!busId && this.cabinView) {
+      this.cabinView = false;
+      this.restoreOrbitCameraParams();
+    }
     if (busId && initialPos) {
       this.targetGoal.set(initialPos.x, 0, initialPos.z);
       if (this.distanceGoal > 360) {
@@ -104,13 +177,21 @@ export class CameraRig {
   }
 
   cancelFollowIfActive(onCanceled?: () => void): void {
-    if (this.followBusId) {
+    if (this.followBusId || this.cabinView) {
       this.followBusId = null;
+      if (this.cabinView) {
+        this.cabinView = false;
+        this.restoreOrbitCameraParams();
+      }
       onCanceled?.();
     }
   }
 
   applyDragRotate(dx: number, dy: number): void {
+    if (this.isCabinViewActive()) {
+      this.applyCabinLook(dx, dy);
+      return;
+    }
     this.yawGoal -= dx * 0.0055;
     if (this.mobilePitchLock) {
       this.pitchGoal = CameraRig.MOBILE_LOCKED_PITCH;
@@ -120,6 +201,10 @@ export class CameraRig {
   }
 
   applyDragPan(dx: number, dy: number): void {
+    if (this.isCabinViewActive()) {
+      this.applyCabinLook(dx, dy);
+      return;
+    }
     const panScale = this.distance * 0.00145;
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
@@ -173,29 +258,42 @@ export class CameraRig {
       this.keysPressed.has('KeyD') ||
       this.keysPressed.has('ArrowRight');
 
-    if (manualPan && this.followBusId) {
+    if (manualPan && (this.followBusId || this.cabinView)) {
       this.followBusId = null;
+      if (this.cabinView) {
+        this.cabinView = false;
+        this.restoreOrbitCameraParams();
+      }
       onFollowCanceled?.();
     }
 
-    if (this.keysPressed.has('KeyW') || this.keysPressed.has('ArrowUp')) {
-      this.targetGoal.x += forwardX * panSpeed;
-      this.targetGoal.z += forwardZ * panSpeed;
+    if (!this.isCabinViewActive()) {
+      if (this.keysPressed.has('KeyW') || this.keysPressed.has('ArrowUp')) {
+        this.targetGoal.x += forwardX * panSpeed;
+        this.targetGoal.z += forwardZ * panSpeed;
+      }
+      if (this.keysPressed.has('KeyS') || this.keysPressed.has('ArrowDown')) {
+        this.targetGoal.x -= forwardX * panSpeed;
+        this.targetGoal.z -= forwardZ * panSpeed;
+      }
+      if (this.keysPressed.has('KeyA') || this.keysPressed.has('ArrowLeft')) {
+        this.targetGoal.x -= rightX * panSpeed;
+        this.targetGoal.z -= rightZ * panSpeed;
+      }
+      if (this.keysPressed.has('KeyD') || this.keysPressed.has('ArrowRight')) {
+        this.targetGoal.x += rightX * panSpeed;
+        this.targetGoal.z += rightZ * panSpeed;
+      }
+      if (this.keysPressed.has('KeyQ')) this.yawGoal -= 1.2 * dt;
+      if (this.keysPressed.has('KeyE')) this.yawGoal += 1.2 * dt;
+    } else {
+      if (this.keysPressed.has('KeyQ')) {
+        this.cabinLookYawGoal = THREE.MathUtils.clamp(this.cabinLookYawGoal - 1.4 * dt, -2.25, 2.25);
+      }
+      if (this.keysPressed.has('KeyE')) {
+        this.cabinLookYawGoal = THREE.MathUtils.clamp(this.cabinLookYawGoal + 1.4 * dt, -2.25, 2.25);
+      }
     }
-    if (this.keysPressed.has('KeyS') || this.keysPressed.has('ArrowDown')) {
-      this.targetGoal.x -= forwardX * panSpeed;
-      this.targetGoal.z -= forwardZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyA') || this.keysPressed.has('ArrowLeft')) {
-      this.targetGoal.x -= rightX * panSpeed;
-      this.targetGoal.z -= rightZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyD') || this.keysPressed.has('ArrowRight')) {
-      this.targetGoal.x += rightX * panSpeed;
-      this.targetGoal.z += rightZ * panSpeed;
-    }
-    if (this.keysPressed.has('KeyQ')) this.yawGoal -= 1.2 * dt;
-    if (this.keysPressed.has('KeyE')) this.yawGoal += 1.2 * dt;
 
     if (this.followBusId) {
       const followed = getFollowedPos(this.followBusId);
@@ -203,6 +301,10 @@ export class CameraRig {
         this.targetGoal.set(followed.x, 0, followed.z);
       } else {
         this.followBusId = null;
+        if (this.cabinView) {
+          this.cabinView = false;
+          this.restoreOrbitCameraParams();
+        }
         onFollowCanceled?.();
       }
     }
@@ -213,31 +315,84 @@ export class CameraRig {
     this.pitch += (this.pitchGoal - this.pitch) * damp;
     this.distance += (this.distanceGoal - this.distance) * damp;
 
-    const horiz = Math.cos(this.pitch) * this.distance;
-    const camY = Math.sin(this.pitch) * this.distance;
-    this.camera.position.set(
-      this.target.x + Math.sin(this.yaw) * horiz,
-      camY,
-      this.target.z + Math.cos(this.yaw) * horiz
-    );
-    this.camera.lookAt(this.target);
+    if (!this.isCabinViewActive()) {
+      const horiz = Math.cos(this.pitch) * this.distance;
+      const camY = Math.sin(this.pitch) * this.distance;
+      this.camera.up.set(0, 1, 0);
+      this.camera.position.set(
+        this.target.x + Math.sin(this.yaw) * horiz,
+        camY,
+        this.target.z + Math.cos(this.yaw) * horiz
+      );
+      this.camera.lookAt(this.target);
 
-    const targetNear = Math.max(2, (this.distance - 130) * 0.06);
-    const targetFar = Math.max(3500, this.distance * 4.2);
-    if (
-      Math.abs(targetNear - this.camera.near) / Math.max(1e-4, this.camera.near) > 0.01 ||
-      Math.abs(targetFar - this.camera.far) / Math.max(1e-4, this.camera.far) > 0.01
-    ) {
-      this.camera.near = targetNear;
-      this.camera.far = targetFar;
-      this.camera.updateProjectionMatrix();
+      const targetNear = Math.max(2, (this.distance - 130) * 0.06);
+      const targetFar = Math.max(3500, this.distance * 4.2);
+      const fovChanged = Math.abs(this.camera.fov - this.defaultFov) > 0.01;
+      if (
+        fovChanged ||
+        Math.abs(targetNear - this.camera.near) / Math.max(1e-4, this.camera.near) > 0.01 ||
+        Math.abs(targetFar - this.camera.far) / Math.max(1e-4, this.camera.far) > 0.01
+      ) {
+        this.camera.fov = this.defaultFov;
+        this.camera.near = targetNear;
+        this.camera.far = targetFar;
+        this.camera.updateProjectionMatrix();
+      }
     }
 
-    const nextBand = getZoomBand(this.distance);
+    const effectiveDist = this.isCabinViewActive() ? 12 : this.distance;
+    const nextBand = getZoomBand(effectiveDist);
     const zoomBandChanged = nextBand !== this.currentZoomBand;
     if (zoomBandChanged) {
       this.currentZoomBand = nextBand;
     }
     return { zoomBandChanged, zoomBand: this.currentZoomBand };
+  }
+
+  /**
+   * Positions the camera inside the followed vehicle's driver cab using its up-to-date
+   * world matrix (called right after `updateBuses60Fps` for zero 1-frame jitter).
+   */
+  updateCabinPose(
+    dt: number,
+    bodyWorldMatrix: THREE.Matrix4,
+    localEye: [number, number, number]
+  ): void {
+    const damp = 1 - Math.exp(-14 * dt);
+    this.cabinLookYaw += (this.cabinLookYawGoal - this.cabinLookYaw) * damp;
+    this.cabinLookPitch += (this.cabinLookPitchGoal - this.cabinLookPitch) * damp;
+
+    this.cabinEyeBuf.set(localEye[0], localEye[1], localEye[2]).applyMatrix4(bodyWorldMatrix);
+
+    const cosP = Math.cos(this.cabinLookPitch);
+    const sinP = Math.sin(this.cabinLookPitch);
+    const cosY = Math.cos(this.cabinLookYaw);
+    const sinY = Math.sin(this.cabinLookYaw);
+    // Vehicle local axes: +X forward, +Y up, +Z right
+    this.cabinForwardBuf.set(cosP * cosY, sinP, cosP * sinY).transformDirection(bodyWorldMatrix);
+    this.cabinLookBuf.copy(this.cabinEyeBuf).addScaledVector(this.cabinForwardBuf, 25);
+
+    this.cabinUpBuf.set(0, 1, 0).transformDirection(bodyWorldMatrix);
+    this.camera.up.copy(this.cabinUpBuf);
+    this.camera.position.copy(this.cabinEyeBuf);
+    this.camera.lookAt(this.cabinLookBuf);
+
+    // Keep target synced to bus so shadows & tile LOD stay centered on the bus
+    this.target.set(this.cabinEyeBuf.x, 0, this.cabinEyeBuf.z);
+    this.targetGoal.set(this.cabinEyeBuf.x, 0, this.cabinEyeBuf.z);
+
+    const targetNear = 0.14;
+    const targetFar = 3800;
+    if (
+      Math.abs(this.camera.fov - this.cabinFov) > 0.01 ||
+      Math.abs(this.camera.near - targetNear) > 0.01 ||
+      Math.abs(this.camera.far - targetFar) > 1
+    ) {
+      this.camera.fov = this.cabinFov;
+      this.camera.near = targetNear;
+      this.camera.far = targetFar;
+      this.camera.updateProjectionMatrix();
+    }
   }
 }

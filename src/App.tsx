@@ -36,6 +36,7 @@ export default function App() {
     selectStop,
     selectedBusId,
     followBus,
+    cabinView,
     plan,
     editingLineId,
     editInsertIndex,
@@ -141,6 +142,7 @@ export default function App() {
           selectStop={selectStop}
           selectedBusId={selectedBusId}
           followBus={followBus}
+          cabinView={cabinView}
           plan={plan}
           editingLineId={editingLineId}
           editInsertIndex={editInsertIndex}
