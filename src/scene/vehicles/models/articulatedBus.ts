@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   LIVERY_SENTINEL,
+  addHollowBellowsJoint,
   addTrolleyPoles,
   addWheelPair,
   buildBusSection,
@@ -28,13 +29,14 @@ function buildArticulatedExterior(
   root.add(frontSec);
 
   for (let r = -1; r <= 1; r++) {
-    const rib = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, height * 0.9, width - 0.22 - Math.abs(r) * 0.05),
+    addHollowBellowsJoint(
+      root,
+      -0.4 + r * 0.48,
+      0.42,
+      height,
+      width - 0.22 - Math.abs(r) * 0.05,
       materials.busBellows
     );
-    rib.position.set(-0.4 + r * 0.48, 0.48 + (height * 0.9) / 2, 0);
-    rib.castShadow = false;
-    root.add(rib);
   }
 
   const rearSec = buildBusSection(7.4, width, height, LIVERY_SENTINEL, materials, pool, {

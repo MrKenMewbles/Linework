@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   LIVERY_SENTINEL,
+  addHollowBellowsJoint,
   addTramPantograph,
   buildBusSection,
   buildStandardInterior,
@@ -48,12 +49,7 @@ export const tramModernDefinition: BuilderVehicleDefinition = {
     root.add(rearSec);
 
     for (const gx of [3.95, -3.95]) {
-      const joint = new THREE.Mesh(
-        new THREE.BoxGeometry(1.15, height * 0.92, width - 0.22),
-        materials.busBellows
-      );
-      joint.position.set(gx, 0.48 + (height * 0.92) / 2, 0);
-      root.add(joint);
+      addHollowBellowsJoint(root, gx, 1.15, height, width - 0.22, materials.busBellows);
     }
 
     addTramPantograph(root, 0.15, 0.45 + height + 0.28, materials);

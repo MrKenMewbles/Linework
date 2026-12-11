@@ -282,19 +282,29 @@ export function addTramPantograph(
   parent.add(pan);
 }
 
-function createSculptedHullGeometry(
+function buildHollowSideWallShape(
   length: number,
-  width: number,
   height: number,
   isFront: boolean,
   isRear: boolean,
-  noseRake = 0.78
-): THREE.ExtrudeGeometry {
+  noseRake: number,
+  isTram: boolean
+): {
+  shape: THREE.Shape;
+  winStartX: number;
+  winEndX: number;
+  winBotY: number;
+  winTopY: number;
+  frontBeltX: number;
+  frontRoofX: number;
+  beltY: number;
+} {
   const halfL = length * 0.5;
   const baseY = 0.45;
   const topY = baseY + height;
-  const frontBottomX = isFront ? halfL + 0.25 : halfL;
-  const frontBeltX = isFront ? halfL + 0.2 : halfL;
+  const beltY = baseY + height * 0.34;
+  const frontBottomX = isFront ? halfL + 0.2 : halfL;
+  const frontBeltX = isFront ? halfL + 0.18 : halfL;
   const frontRoofX = isFront ? halfL - noseRake : halfL;
   const rearX = -halfL;
 
@@ -302,7 +312,7 @@ function createSculptedHullGeometry(
   shape.moveTo(rearX, baseY);
   shape.lineTo(frontBottomX, baseY);
   if (isFront) {
-    shape.lineTo(frontBeltX, baseY + height * 0.34);
+    shape.lineTo(frontBeltX, beltY);
     shape.lineTo(frontRoofX, topY);
   } else {
     shape.lineTo(frontBottomX, topY);
@@ -315,17 +325,23 @@ function createSculptedHullGeometry(
   }
   shape.closePath();
 
-  const extrudeDepth = width - 0.1;
-  const geo = new THREE.ExtrudeGeometry(shape, {
-    depth: extrudeDepth,
-    bevelEnabled: true,
-    bevelThickness: 0.05,
-    bevelSize: 0.05,
-    bevelSegments: 2,
-    curveSegments: 1,
-  });
-  geo.translate(0, 0, -extrudeDepth * 0.5);
-  return geo;
+  const winStartX = isRear && !isTram ? -halfL + Math.min(1.3, length * 0.18) : -halfL + 0.32;
+  const winEndX = isFront ? halfL - noseRake - 0.12 : halfL - 0.26;
+  const winH = height * 0.46;
+  const winBotY = beltY + 0.04;
+  const winTopY = Math.min(topY - 0.2, winBotY + winH);
+
+  if (winEndX - winStartX > 0.6 && winTopY - winBotY > 0.4) {
+    const hole = new THREE.Path();
+    hole.moveTo(winStartX, winBotY);
+    hole.lineTo(winStartX, winTopY);
+    hole.lineTo(winEndX, winTopY);
+    hole.lineTo(winEndX, winBotY);
+    hole.closePath();
+    shape.holes.push(hole);
+  }
+
+  return { shape, winStartX, winEndX, winBotY, winTopY, frontBeltX, frontRoofX, beltY };
 }
 
 export function buildBusSection(
@@ -357,54 +373,98 @@ export function buildBusSection(
 
   const section = new THREE.Group();
   const halfL = length * 0.5;
+  const halfW = width * 0.5;
   const baseY = 0.45;
   const topY = baseY + height;
+  const outerT = 0.05;
+  const innerT = 0.025;
+  const innerHalfW = halfW - outerT - innerT;
 
-  const hullGeo = createSculptedHullGeometry(length, width, height, isFront, isRear, noseRake);
-  const hull = new THREE.Mesh(hullGeo, liveryMat);
-  hull.castShadow = false;
-  hull.receiveShadow = true;
-  section.add(hull);
+  const { shape, winStartX, winEndX, winBotY, winTopY, frontBeltX, frontRoofX, beltY } =
+    buildHollowSideWallShape(length, height, isFront, isRear, noseRake, isTram);
 
-  if (isTram) {
-    const stripe = new THREE.Mesh(
-      new THREE.BoxGeometry(length * 0.94, 0.32, width + 0.03),
-      materials.busRoof
-    );
-    stripe.position.set(0, baseY + height * 0.38, 0);
-    section.add(stripe);
+  // True hollow left & right side walls (outer livery + inner light cabin lining)
+  const outerWallGeo = new THREE.ExtrudeGeometry(shape, {
+    depth: outerT,
+    bevelEnabled: false,
+    curveSegments: 1,
+  });
+  const innerWallGeo = new THREE.ExtrudeGeometry(shape, {
+    depth: innerT,
+    bevelEnabled: false,
+    curveSegments: 1,
+  });
+
+  for (const isRight of [true, false]) {
+    const outerMesh = new THREE.Mesh(outerWallGeo, liveryMat);
+    outerMesh.position.z = isRight ? halfW - outerT : -halfW;
+    outerMesh.receiveShadow = true;
+    section.add(outerMesh);
+
+    const innerMesh = new THREE.Mesh(innerWallGeo, STD_INT_WALL);
+    innerMesh.position.z = isRight ? innerHalfW : -(halfW - outerT);
+    section.add(innerMesh);
   }
 
-  const roofStartX = isRear ? -halfL + 0.2 : -halfL + 0.08;
-  const roofEndX = isFront ? halfL - noseRake - 0.14 : halfL - 0.08;
-  const roofLen = Math.max(1.2, roofEndX - roofStartX);
+  // Roof skin & underbody chassis pan
+  const roofStartX = isRear ? -halfL + 0.14 : -halfL;
+  const roofEndX = isFront ? frontRoofX : halfL;
+  const roofSkinLen = Math.max(1.2, roofEndX - roofStartX);
+  const roofSkin = new THREE.Mesh(
+    new THREE.BoxGeometry(roofSkinLen, 0.07, width - 0.02),
+    liveryMat
+  );
+  roofSkin.position.set((roofStartX + roofEndX) * 0.5, topY - 0.035, 0);
+  section.add(roofSkin);
+
+  const roofCapLen = Math.max(1.0, roofSkinLen - 0.2);
   const roofCap = new THREE.Mesh(
-    new THREE.BoxGeometry(roofLen, 0.15, width - 0.32),
+    new THREE.BoxGeometry(roofCapLen, 0.14, width - 0.3),
     materials.busRoof
   );
-  roofCap.position.set((roofStartX + roofEndX) * 0.5, topY + 0.075, 0);
+  roofCap.position.set((roofStartX + roofEndX) * 0.5, topY + 0.07, 0);
   section.add(roofCap);
 
-  const winStartX = isRear && !isTram ? -halfL + Math.min(1.4, length * 0.2) : -halfL + 0.32;
-  const winEndX = isFront ? halfL - noseRake - 0.1 : halfL - 0.26;
-  const winLen = Math.max(1.0, winEndX - winStartX);
-  const winH = height * 0.44;
-  const winY = baseY + height * 0.65;
-
-  const sideWindow = new THREE.Mesh(
-    new THREE.BoxGeometry(winLen, winH, width + 0.04),
-    GLASS_SENTINEL
+  const underbody = new THREE.Mesh(
+    new THREE.BoxGeometry(length, 0.04, width - 0.06),
+    materials.busTrim
   );
-  sideWindow.position.set((winStartX + winEndX) * 0.5, winY, 0);
-  section.add(sideWindow);
+  underbody.position.set(0, baseY + 0.02, 0);
+  section.add(underbody);
 
+  if (isTram) {
+    const stripeGeo = new THREE.BoxGeometry(length * 0.94, 0.3, 0.02);
+    for (const side of [-1, 1]) {
+      const stripe = new THREE.Mesh(stripeGeo, materials.busRoof);
+      stripe.position.set(0, baseY + height * 0.24, side * (halfW + 0.008));
+      section.add(stripe);
+    }
+  }
+
+  // Thin left & right side window panes (GLASS_SENTINEL: translucent close, opaque far)
+  const winLen = Math.max(1.0, winEndX - winStartX);
+  const winH = Math.max(0.4, winTopY - winBotY);
+  const winMidX = (winStartX + winEndX) * 0.5;
+  const winMidY = (winBotY + winTopY) * 0.5;
+
+  const sidePaneGeo = new THREE.PlaneGeometry(winLen, winH);
+  for (const isRight of [true, false]) {
+    const pane = new THREE.Mesh(sidePaneGeo, GLASS_SENTINEL);
+    pane.position.set(winMidX, winMidY, isRight ? halfW - 0.03 : -(halfW - 0.03));
+    if (!isRight) pane.rotation.y = Math.PI;
+    section.add(pane);
+  }
+
+  // Side-only window mullions (never slice across the cabin aisle)
   const mullionCount = Math.max(2, Math.floor(winLen / 2.3));
-  const mullionGeo = new THREE.BoxGeometry(0.13, winH + 0.03, width + 0.07);
+  const mullionGeo = new THREE.BoxGeometry(0.11, winH + 0.03, 0.065);
   for (let i = 1; i < mullionCount; i++) {
     const mx = winStartX + (i / mullionCount) * winLen;
-    const mullion = new THREE.Mesh(mullionGeo, materials.busTrim);
-    mullion.position.set(mx, winY, 0);
-    section.add(mullion);
+    for (const side of [-1, 1]) {
+      const mullion = new THREE.Mesh(mullionGeo, materials.busTrim);
+      mullion.position.set(mx, winMidY, side * (halfW - 0.025));
+      section.add(mullion);
+    }
   }
 
   if (hasHvac) {
@@ -435,55 +495,100 @@ export function buildBusSection(
   }
 
   if (isFront) {
-    const rakeDx = noseRake + 0.2;
-    const rakeDy = height * 0.66;
+    const rakeDx = frontBeltX - frontRoofX;
+    const rakeDy = topY - beltY;
     const rakeAngle = Math.atan2(rakeDx, rakeDy);
-    const windLen = Math.hypot(rakeDx, rakeDy);
+    const windTotalLen = Math.hypot(rakeDx, rakeDy);
+
+    // Lower front apron (below windshield beltline)
+    const apronH = beltY - baseY;
+    const apron = new THREE.Mesh(
+      new THREE.BoxGeometry(0.14, apronH, width - 0.06),
+      liveryMat
+    );
+    apron.position.set(frontBeltX - 0.05, baseY + apronH * 0.5, 0);
+    section.add(apron);
+
+    const apronInner = new THREE.Mesh(
+      new THREE.BoxGeometry(0.03, apronH - 0.04, width - 0.15),
+      STD_INT_WALL
+    );
+    apronInner.position.set(frontBeltX - 0.13, baseY + apronH * 0.5, 0);
+    section.add(apronInner);
+
+    // Thin sloped PlaneGeometry windshield (clear to see through in cabin view!)
+    const hdrFrac = 0.2;
+    const wsLen = windTotalLen * (1 - hdrFrac);
+    const wsMidFrac = (1 - hdrFrac) * 0.5;
+    const wsMidX = frontBeltX - rakeDx * wsMidFrac;
+    const wsMidY = beltY + rakeDy * wsMidFrac;
 
     const windshield = new THREE.Mesh(
-      new THREE.BoxGeometry(0.15, windLen * 0.88, width - 0.2),
+      new THREE.PlaneGeometry(width - 0.18, wsLen),
       GLASS_SENTINEL
     );
-    windshield.position.set(
-      halfL + 0.2 - rakeDx * 0.5 + 0.04,
-      baseY + height * 0.34 + rakeDy * 0.5,
-      0
-    );
-    windshield.rotation.z = rakeAngle;
+    windshield.position.set(wsMidX, wsMidY, 0);
+    windshield.rotation.order = 'YXZ';
+    windshield.rotation.y = Math.PI / 2;
+    windshield.rotation.x = -rakeAngle;
     section.add(windshield);
 
+    // Upper destination header box above windshield
+    const hdrLen = windTotalLen * hdrFrac + 0.04;
+    const hdrMidFrac = 1 - hdrFrac * 0.5;
+    const hdrMidX = frontBeltX - rakeDx * hdrMidFrac;
+    const hdrMidY = beltY + rakeDy * hdrMidFrac;
+    const hdrBox = new THREE.Mesh(
+      new THREE.BoxGeometry(0.12, hdrLen, width - 0.1),
+      materials.busTrim
+    );
+    hdrBox.position.set(hdrMidX - 0.03, hdrMidY, 0);
+    hdrBox.rotation.z = rakeAngle;
+    section.add(hdrBox);
+
     const destDisplay = new THREE.Mesh(
-      new THREE.BoxGeometry(0.18, 0.3, width * 0.62),
+      new THREE.BoxGeometry(0.05, Math.min(0.28, hdrLen * 0.7), width * 0.62),
       materials.busLedDisplay
     );
-    destDisplay.position.set(halfL - noseRake + 0.15, topY - 0.24, 0);
+    destDisplay.position.set(hdrMidX + 0.04, hdrMidY, 0);
     destDisplay.rotation.z = rakeAngle;
     section.add(destDisplay);
 
+    // Left & right sloped A-pillars framing the windshield
+    const pillarGeo = new THREE.BoxGeometry(0.09, windTotalLen, 0.09);
+    const pilMidX = (frontBeltX + frontRoofX) * 0.5;
+    const pilMidY = (beltY + topY) * 0.5;
+    for (const side of [-1, 1]) {
+      const pillar = new THREE.Mesh(pillarGeo, materials.busTrim);
+      pillar.position.set(pilMidX, pilMidY, side * (halfW - 0.055));
+      pillar.rotation.z = rakeAngle;
+      section.add(pillar);
+    }
+
     const frontBumper = new THREE.Mesh(
-      new THREE.BoxGeometry(0.32, 0.44, width + 0.08),
+      new THREE.BoxGeometry(0.32, 0.42, width + 0.08),
       materials.busTrim
     );
-    frontBumper.position.set(halfL + 0.24, baseY + 0.22, 0);
+    frontBumper.position.set(frontBeltX + 0.06, baseY + 0.21, 0);
     section.add(frontBumper);
 
-    const headGeo = new THREE.BoxGeometry(0.2, 0.26, 0.44);
+    const headGeo = new THREE.BoxGeometry(0.18, 0.24, 0.42);
     for (const side of [-1, 1]) {
       const hl = new THREE.Mesh(headGeo, materials.busHeadlight);
-      hl.position.set(halfL + 0.28, baseY + 0.6, side * (width * 0.34));
+      hl.position.set(frontBeltX + 0.08, baseY + 0.56, side * (width * 0.34));
       section.add(hl);
     }
 
     if (!isTram) {
-      const armGeo = new THREE.BoxGeometry(0.45, 0.1, 0.32);
-      const mirrorGeo = new THREE.BoxGeometry(0.15, 0.42, 0.18);
+      const armGeo = new THREE.BoxGeometry(0.45, 0.08, 0.3);
+      const mirrorGeo = new THREE.BoxGeometry(0.12, 0.42, 0.16);
       for (const side of [-1, 1]) {
         const arm = new THREE.Mesh(armGeo, materials.busTrim);
-        arm.position.set(halfL + 0.1, baseY + height * 0.58, side * (width * 0.5 + 0.12));
+        arm.position.set(frontBeltX - 0.05, baseY + height * 0.58, side * (halfW + 0.12));
         section.add(arm);
 
         const mirror = new THREE.Mesh(mirrorGeo, materials.busTrim);
-        mirror.position.set(halfL + 0.28, baseY + height * 0.52, side * (width * 0.5 + 0.26));
+        mirror.position.set(frontBeltX + 0.14, baseY + height * 0.52, side * (halfW + 0.25));
         section.add(mirror);
       }
     }
@@ -495,6 +600,21 @@ export function buildBusSection(
   }
 
   if (isRear) {
+    const rearWallH = height - 0.08;
+    const rearOuter = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, rearWallH, width - 0.06),
+      liveryMat
+    );
+    rearOuter.position.set(-halfL + 0.04, baseY + rearWallH * 0.5, 0);
+    section.add(rearOuter);
+
+    const rearInner = new THREE.Mesh(
+      new THREE.BoxGeometry(0.03, rearWallH - 0.06, width - 0.15),
+      STD_INT_WALL
+    );
+    rearInner.position.set(-halfL + 0.095, baseY + rearWallH * 0.5, 0);
+    section.add(rearInner);
+
     const rearBumper = new THREE.Mesh(
       new THREE.BoxGeometry(0.3, 0.46, width + 0.08),
       materials.busTrim
@@ -534,6 +654,38 @@ export function buildBusSection(
   }
 
   return section;
+}
+
+/**
+ * Adds a hollow accordion bellows joint (left/right walls + roof + floor, open aisle inside)
+ * so articulated buses and multi-section trams have an unobstructed interior passageway.
+ */
+export function addHollowBellowsJoint(
+  parent: THREE.Group,
+  xCenter: number,
+  lengthX: number,
+  height: number,
+  width: number,
+  mat: THREE.Material
+): void {
+  const baseY = 0.48;
+  const wallT = 0.09;
+  const halfW = width * 0.5;
+  const h = height * 0.92;
+
+  for (const side of [-1, 1]) {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(lengthX, h, wallT), mat);
+    wall.position.set(xCenter, baseY + h * 0.5, side * (halfW - wallT * 0.5));
+    parent.add(wall);
+  }
+
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(lengthX, wallT, width), mat);
+  roof.position.set(xCenter, baseY + h - wallT * 0.5, 0);
+  parent.add(roof);
+
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(lengthX, wallT, width), mat);
+  floor.position.set(xCenter, baseY + wallT * 0.5, 0);
+  parent.add(floor);
 }
 
 const STD_INT_FLOOR = makeOpaqueTag(0x2f3744);
