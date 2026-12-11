@@ -63,3 +63,17 @@ All 3D vehicles are registered in `src/scene/vehicles/registry.ts` and baked onc
   - `README.md` — player & developer overview, quick start, controls, architecture.
   - `docs/ECONOMY_DESIGN.md` — authoritative economic & simulation balance math (all constants live in `src/core/config/balance.ts`).
   - `docs/TODO_BACKLOG.md` — unified backlog of planned features and improvements.
+
+## 6. Visual Verification (Browser)
+
+- **When required:** Run a browser visual check after any visual or rendering change in `src/scene/` (3D scene, lighting, materials, camera), `src/scene/vehicles/` (vehicle models, doors, lights, suspension, cabin view), `src/ui/` (layout, HUD, modals, styling), or when debugging visual issues. Not required for pure headless logic/simulation changes in `src/core/` or automated tests.
+- **How to verify (when browser tools are available in the session):**
+  1. Ensure the local dev server is running (`npm run dev` on port `3000`; use daemon/background mode so it stays alive).
+  2. Open the target view via the built-in `browser` subagent (`invoke_subagent` with `TypeName: "browser"`) and/or Chrome DevTools MCP (`chrome-devtools-plugin`: `new_page`, `navigate_page`, `list_console_messages`, `take_screenshot`):
+     - Main app / HUD / 3D city: `http://localhost:3000`
+     - All 3D vehicle models, doors, signals, LOD & cabin view: `http://localhost:3000/?showroom=1` (when showroom is present)
+  3. Inspect browser console logs for runtime/WebGL errors and review screenshots before marking a visual task complete.
+- **When browser tools are unavailable (or `/browser` is required):**
+  - Agents cannot invoke the `/browser` slash command directly. Never claim a visual change "looks good" blindly; instead, explicitly ask the user to run `/browser`, providing the exact URL (`http://localhost:3000` or `http://localhost:3000/?showroom=1`) and a short checklist of what to verify on screen.
+- **Honest fallback:** If the dev server cannot be started or browser inspection is unavailable, explicitly report in the final response that visual verification was not performed.
+
