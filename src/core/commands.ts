@@ -105,6 +105,7 @@ export type GameCommand =
   | { type: 'DELETE_LINE'; companyId: string; lineId: string }
   | { type: 'BUY_BUS'; companyId: string; modelId: BusModelId; lineId: string }
   | { type: 'ASSIGN_BUS'; companyId: string; busId: string; lineId: string }
+  | { type: 'SET_BUS_DEPOT_STATE'; companyId: string; busId: string; parked: boolean }
   | { type: 'SELL_BUS'; companyId: string; busId: string }
   | {
       type: 'BUILD_DEPOT';
@@ -123,6 +124,7 @@ export type GameCommand =
   | { type: 'REPAY_LOAN'; companyId: string; loanId: string }
   | { type: 'BUILD_BUS_LANE'; companyId: string; lineId: string; edgeIds?: string[] }
   | { type: 'CLAIM_CRISIS_GRANT'; companyId: string }
+  | { type: 'SET_HIDE_COMPETITOR_ANALYTICS'; companyId: string; hidden: boolean }
   | { type: 'SET_SPEED'; companyId: string; speed: SimSpeed };
 
 export interface CommandResult {

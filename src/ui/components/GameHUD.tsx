@@ -139,6 +139,8 @@ interface GameHUDProps {
     removeStop: (stopId: string) => void;
     buyBus: (modelId: BusModelId, lineId: string) => void;
     assignBus: (busId: string, lineId: string) => void;
+    setBusDepotState: (busId: string, parked: boolean) => void;
+    setHideCompetitorAnalytics: (hidden: boolean) => void;
     sellBus: (busId: string) => void;
     selectBus: (busId: string | null, follow?: boolean) => void;
     toggleFollowBus: () => void;
@@ -1368,6 +1370,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       lines={myLines}
                       selectedBusId={selectedBusId}
                       onSelectBus={actions.selectBus}
+                      onAssignBus={actions.assignBus}
+                      onSetBusDepotState={actions.setBusDepotState}
                       onSellBus={actions.sellBus}
                     />
                   </div>
@@ -1400,6 +1404,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     onlineCount={onlineCount}
                     onCopyInviteLink={actions.copyInviteLink}
                     onSetCompanyColor={actions.setCompanyColor}
+                    onSetHideCompetitorAnalytics={actions.setHideCompetitorAnalytics}
                   />
                 )}
               </div>
@@ -1578,6 +1583,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   setOpenPanel(null);
                   actions.selectBus(id, follow);
                 }}
+                onAssignBus={actions.assignBus}
+                onSetBusDepotState={actions.setBusDepotState}
                 onSellBus={actions.sellBus}
               />
             </div>
@@ -1698,6 +1705,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                         onlineCount={onlineCount}
                         onCopyInviteLink={actions.copyInviteLink}
                         onSetCompanyColor={actions.setCompanyColor}
+                        onSetHideCompetitorAnalytics={actions.setHideCompetitorAnalytics}
                       />
                     </div>
                   )}

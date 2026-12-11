@@ -168,18 +168,22 @@ export interface ModeSplitAttributionStep {
 export interface ModeSplitAttribution {
   /** Reference transit share (%) for a neutral baseline bus (10 min headway, base fare, no traffic) */
   baselinePct: number;
+  /** Short human-readable explanation of why the corridor baseline is at this level (e.g. length/distance) */
+  baselineDetail?: string;
   /** Resulting transit share (%) after applying all active factors */
   finalPct: number;
   steps: ModeSplitAttributionStep[];
 }
 
 export interface ModeSplitDetailedAnalytics {
-  scope: 'line' | 'network';
+  scope: 'line' | 'network' | 'room';
   targetLineId?: string;
   targetLineCode?: string;
   targetLineName?: string;
   targetLineColor?: string;
   targetMode?: TransitMode;
+  targetCompanyId?: string;
+  targetCompanyName?: string;
   hasActiveService: boolean;
   isBroken: boolean;
   busCount: number;
@@ -657,6 +661,10 @@ export interface BusState {
   shiftState?: BusShiftState;
   /** Assigned or target depot ID */
   depotId?: string;
+  /** True when the player manually sent this vehicle to the depot (ignores auto-schedule deploy) */
+  manualDepotHold?: boolean;
+  /** Simulation timestamp (sec) when this vehicle was purchased (for Fleet sorting) */
+  purchasedAtSimSec?: number;
 }
 
 export type DemandLevel = 'low' | 'medium' | 'high';
@@ -793,6 +801,8 @@ export interface CityConfig {
   playerName?: string;
   /** Optional player company hex color (#rrggbb) */
   playerColor?: string;
+  /** When true in multiplayer, hides detailed analytics of rival companies */
+  hideCompetitorAnalytics?: boolean;
 }
 
 export interface WorldState {
@@ -801,6 +811,8 @@ export interface WorldState {
   day: number;
   speed: SimSpeed;
   allowInterCompanyTransfers: boolean;
+  /** Host-controlled multiplayer privacy setting: hides rival analytics when true */
+  hideCompetitorAnalytics?: boolean;
   tiles: Record<TileKey, NormalizedTileData>;
   roadGraph: RoadGraph;
   demandCells: DemandCell[];
@@ -949,6 +961,8 @@ export interface BusHudInfo {
   todayCostCents: number;
   todayBoardings: number;
   shiftState?: BusShiftState;
+  manualDepotHold?: boolean;
+  purchasedAtSimSec?: number;
 }
 
 export interface CompetitorHudInfo {
@@ -979,6 +993,8 @@ export interface GameHudSnapshot {
   /** Live rush-hour traffic level (0..1) */
   rushHourLevel: number;
   speed: SimSpeed;
+  /** Host-controlled multiplayer flag: hides rival companies' detailed analytics */
+  hideCompetitorAnalytics?: boolean;
   companyId: string;
   companyName: string;
   companyColor: string;

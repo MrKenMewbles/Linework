@@ -1318,7 +1318,31 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       });
     },
     assignBus: (busId: string, lineId: string) =>
-      void sendCommand({ type: 'ASSIGN_BUS', busId, lineId }),
+      void sendCommand({ type: 'ASSIGN_BUS', busId, lineId }).then((res) => {
+        if (res.ok) {
+          pushToast('Транспорт переведён на выбранную линию', 'success');
+        }
+      }),
+    setBusDepotState: (busId: string, parked: boolean) =>
+      void sendCommand({ type: 'SET_BUS_DEPOT_STATE', busId, parked }).then((res) => {
+        if (res.ok) {
+          pushToast(
+            parked ? 'Транспорт снят с линии и направлен в депо' : 'Транспорт возвращается на линию',
+            'info'
+          );
+        }
+      }),
+    setHideCompetitorAnalytics: (hidden: boolean) =>
+      void sendCommand({ type: 'SET_HIDE_COMPETITOR_ANALYTICS', hidden }).then((res) => {
+        if (res.ok) {
+          pushToast(
+            hidden
+              ? 'Аналитика соперников скрыта для участников комнаты'
+              : 'Аналитика соперников открыта для участников комнаты',
+            'info'
+          );
+        }
+      }),
     sellBus: (busId: string) => {
       void sendCommand({ type: 'SELL_BUS', busId }).then((res) => {
         if (res.ok && selectedBusRef.current === busId) {

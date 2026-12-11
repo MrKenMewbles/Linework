@@ -82,6 +82,7 @@ import {
   handleClaimCrisisGrant,
   handleRepayLoan,
   handleSellBus,
+  handleSetBusDepotState,
   handleSetSpeed,
   handleTakeLoan,
   handleUnlockTile,
@@ -176,6 +177,7 @@ export class CoreEngine {
       day: 1,
       speed: 1,
       allowInterCompanyTransfers: true,
+      hideCompetitorAnalytics: Boolean(city.hideCompetitorAnalytics),
       tiles: tileMap,
       roadGraph,
       demandCells,
@@ -292,10 +294,29 @@ export class CoreEngine {
     return computeLineEditDemandOverlay(this.state, this.router, lineId);
   }
 
-  getModeSplitAnalytics(lineId: string | null, companyId = this.activeCompanyId): ModeSplitDetailedAnalytics {
-    if (lineId) {
-      const lineSplit = computeLineModeSplitAnalytics(this.state, this.router, lineId);
-      if (lineSplit) return lineSplit;
+  getModeSplitAnalytics(
+    targetKey: string | null,
+    companyId = this.activeCompanyId
+  ): ModeSplitDetailedAnalytics {
+    if (targetKey === 'room') {
+      return computeNetworkModeSplitAnalytics(this.state, this.router, null);
+    }
+    if (targetKey && targetKey.startsWith('company:')) {
+      const targetCompId = targetKey.slice('company:'.length);
+      if (this.state.hideCompetitorAnalytics && targetCompId !== companyId) {
+        return computeNetworkModeSplitAnalytics(this.state, this.router, companyId);
+      }
+      if (this.state.companies[targetCompId]) {
+        return computeNetworkModeSplitAnalytics(this.state, this.router, targetCompId);
+      }
+      return computeNetworkModeSplitAnalytics(this.state, this.router, companyId);
+    }
+    if (targetKey) {
+      const targetLine = this.state.lines[targetKey];
+      if (targetLine && (!this.state.hideCompetitorAnalytics || targetLine.companyId === companyId)) {
+        const lineSplit = computeLineModeSplitAnalytics(this.state, this.router, targetKey);
+        if (lineSplit) return lineSplit;
+      }
     }
     return computeNetworkModeSplitAnalytics(this.state, this.router, companyId);
   }
@@ -517,6 +538,10 @@ export class CoreEngine {
           company.cashCents -= costCents;
         }
         const id = this.nextId('depot');
+        const sharedMaintLevel = ownedDepots.reduce(
+          (max, d) => Math.max(max, d.maintenanceLevel),
+          0
+        );
         this.state.depots[id] = {
           id,
           companyId: company.id,
@@ -528,27 +553,36 @@ export class CoreEngine {
           footprint: evalRes.footprint ?? cmd.footprint,
           heightMeters: evalRes.heightMeters ?? cmd.heightMeters,
           level: 1,
-          maintenanceLevel: 0,
+          maintenanceLevel: sharedMaintLevel,
           dispatchLevel: 0,
         };
         return { ok: true, createdId: id };
       }
       case 'UPGRADE_DEPOT': {
-        const depot = this.state.depots?.[cmd.depotId];
+        const ownedDepots = Object.values(this.state.depots ?? {}).filter(
+          (d) => d.companyId === company.id
+        );
+        const depot =
+          this.state.depots?.[cmd.depotId] ??
+          (cmd.upgrade === 'maintenance' ? ownedDepots[0] : undefined);
         if (!depot) return { ok: false, reason: 'Депо не найдено' };
         if (depot.companyId !== company.id) return { ok: false, reason: 'Нельзя улучшать чужое депо' };
         const isSandbox = getDifficultyPreset(this.state.city.difficulty).infiniteCash;
         let baseCost = 0;
+        const companyMaintLevel = ownedDepots.reduce(
+          (max, d) => Math.max(max, d.maintenanceLevel),
+          0
+        );
         if (cmd.upgrade === 'capacity') {
           if (depot.level >= DEPOT_CONFIG.capacityByLevel.length) {
             return { ok: false, reason: 'Максимальная вместимость депо уже достигнута' };
           }
           baseCost = DEPOT_CONFIG.capacityUpgradeCostsCents[depot.level - 1] ?? 0;
         } else if (cmd.upgrade === 'maintenance') {
-          if (depot.maintenanceLevel >= DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1) {
-            return { ok: false, reason: 'Ремзона уже на максимальном уровне' };
+          if (companyMaintLevel >= DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1) {
+            return { ok: false, reason: 'Общая мастерская парка уже на максимальном уровне' };
           }
-          baseCost = DEPOT_CONFIG.maintenanceUpgradeCostsCents[depot.maintenanceLevel] ?? 0;
+          baseCost = DEPOT_CONFIG.maintenanceUpgradeCostsCents[companyMaintLevel] ?? 0;
         } else if (cmd.upgrade === 'dispatch') {
           if (depot.dispatchLevel >= DEPOT_CONFIG.dispatchSpeedMultByLevel.length - 1) {
             return { ok: false, reason: 'Выезд из депо уже на максимальном уровне' };
@@ -565,8 +599,10 @@ export class CoreEngine {
           company.cashCents -= costCents;
         }
         if (cmd.upgrade === 'capacity') depot.level += 1;
-        else if (cmd.upgrade === 'maintenance') depot.maintenanceLevel += 1;
-        else if (cmd.upgrade === 'dispatch') depot.dispatchLevel += 1;
+        else if (cmd.upgrade === 'maintenance') {
+          const nextMaint = companyMaintLevel + 1;
+          for (const d of ownedDepots) d.maintenanceLevel = nextMaint;
+        } else if (cmd.upgrade === 'dispatch') depot.dispatchLevel += 1;
         return { ok: true };
       }
       case 'DELETE_LINE':
@@ -575,6 +611,8 @@ export class CoreEngine {
         return handleBuyBus(ctx, company, cmd);
       case 'ASSIGN_BUS':
         return handleAssignBus(ctx, company, cmd);
+      case 'SET_BUS_DEPOT_STATE':
+        return handleSetBusDepotState(ctx, company, cmd);
       case 'SELL_BUS':
         return handleSellBus(ctx, company, cmd);
       case 'UNLOCK_TILE':
@@ -587,6 +625,9 @@ export class CoreEngine {
         return handleBuildBusLane(ctx, company, cmd);
       case 'CLAIM_CRISIS_GRANT':
         return handleClaimCrisisGrant(ctx, company);
+      case 'SET_HIDE_COMPETITOR_ANALYTICS':
+        this.state.hideCompetitorAnalytics = Boolean(cmd.hidden);
+        return { ok: true };
       default:
         return { ok: false, reason: 'Неизвестная команда' };
     }

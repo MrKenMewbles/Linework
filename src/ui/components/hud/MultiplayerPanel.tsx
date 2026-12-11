@@ -1,5 +1,5 @@
 import React from 'react';
-import { Copy } from 'lucide-react';
+import { Copy, Lock } from 'lucide-react';
 import type { GameHudSnapshot } from '../../../core';
 import type { MultiplayerSessionInfo } from '../../../net/protocol';
 import { fmtEuro } from '../../utils/format';
@@ -11,6 +11,7 @@ interface MultiplayerPanelProps {
   onlineCount: number;
   onCopyInviteLink: () => void;
   onSetCompanyColor: (color: string) => void;
+  onSetHideCompetitorAnalytics?: (hidden: boolean) => void;
 }
 
 export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
@@ -19,6 +20,7 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
   onlineCount,
   onCopyInviteLink,
   onSetCompanyColor,
+  onSetHideCompetitorAnalytics,
 }) => {
   return (
     <>
@@ -52,6 +54,26 @@ export const MultiplayerPanel: React.FC<MultiplayerPanelProps> = ({
             <Copy className="w-3.5 h-3.5" />
             Скопировать ссылку-приглашение
           </button>
+
+          {multiplayer.isHost && onSetHideCompetitorAnalytics ? (
+            <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800 hover:border-slate-700 text-[11px] text-slate-200 cursor-pointer select-none">
+              <span className="flex items-center gap-1.5 min-w-0">
+                <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">Скрывать аналитику соперников</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(snapshot.hideCompetitorAnalytics)}
+                onChange={(e) => onSetHideCompetitorAnalytics(e.target.checked)}
+                className="w-4 h-4 rounded accent-amber-400 cursor-pointer shrink-0"
+              />
+            </label>
+          ) : snapshot.hideCompetitorAnalytics ? (
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800 text-[11px] text-slate-400">
+              <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>Хост скрыл аналитику соперников</span>
+            </div>
+          ) : null}
 
           <p className="text-[11px] text-slate-400 leading-relaxed">
             Отправьте ссылку друзьям — они откроют этот же город прямо в браузере. Пассажиры

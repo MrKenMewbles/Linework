@@ -100,6 +100,7 @@ export function handleBuyBus(
     todayFuelCents: 0,
     todayUpkeepCents: 0,
     todayBoardings: 0,
+    purchasedAtSimSec: state.simTimeSec,
   };
   router.invalidate();
   return { ok: true, createdId: busId };
@@ -131,6 +132,8 @@ export function handleAssignBus(
   bus.speedMps = 0;
   bus.dwellRemainingSec = 1.5;
   bus.holdingForHeadway = false;
+  bus.manualDepotHold = false;
+  bus.shiftState = 'in_service';
   bus.passengers = [];
   const pose = samplePolyline(line.legs[0].polyline, 0);
   bus.x = pose.x;
@@ -143,6 +146,53 @@ export function handleAssignBus(
   ) {
     pruneOrRerouteWaitingPassengers(state, router, undefined, undefined, prevLineId);
   }
+  return { ok: true };
+}
+
+export function handleSetBusDepotState(
+  ctx: CommandContext,
+  company: CompanyState,
+  cmd: Extract<GameCommand, { type: 'SET_BUS_DEPOT_STATE' }>
+): CommandResult {
+  const { state, router } = ctx;
+  const bus = state.buses[cmd.busId];
+  if (!bus || bus.companyId !== company.id) {
+    return { ok: false, reason: 'Транспорт не найден' };
+  }
+  const ownedDepots = Object.values(state.depots ?? {}).filter((d) => d.companyId === company.id);
+  const nearestDepot =
+    ownedDepots.length > 0
+      ? ownedDepots.reduce((best, d) =>
+          Math.hypot(d.x - bus.x, d.y - bus.y) < Math.hypot(best.x - bus.x, best.y - bus.y)
+            ? d
+            : best
+        )
+      : null;
+
+  if (cmd.parked) {
+    bus.manualDepotHold = true;
+    bus.holdingForHeadway = false;
+    bus.dwellRemainingSec = 0;
+    bus.passengers = [];
+    if (nearestDepot) {
+      bus.depotId = nearestDepot.id;
+      bus.shiftState = 'returning_to_depot';
+    } else {
+      bus.shiftState = 'in_depot';
+      bus.speedMps = 0;
+    }
+  } else {
+    bus.manualDepotHold = false;
+    if (bus.shiftState === 'in_depot' && nearestDepot) {
+      bus.x = nearestDepot.x;
+      bus.y = nearestDepot.y;
+      bus.depotId = nearestDepot.id;
+      bus.shiftState = 'deploying_from_depot';
+    } else {
+      bus.shiftState = 'in_service';
+    }
+  }
+  router.invalidate();
   return { ok: true };
 }
 

@@ -407,6 +407,9 @@ export function buildHudSnapshot(
       todayRevenueCents: Math.round(b.todayRevenueCents),
       todayCostCents: Math.round(b.todayUpkeepCents) + Math.round(b.todayFuelCents),
       todayBoardings: b.todayBoardings,
+      shiftState: b.shiftState,
+      manualDepotHold: b.manualDepotHold,
+      purchasedAtSimSec: b.purchasedAtSimSec,
     };
   });
 
@@ -550,6 +553,7 @@ export function buildHudSnapshot(
     demandMultiplier: Math.round(demandCurve.total * 100) / 100,
     rushHourLevel: Math.round(rushHourTrafficCurve(state.simTimeSec) * 100) / 100,
     speed: state.speed,
+    hideCompetitorAnalytics: Boolean(state.hideCompetitorAnalytics),
     companyId: company.id,
     companyName: company.name,
     companyColor: company.color,

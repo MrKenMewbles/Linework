@@ -85,6 +85,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<CitySearchResult[]>([]);
   const [ignoreOneWay, setIgnoreOneWay] = useState(false);
+  const [hideCompetitorAnalytics, setHideCompetitorAnalytics] = useState(false);
   const [difficulty, setDifficulty] = useState<DifficultyId>('normal');
 
   const fetchActiveRooms = useCallback(async () => {
@@ -177,6 +178,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         centerTile: chosenTile,
         seed: Math.abs(Math.round(tileCenterLat * 10000 + tileCenterLon * 10000)),
         ignoreOneWay: ignoreOneWay || undefined,
+        hideCompetitorAnalytics:
+          playMode === 'multiplayer' && hideCompetitorAnalytics ? true : undefined,
         difficulty,
         playerName: cleanName,
         playerColor,
@@ -193,6 +196,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       originLon: isCustomTileOffset ? tileCenterLon : base.originLon,
       centerTile: chosenTile,
       ignoreOneWay: ignoreOneWay || undefined,
+      hideCompetitorAnalytics:
+        playMode === 'multiplayer' && hideCompetitorAnalytics ? true : undefined,
       difficulty,
       playerName: cleanName,
       playerColor,
@@ -588,6 +593,18 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               />
               <span>Упрощённые дороги — без односторонних улиц</span>
             </label>
+
+            {playMode === 'multiplayer' && (
+              <label className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-slate-700 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={hideCompetitorAnalytics}
+                  onChange={(e) => setHideCompetitorAnalytics(e.target.checked)}
+                  className="w-4 h-4 rounded accent-amber-400 cursor-pointer"
+                />
+                <span>Скрывать аналитику соперников (соревновательный режим)</span>
+              </label>
+            )}
 
             <button
               onClick={handleLaunch}

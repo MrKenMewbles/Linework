@@ -198,10 +198,11 @@ export function stepBuses(
           toPark -= 1;
         }
       } else if (activeList.length < desired) {
-        // Deploy parked or returning buses back onto the line
+        // Deploy parked or returning buses back onto the line (respecting manual depot hold)
         let toDeploy = desired - activeList.length;
         for (const b of lineBuses) {
           if (toDeploy <= 0) break;
+          if (b.manualDepotHold) continue;
           if (b.shiftState === 'in_depot' || b.shiftState === 'returning_to_depot') {
             const depot = (b.depotId && state.depots?.[b.depotId]) || findNearestDepot(b.companyId, b.x, b.y);
             if (b.shiftState === 'in_depot' && depot) {
@@ -217,8 +218,9 @@ export function stepBuses(
         }
       }
     } else {
-      // Schedule disabled: ensure all parked/returning buses return to active service
+      // Schedule disabled: return auto-parked buses to active service (keep manually parked buses in depot)
       for (const b of lineBuses) {
+        if (b.manualDepotHold) continue;
         if (b.shiftState && b.shiftState !== 'in_service') {
           b.shiftState = 'in_service';
         }

@@ -57,7 +57,9 @@ const ALLOWED_COMMAND_TYPES = new Set<GameCommand['type']>([
   'DELETE_LINE',
   'BUY_BUS',
   'ASSIGN_BUS',
+  'SET_BUS_DEPOT_STATE',
   'SELL_BUS',
+  'SET_HIDE_COMPETITOR_ANALYTICS',
   'UNLOCK_TILE',
   'TAKE_LOAN',
   'REPAY_LOAN',
@@ -531,6 +533,24 @@ export function validateGameCommand(
       return {
         ok: true,
         command: { type: 'BUY_BUS', companyId, modelId: c.modelId as BusModelId, lineId: c.lineId },
+      };
+
+    case 'SET_BUS_DEPOT_STATE':
+      if (!isNonEmptyStr(c.busId, 64) || typeof c.parked !== 'boolean') {
+        return { ok: false, reason: 'Некорректные параметры статуса депо' };
+      }
+      return {
+        ok: true,
+        command: { type: 'SET_BUS_DEPOT_STATE', companyId, busId: c.busId, parked: c.parked },
+      };
+
+    case 'SET_HIDE_COMPETITOR_ANALYTICS':
+      if (typeof c.hidden !== 'boolean') {
+        return { ok: false, reason: 'Некорректное значение настройки приватности' };
+      }
+      return {
+        ok: true,
+        command: { type: 'SET_HIDE_COMPETITOR_ANALYTICS', companyId, hidden: c.hidden },
       };
 
     case 'ASSIGN_BUS':
@@ -1055,12 +1075,23 @@ export class MultiplayerRoomManager {
       }
       const safeCmd = validated.command;
 
-      // Only the room host controls simulation speed so no player can disrupt everyone's pace
+      // Only the room host controls simulation speed and room privacy settings
       if (safeCmd.type === 'SET_SPEED' && binding.companyId !== room.hostCompanyId) {
         sendJson(ws, {
           type: 'cmd:result',
           reqId,
           result: { ok: false, reason: 'Скорость времени регулирует хост комнаты' },
+        });
+        return;
+      }
+      if (
+        safeCmd.type === 'SET_HIDE_COMPETITOR_ANALYTICS' &&
+        binding.companyId !== room.hostCompanyId
+      ) {
+        sendJson(ws, {
+          type: 'cmd:result',
+          reqId,
+          result: { ok: false, reason: 'Приватность аналитики настраивает только хост комнаты' },
         });
         return;
       }

@@ -1494,6 +1494,7 @@ export function computeLineModeSplitAnalytics(
 
   const attribution = {
     baselinePct,
+    baselineDetail: `длина ${(line.totalLengthMeters / 1000).toFixed(1)} км · обычный автобус (10 мин)`,
     finalPct: shares.chosenPct,
     steps: [
       {
@@ -1680,7 +1681,7 @@ export function computeLineModeSplitAnalytics(
   if (shares.chosenPct >= 55) {
     primaryDiagnosis = `Сильный маршрут: ${shares.chosenPct}% поездок в коридоре выбирают линию ${line.code}.`;
   } else if (firstHardLoss) {
-    primaryDiagnosis = `${firstHardLoss.label} (−${firstHardLoss.impactPct} п.п.) — главный фактор потерь на линии ${line.code}.`;
+    primaryDiagnosis = `${firstHardLoss.label} (−${firstHardLoss.impactPct}%) — главный фактор потерь на линии ${line.code}.`;
   } else {
     primaryDiagnosis = `Линия ${line.code} удерживает ${shares.chosenPct}% поездок; главный резерв — частота движения и пересадки.`;
   }
@@ -1692,6 +1693,8 @@ export function computeLineModeSplitAnalytics(
     targetLineName: line.name,
     targetLineColor: line.color,
     targetMode: line.mode,
+    targetCompanyId: line.companyId,
+    targetCompanyName: state.companies[line.companyId]?.name,
     hasActiveService: true,
     isBroken: false,
     busCount,
@@ -1711,19 +1714,27 @@ export function computeLineModeSplitAnalytics(
 }
 
 /**
- * Read-only Logit Mode-Split summary aggregated across all routes owned by a company.
+ * Read-only Logit Mode-Split summary aggregated across all routes owned by a company,
+ * or across the entire room when `companyId === null`.
  */
 export function computeNetworkModeSplitAnalytics(
   state: WorldState,
   router: TransitRouter,
-  companyId: string
+  companyId: string | null
 ): ModeSplitDetailedAnalytics {
-  const companyLines = Object.values(state.lines).filter((l) => l.companyId === companyId);
-  const company = state.companies[companyId];
+  const isRoomScope = companyId === null;
+  const scope: 'network' | 'room' = isRoomScope ? 'room' : 'network';
+  const companyLines = isRoomScope
+    ? Object.values(state.lines)
+    : Object.values(state.lines).filter((l) => l.companyId === companyId);
+  const company = companyId ? state.companies[companyId] : undefined;
+  const targetCompanyName = isRoomScope ? 'Вся комната' : company?.name;
 
   if (companyLines.length === 0) {
     return {
-      scope: 'network',
+      scope,
+      targetCompanyId: companyId ?? undefined,
+      targetCompanyName,
       hasActiveService: false,
       isBroken: false,
       busCount: 0,
@@ -1735,7 +1746,9 @@ export function computeNetworkModeSplitAnalytics(
       avgTrafficDelayMin: 0,
       fareCents: DEFAULT_FARE_CENTS,
       baseFareCents: DEFAULT_FARE_CENTS,
-      primaryDiagnosis: 'У компании пока нет маршрутов — жители передвигаются на авто и пешком.',
+      primaryDiagnosis: isRoomScope
+        ? 'В комнате пока нет маршрутов — жители передвигаются на авто и пешком.'
+        : 'У компании пока нет маршрутов — жители передвигаются на авто и пешком.',
       positiveFactors: [],
       lossFactors: [
         {
@@ -1770,6 +1783,12 @@ export function computeNetworkModeSplitAnalytics(
   let waitWeighted = 0;
   let delayWeighted = 0;
   let fareWeighted = 0;
+  let baselineWeighted = 0;
+  let attrWaitWeighted = 0;
+  let attrFareWeighted = 0;
+  let attrTrafficWeighted = 0;
+  let attrModeWeighted = 0;
+  let attrCrowdWeighted = 0;
   let bestLine: ModeSplitDetailedAnalytics | null = null;
   let worstActiveLine: ModeSplitDetailedAnalytics | null = null;
 
@@ -1781,7 +1800,8 @@ export function computeNetworkModeSplitAnalytics(
     else if (split.busCount === 0) noBusCount += 1;
     else {
       activeLineCount += 1;
-      const perf = company?.linePerformance[line.id];
+      const lineComp = state.companies[line.companyId];
+      const perf = lineComp?.linePerformance[line.id];
       const w = Math.max(10, (perf?.todayBoardings ?? 0) + split.busCount * 25);
       activeWeightSum += w;
       chosenWeighted += split.chosenPct * w;
@@ -1791,6 +1811,16 @@ export function computeNetworkModeSplitAnalytics(
       waitWeighted += split.avgWaitMin * w;
       delayWeighted += split.avgTrafficDelayMin * w;
       fareWeighted += split.fareCents * w;
+      if (split.attribution) {
+        baselineWeighted += split.attribution.baselinePct * w;
+        for (const st of split.attribution.steps) {
+          if (st.id === 'wait') attrWaitWeighted += st.deltaPct * w;
+          else if (st.id === 'fare') attrFareWeighted += st.deltaPct * w;
+          else if (st.id === 'traffic') attrTrafficWeighted += st.deltaPct * w;
+          else if (st.id === 'mode') attrModeWeighted += st.deltaPct * w;
+          else if (st.id === 'crowding') attrCrowdWeighted += st.deltaPct * w;
+        }
+      }
       if (!bestLine || split.chosenPct > bestLine.chosenPct) bestLine = split;
       if (!worstActiveLine || split.chosenPct < worstActiveLine.chosenPct) worstActiveLine = split;
     }
@@ -1798,7 +1828,9 @@ export function computeNetworkModeSplitAnalytics(
 
   if (activeWeightSum === 0) {
     return {
-      scope: 'network',
+      scope,
+      targetCompanyId: companyId ?? undefined,
+      targetCompanyName,
       hasActiveService: false,
       isBroken: brokenCount === companyLines.length,
       busCount: totalBuses,
@@ -1854,6 +1886,77 @@ export function computeNetworkModeSplitAnalytics(
   const avgWaitMin = Math.round((waitWeighted / activeWeightSum) * 10) / 10;
   const avgTrafficDelayMin = Math.round((delayWeighted / activeWeightSum) * 10) / 10;
   const avgFareCents = Math.round(fareWeighted / activeWeightSum);
+
+  // Build weighted network/room attribution so player always sees WHY the total % occurred
+  const netWaitDelta = Math.round(attrWaitWeighted / activeWeightSum);
+  const netFareDelta = Math.round(attrFareWeighted / activeWeightSum);
+  const netTrafficDelta = Math.round(attrTrafficWeighted / activeWeightSum);
+  const netModeDelta = Math.round(attrModeWeighted / activeWeightSum);
+  const netCrowdDelta = Math.round(attrCrowdWeighted / activeWeightSum);
+  const netInactiveDelta = inactivePenalty > 0 ? -Math.round(inactivePenalty * 0.5) : 0;
+
+  const netSteps = [
+    {
+      id: 'wait',
+      label: 'Интервал / ожидание',
+      valueLabel: `ср. ожидание ${avgWaitMin.toFixed(1)} мин`,
+      deltaPct: netWaitDelta,
+    },
+    {
+      id: 'fare',
+      label: 'Средний тариф',
+      valueLabel: `€${(avgFareCents / 100).toFixed(2)}/км (база €${(DEFAULT_FARE_CENTS / 100).toFixed(2)})`,
+      deltaPct: netFareDelta,
+    },
+    {
+      id: 'traffic',
+      label: 'Потери в пробках',
+      valueLabel:
+        avgTrafficDelayMin > 0 ? `+${avgTrafficDelayMin.toFixed(1)} мин/перегон` : 'Свободно',
+      deltaPct: netTrafficDelta,
+    },
+    ...(netModeDelta !== 0
+      ? [
+          {
+            id: 'mode',
+            label: 'Комфорт транспорта',
+            valueLabel: 'Трамваи / троллейбусы / электробусы',
+            deltaPct: netModeDelta,
+          },
+        ]
+      : []),
+    ...(netCrowdDelta !== 0 || shares.otherOrLostPct > 0
+      ? [
+          {
+            id: 'crowding',
+            label: 'Перегрузка / отказы',
+            valueLabel: `отказы ${shares.otherOrLostPct}%`,
+            deltaPct: netCrowdDelta,
+          },
+        ]
+      : []),
+    ...(netInactiveDelta < 0
+      ? [
+          {
+            id: 'inactive',
+            label: 'Неактивные / сломанные линии',
+            valueLabel: `${brokenCount + noBusCount} из ${companyLines.length} маршр.`,
+            deltaPct: netInactiveDelta,
+          },
+        ]
+      : []),
+  ];
+
+  // Absorb tiny rounding drift (<= 1-2%) into baselinePct so the sum always matches finalPct cleanly
+  const sumSteps = netSteps.reduce((acc, s) => acc + s.deltaPct, 0);
+  const adjustedBaselinePct = Math.max(0, Math.min(100, shares.chosenPct - sumSteps));
+
+  const networkAttribution = {
+    baselinePct: adjustedBaselinePct,
+    baselineDetail: `ср. по ${activeLineCount} активн. маршр. (обычный автобус, 10 мин)`,
+    finalPct: shares.chosenPct,
+    steps: netSteps,
+  };
 
   const positiveFactors: ModeSplitFactor[] = [];
   const lossFactors: ModeSplitFactor[] = [];
@@ -1943,9 +2046,11 @@ export function computeNetworkModeSplitAnalytics(
   }
 
   // Always add actionable network-wide growth recommendations up to 2..4 items
-  const companyStopIds = Object.values(state.stops)
-    .filter((s) => s.companyId === companyId)
-    .map((s) => s.id);
+  const companyStopIds = (
+    isRoomScope
+      ? Object.values(state.stops)
+      : Object.values(state.stops).filter((s) => s.companyId === companyId)
+  ).map((s) => s.id);
   const netCoveragePct = computeStopsDemandCoveragePct(state, companyStopIds);
 
   let netUnpairedStops = 0;
@@ -1955,7 +2060,7 @@ export function computeNetworkModeSplitAnalytics(
 
   let hasAnyTransferLink = false;
   for (const l of companyLines) {
-    if (countLineTransferPeers(state, l.id, companyId) > 0) {
+    if (countLineTransferPeers(state, l.id, companyId ?? l.companyId) > 0) {
       hasAnyTransferLink = true;
       break;
     }
@@ -2018,15 +2123,18 @@ export function computeNetworkModeSplitAnalytics(
 
   const finalLossFactors = lossFactors.slice(0, 4);
 
+  const scopeLabel = isRoomScope ? 'Вся комната' : targetCompanyName ?? 'Сеть';
   const primaryDiagnosis =
     shares.chosenPct >= 52
-      ? `Сеть привлекает ${shares.chosenPct}% поездок в охваченных районах.`
+      ? `${scopeLabel} привлекает ${shares.chosenPct}% поездок в охваченных районах.`
       : worstActiveLine
-      ? `Слабое звено сети — линия ${worstActiveLine.targetLineCode} (${worstActiveLine.chosenPct}% выбора): ${worstActiveLine.primaryDiagnosis}`
-      : `Сеть удерживает ${shares.chosenPct}% поездок; главный конкурент — личный автомобиль (${shares.carPct}%).`;
+        ? `Слабое звено — линия ${worstActiveLine.targetLineCode} (${worstActiveLine.chosenPct}% выбора): ${worstActiveLine.primaryDiagnosis}`
+        : `${scopeLabel} удерживает ${shares.chosenPct}% поездок; главный конкурент — личный автомобиль (${shares.carPct}%).`;
 
   return {
-    scope: 'network',
+    scope,
+    targetCompanyId: companyId ?? undefined,
+    targetCompanyName,
     hasActiveService: true,
     isBroken: brokenCount > 0,
     busCount: totalBuses,
@@ -2039,6 +2147,7 @@ export function computeNetworkModeSplitAnalytics(
     fareCents: avgFareCents,
     baseFareCents: DEFAULT_FARE_CENTS,
     primaryDiagnosis,
+    attribution: networkAttribution,
     positiveFactors,
     lossFactors: finalLossFactors,
   };

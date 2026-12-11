@@ -326,6 +326,9 @@ export default function App() {
           onClose={actions.closeModeSplit}
           analytics={modeSplitAnalytics}
           myLines={snapshot.lines.filter((l) => l.companyId === snapshot.companyId)}
+          companyId={snapshot.companyId}
+          competitors={snapshot.competitors}
+          hideCompetitorAnalytics={snapshot.hideCompetitorAnalytics}
           selectedTargetLineId={modeSplitTargetLineId ?? null}
           onSelectTargetLineId={actions.selectModeSplitLine}
           onOpenLineEditor={(lineId) => actions.openLineEditor(lineId)}

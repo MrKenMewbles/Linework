@@ -66,6 +66,49 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
         </p>
       ) : (
         <div className="space-y-2">
+          {/* Single shared company-wide Workshop (Maintenance) upgrade */}
+          {(() => {
+            const bestDepot = depots.reduce((best, d) =>
+              d.maintenanceLevel > best.maintenanceLevel ? d : best
+            );
+            const maxLevel = DEPOT_CONFIG.maintenanceDiscountByLevel.length - 1;
+            const nextCost = bestDepot.nextMaintenanceCostCents;
+            const canAffordMaint =
+              nextCost !== null && (isSandbox || cashCents >= nextCost);
+            return (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-emerald-950/35 border border-emerald-500/35">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-emerald-200 flex items-center gap-1.5">
+                    <Wrench className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Общая мастерская парка</span>
+                    <span className="font-mono text-[10px] text-emerald-300/90">
+                      Ур. {bestDepot.maintenanceLevel}/{maxLevel}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Скидка на суточное ТО всего парка:{' '}
+                    <strong className="text-emerald-300 font-mono">
+                      −{bestDepot.maintenanceDiscountPct}%
+                    </strong>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={!canAffordMaint}
+                  onClick={() => onUpgradeDepot(bestDepot.id, 'maintenance')}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-45 border border-emerald-400/50 text-[10px] font-semibold text-emerald-200 shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                  title="Общее улучшение на всю компанию: снижает суточное ТО всех машин (−10% / −20%)"
+                >
+                  {nextCost === null
+                    ? 'МАКС'
+                    : isSandbox
+                      ? 'Улучшить (∞)'
+                      : `Улучшить (${fmtEuro(nextCost)})`}
+                </button>
+              </div>
+            );
+          })()}
+
           {depots.map((d) => (
             <div
               key={d.id}
@@ -78,8 +121,7 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                     <span className="text-[10px] font-mono text-amber-300">L{d.level}</span>
                   </div>
                   <div className="text-[10px] text-slate-400 font-mono tabular-nums">
-                    В депо: {d.parkedCount}/{d.capacity} · Мастерская −{d.maintenanceDiscountPct}% ·
-                    Выезд ×{d.dispatchSpeedMult.toFixed(2)}
+                    В депо: {d.parkedCount}/{d.capacity} · Выезд ×{d.dispatchSpeedMult.toFixed(2)}
                   </div>
                 </div>
                 <button
@@ -92,7 +134,7 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   disabled={
@@ -100,12 +142,12 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                     (!isSandbox && cashCents < d.nextCapacityCostCents)
                   }
                   onClick={() => onUpgradeDepot(d.id, 'capacity')}
-                  className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
-                  title="Увеличить вместимость депо (8 → 16 → 28 мест для стоянки)"
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
+                  title="Увеличить вместимость этого депо (8 → 16 → 28 мест для стоянки)"
                 >
-                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
+                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-1">
                     <Building2 className="w-2.5 h-2.5 text-sky-400" />
-                    Места
+                    Места ({d.capacity})
                   </div>
                   <div className="font-mono text-[9px] text-sky-300 mt-0.5">
                     {d.nextCapacityCostCents === null
@@ -119,39 +161,16 @@ export const DepotSection: React.FC<DepotSectionProps> = ({
                 <button
                   type="button"
                   disabled={
-                    d.nextMaintenanceCostCents === null ||
-                    (!isSandbox && cashCents < d.nextMaintenanceCostCents)
-                  }
-                  onClick={() => onUpgradeDepot(d.id, 'maintenance')}
-                  className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
-                  title="Мастерская (ТО): снижает суточное техобслуживание всего автопарка (−10% на 1-м ур., −20% на 2-м)"
-                >
-                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
-                    <Wrench className="w-2.5 h-2.5 text-emerald-400" />
-                    Мастерская
-                  </div>
-                  <div className="font-mono text-[9px] text-emerald-300 mt-0.5">
-                    {d.nextMaintenanceCostCents === null
-                      ? 'МАКС'
-                      : isSandbox
-                        ? '∞'
-                        : fmtEuro(d.nextMaintenanceCostCents)}
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={
                     d.nextDispatchCostCents === null ||
                     (!isSandbox && cashCents < d.nextDispatchCostCents)
                   }
                   onClick={() => onUpgradeDepot(d.id, 'dispatch')}
-                  className="px-1.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
-                  title="Ускоряет выезд и возврат автобусов при смене графика (+35% / +75%)"
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-slate-700/80 text-[10px] text-center cursor-pointer disabled:cursor-not-allowed"
+                  title="Ускоряет выезд и возврат автобусов этого депо (+35% / +75%)"
                 >
-                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-0.5">
+                  <div className="font-semibold text-slate-200 flex items-center justify-center gap-1">
                     <Gauge className="w-2.5 h-2.5 text-amber-400" />
-                    Выезд
+                    Выезд (×{d.dispatchSpeedMult.toFixed(2)})
                   </div>
                   <div className="font-mono text-[9px] text-amber-300 mt-0.5">
                     {d.nextDispatchCostCents === null

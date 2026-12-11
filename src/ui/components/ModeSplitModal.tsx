@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Compass,
+  Lock,
   ShoppingBag,
   Wrench,
   X,
@@ -18,6 +19,9 @@ interface ModeSplitModalProps {
   onClose: () => void;
   analytics: ModeSplitDetailedAnalytics | null;
   myLines: GameHudSnapshot['lines'];
+  companyId: string;
+  competitors: GameHudSnapshot['competitors'];
+  hideCompetitorAnalytics?: boolean;
   selectedTargetLineId: string | null;
   onSelectTargetLineId: (lineId: string | null) => void;
   onOpenLineEditor?: (lineId: string) => void;
@@ -29,6 +33,9 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
   onClose,
   analytics,
   myLines,
+  companyId,
+  competitors,
+  hideCompetitorAnalytics = false,
   selectedTargetLineId,
   onSelectTargetLineId,
   onOpenLineEditor,
@@ -38,6 +45,8 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
 
   const isLine = analytics.scope === 'line' && Boolean(analytics.targetLineId);
   const accentColor = analytics.targetLineColor ?? '#10b981';
+  const rivals = competitors.filter((c) => c.id !== companyId);
+  const isMultiplayer = rivals.length > 0;
 
   return (
     <div
@@ -73,7 +82,7 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
         </div>
 
         {/* Scope Selector Bar */}
-        <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-2 border-b border-slate-800/80 bg-[#0B1324] text-xs shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 sm:px-5 py-2 border-b border-slate-800/80 bg-[#0B1324] text-xs shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <label htmlFor="mode-split-scope" className="text-slate-400 shrink-0 hidden sm:inline">
               Область:
@@ -86,14 +95,38 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
               }
               className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs font-medium cursor-pointer focus:outline-none focus:border-sky-400 max-w-full sm:max-w-xs truncate"
             >
-              <option value="network">Вся сеть компании ({myLines.length} маршр.)</option>
-              {myLines.map((l) => (
-                <option key={l.id} value={l.id}>
-                  {l.code} — {l.name} ({TRANSIT_MODE_LABELS[l.mode].name})
-                </option>
-              ))}
+              <option value="network">Моя компания ({myLines.length} маршр.)</option>
+              {isMultiplayer && <option value="room">Вся комната (общая статистика)</option>}
+              {isMultiplayer && !hideCompetitorAnalytics && (
+                <optgroup label="Соперники">
+                  {rivals.map((c) => (
+                    <option key={c.id} value={`company:${c.id}`}>
+                      {c.name} ({c.lineCount} маршр.)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {myLines.length > 0 && (
+                <optgroup label="Мои линии">
+                  {myLines.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.code} — {l.name} ({TRANSIT_MODE_LABELS[l.mode].name})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
           </div>
+
+          {isMultiplayer && hideCompetitorAnalytics && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 border border-slate-700 text-[10px] text-slate-400 shrink-0"
+              title="Хост комнаты скрыл подробную аналитику компаний-соперников"
+            >
+              <Lock className="w-3 h-3 text-amber-400" />
+              Соперники скрыты
+            </span>
+          )}
 
           {isLine && analytics.targetMode && (
             <div className="flex items-center gap-1.5 text-xs text-slate-300 shrink-0">
@@ -157,7 +190,7 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
             </div>
           </div>
 
-          {/* Real Logit Factor Attribution ("Why did we get X%?") */}
+          {/* Real Logit Factor Attribution ("Why did we get X%?") — works for Line, Company, Room & Rivals */}
           {analytics.attribution && analytics.hasActiveService && (
             <div className="p-3.5 sm:p-4 rounded-xl bg-slate-900/85 border border-slate-800 space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -166,14 +199,21 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
                 </span>
                 <InfoTip
                   align="right"
-                  text="Точный расчёт по модели Logit: от базового уровня обычного автобуса (интервал 10 мин, базовый тариф, без пробок) показан вклад каждого реального фактора в процентных пунктах (п.п.)."
+                  text="Базовый спрос зависит от длины маршрута (на коротких отрезках многие идут пешком, на длинных — чаще едут). Ниже показано, сколько % прибавил или отнял каждый фактор."
                 />
               </div>
 
               <div className="divide-y divide-slate-800/70 text-[11px] sm:text-xs">
-                <div className="flex items-center justify-between py-1.5 text-slate-300">
-                  <span>Базовый уровень (автобус, 10 мин)</span>
-                  <span className="font-mono tabular-nums font-semibold text-slate-200">
+                <div className="flex items-center justify-between gap-2 py-1.5 text-slate-300">
+                  <div className="min-w-0">
+                    <span className="text-slate-200 font-medium">Базовый спрос коридора</span>
+                    {analytics.attribution.baselineDetail && (
+                      <span className="text-slate-400 ml-1.5 text-[11px]">
+                        ({analytics.attribution.baselineDetail})
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono tabular-nums font-semibold text-slate-200 shrink-0">
                     {analytics.attribution.baselinePct}%
                   </span>
                 </div>
@@ -193,7 +233,7 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
                         <span className="text-slate-400 ml-1.5 text-[11px]">{step.valueLabel}</span>
                       </div>
                       <span className={`font-mono tabular-nums font-semibold shrink-0 ${tone}`}>
-                        {step.deltaPct === 0 ? '0 п.п.' : `${sign}${step.deltaPct} п.п.`}
+                        {step.deltaPct === 0 ? '0%' : `${sign}${step.deltaPct}%`}
                       </span>
                     </div>
                   );
@@ -279,7 +319,7 @@ export const ModeSplitModal: React.FC<ModeSplitModalProps> = ({
                             isOpportunity ? 'text-sky-300' : 'text-rose-400'
                           }`}
                         >
-                          {isOpportunity ? `+${f.impactPct} п.п.` : `−${f.impactPct} п.п.`}
+                          {isOpportunity ? `+${f.impactPct}%` : `−${f.impactPct}%`}
                         </span>
                       </div>
                       {f.actionHint ? (
