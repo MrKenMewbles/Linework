@@ -7,6 +7,7 @@ import { buildTileRoadsGroup } from './buildRoads';
 import { buildTileRailwaysAndBridgesGroup } from './buildRailwaysAndBridges';
 import { buildTileBuildingsGroup } from './buildBuildings';
 import { buildTileUrbanPropsGroup } from './buildUrbanProps';
+import { buildTileRoadSignsGroup } from './buildRoadSigns';
 import { buildTileStreetLabelsGroup } from './buildStreetLabels';
 import { buildTilePlaceLabelsGroup } from './buildPlaceLabels';
 import {
@@ -39,7 +40,7 @@ export interface TileSceneHandle {
  * - Batched roads + tram rails + junction caps + bridges + tunnels
  * - Static heavy railways & bridge parapets
  * - Windowless 3D architectural buildings with courtyard holes & upper spires/setbacks
- * - Instanced low-poly park trees & avenue street lamps (strict camera distance LOD)
+ * - Instanced low-poly park trees, avenue street lamps & decorative road signs (strict camera LOD)
  * - Packed-atlas street names, mid/far-zoom district & river labels, and pooled POI icons
  * Entire tile subtree is frozen (`matrixAutoUpdate = false; matrixWorldAutoUpdate = false`).
  */
@@ -59,6 +60,7 @@ export function buildTileGroup(
   const railwaysAndBridges = buildTileRailwaysAndBridgesGroup(tile);
   const buildings = buildTileBuildingsGroup(tile.buildings, materials);
   const urbanProps = buildTileUrbanPropsGroup(tile, isMobile);
+  const roadSigns = buildTileRoadSignsGroup(tile, isMobile);
   const streetLabels = buildTileStreetLabelsGroup(tile, maxAnisotropy, isMobile);
   const placeLabels = buildTilePlaceLabelsGroup(tile, maxAnisotropy, isMobile);
   const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy, isMobile, poiPool);
@@ -68,6 +70,7 @@ export function buildTileGroup(
   group.add(railwaysAndBridges.group);
   group.add(buildings.group);
   group.add(urbanProps.group);
+  group.add(roadSigns.group);
   group.add(streetLabels.group);
   group.add(placeLabels.group);
   group.add(poiIcons.group);
@@ -93,6 +96,7 @@ export function buildTileGroup(
     ) => {
       roads.setDetailVisible(cameraDistance <= 850);
       urbanProps.updateForCameraDistance(cameraDistance);
+      roadSigns.updateForCameraDistance(cameraDistance);
       streetLabels.updateForCameraDistance(cameraDistance, cameraYaw, labelsDetail);
       placeLabels.updateForCameraDistance(cameraDistance, labelsDetail);
       poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ, poiBudget, labelsDetail);
@@ -103,6 +107,7 @@ export function buildTileGroup(
       railwaysAndBridges.dispose();
       buildings.dispose();
       urbanProps.dispose();
+      roadSigns.dispose();
       streetLabels.dispose();
       placeLabels.dispose();
       poiIcons.dispose();
