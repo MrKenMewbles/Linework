@@ -843,6 +843,8 @@ export interface LiveBusPose {
   speedMps?: number;
   dwelling: boolean;
   holding: boolean;
+  /** True when the vehicle is actively boarding/alighting at a stop (dwellRemainingSec > 0 && !holdingForHeadway). */
+  isDwelling: boolean;
   layer?: number;
   shiftState?: BusShiftState;
 }

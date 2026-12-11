@@ -18,6 +18,7 @@ import { simulationSuite } from './tests/suites/simulation.test';
 import { trafficPhysicsSuite } from './tests/suites/trafficPhysics.test';
 import { economySuite } from './tests/suites/economy.test';
 import { multiplayerSuite } from './tests/suites/multiplayer.test';
+import { vehiclesSuite } from './tests/suites/vehicles.test';
 
 const runner = new TestRunner();
 
@@ -29,6 +30,7 @@ runner.registerSuite(simulationSuite);
 runner.registerSuite(trafficPhysicsSuite);
 runner.registerSuite(economySuite);
 runner.registerSuite(multiplayerSuite);
+runner.registerSuite(vehiclesSuite);
 
 runner.run(process.argv.slice(2)).then((exitCode) => {
   if (exitCode !== 0) {

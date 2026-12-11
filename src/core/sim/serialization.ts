@@ -151,6 +151,7 @@ export function getLiveBusPoses(state: WorldState): LiveBusPose[] {
       speedMps: bus.speedMps,
       dwelling: bus.dwellRemainingSec > 0,
       holding: bus.holdingForHeadway,
+      isDwelling: bus.dwellRemainingSec > 0 && !bus.holdingForHeadway,
       layer: layer !== 0 ? layer : undefined,
       shiftState: bus.shiftState,
     });

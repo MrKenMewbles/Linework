@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { BusModelId } from '../../core/commands';
 import type { SceneMaterialLibrary } from '../materials';
+import type { VehicleBlueprint } from './blueprint';
 
 export type BakedMaterialSlot =
   | 'livery'
@@ -21,9 +22,50 @@ export interface BakedMeshPart {
   isGlass?: boolean;
 }
 
+export interface DoorLeafTemplateSpec {
+  doorIndex: number;
+  closedX: number;
+  closedZ: number;
+  leafW: number;
+  openDir: 1 | -1;
+  style: 'slide' | 'plug';
+}
+
+export interface DoorLeafRuntimeState extends DoorLeafTemplateSpec {
+  index: number;
+  currentX: number;
+  currentZ: number;
+}
+
+export interface VehicleLightsTemplate {
+  leftBlinkerGeo: THREE.BufferGeometry | null;
+  rightBlinkerGeo: THREE.BufferGeometry | null;
+  brakeLightsGeo: THREE.BufferGeometry | null;
+}
+
+export interface VehicleLightsRig {
+  leftBlinker: THREE.Mesh | null;
+  rightBlinker: THREE.Mesh | null;
+  brakeLights: THREE.Mesh | null;
+}
+
 export interface VehicleTemplate {
+  /** Unsprung running gear (wheels/bogies, contact shadow, road headlight beam) placed in chassisGroup. */
+  chassisParts: BakedMeshPart[];
+  /** Sprung static exterior shell (livery, opaque trim, fixed emissive lights, glass) placed in sprungGroup. */
   exteriorParts: BakedMeshPart[];
+  /** LOD-culled passenger & driver interior placed in interiorGroup (child of sprungGroup). */
   interiorParts: BakedMeshPart[];
+  /** Animated door leaf layout specs (on right/+Z side). */
+  doorLeaves: DoorLeafTemplateSpec[];
+  /** Canonical unit-width door leaf geometries shared via InstancedMesh (1 draw call far, 2 close). */
+  doorLeafGeos?: {
+    farOpaqueGeo: THREE.BufferGeometry;
+    closeFrameGeo: THREE.BufferGeometry;
+    closeGlassGeo: THREE.BufferGeometry;
+  };
+  /** Independent toggleable signal light geometries (left/right blinkers & brake lights). */
+  lightsRig?: VehicleLightsTemplate;
 }
 
 export interface VehicleBuildContext {
@@ -36,15 +78,19 @@ export interface VehicleBuildContext {
 
 /**
  * Procedural TypeScript vehicle definition.
- * Implement `buildExterior` (required) and optionally `buildInterior` (hidden automatically at far LOD).
+ * Supports either the parametric blueprint pipeline (`buildTemplate`) or legacy `buildExterior` + `buildInterior`.
  */
 export interface BuilderVehicleDefinition {
   id: BusModelId;
   source: 'builder';
+  /** Parametric blueprint driving geometry, cabin camera, and headless verification. */
+  blueprint?: VehicleBlueprint;
   /** Optional custom close-up LOD distance (meters) where interior becomes visible (default 130m). */
   interiorLodDistance?: number;
   /** Optional driver's eye position [x, y, z] in local vehicle coordinates (+X forward, +Y up, +Z right). */
   cabinCamera?: { position: [number, number, number] };
+  /** Full-rig template builder producing separate chassis, exterior, interior, doors, and signal lights. */
+  buildTemplate?: (ctx: VehicleBuildContext) => VehicleTemplate;
   buildExterior: (root: THREE.Group, ctx: VehicleBuildContext) => void;
   buildInterior?: (root: THREE.Group, ctx: VehicleBuildContext) => void;
 }
@@ -90,6 +136,8 @@ export interface BusGeometryPool {
   emissiveMat: THREE.MeshBasicMaterial;
   closeGlassMat: THREE.MeshStandardMaterial;
   farGlassMat: THREE.MeshLambertMaterial;
+  blinkerMat: THREE.MeshBasicMaterial;
+  brakeLightMat: THREE.MeshBasicMaterial;
   getTemplate: (modelId: BusModelId, materials: SceneMaterialLibrary) => VehicleTemplate;
   /** Subscribe to async asset template upgrades (for `source: 'asset'` definitions). */
   onTemplateReady?: (modelId: BusModelId, cb: (tpl: VehicleTemplate) => void) => () => void;
@@ -99,12 +147,26 @@ export interface BusGeometryPool {
 
 export interface BuiltVehicleHandle {
   group: THREE.Group;
+  /** Yaw + scale parent holding both `chassisGroup` and `sprungGroup`. */
   bodyGroup: THREE.Group;
+  /** Unsprung wheels/bogies, contact shadow & headlight road beam (stays level on Y = 0). */
+  chassisGroup: THREE.Group;
+  /** Sprung body shell, animated doors, signal lights & interior (receives roll & pitch). */
+  sprungGroup: THREE.Group;
+  /** LOD-culled interior group (child of `sprungGroup`). */
   interiorGroup: THREE.Group;
+  /** Runtime state for all animated door leaves on this vehicle. */
+  doorLeaves: DoorLeafRuntimeState[];
+  /** Independent toggleable turn-signal and brake-light meshes. */
+  lightsRig: VehicleLightsRig;
   badgeSprite: THREE.Sprite;
   headlightBeamMesh: THREE.Mesh | null;
   updateLoad: (occupancy: number, capacity: number) => void;
-  /** Toggles interior visibility and switches exterior glass between translucent (close) and opaque (far). */
+  /** Toggles interior visibility and switches exterior/door glass between translucent (close) and opaque (far). */
   setInteriorVisible: (visible: boolean) => void;
+  /** Smoothly animates all door leaves from closed (0) to open (1) with zero per-frame allocations. */
+  setDoorOpen: (t: number) => void;
+  /** Toggles left turn signal, right turn signal, and brake lights with zero per-frame allocations. */
+  setSignals: (leftBlinker: boolean, rightBlinker: boolean, brake: boolean) => void;
   dispose: () => void;
 }

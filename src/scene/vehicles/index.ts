@@ -9,15 +9,34 @@ export {
 export {
   GLASS_SENTINEL,
   LIVERY_SENTINEL,
-  addTramPantograph,
-  addTrolleyPoles,
-  addWheelPair,
   bakeGroupToParts,
-  buildBusSection,
-  buildStandardInterior,
   makeEmissiveTag,
   makeOpaqueTag,
+  normalizeForMerge,
 } from './bakeUtils';
+export {
+  computeBlueprintCabMeta,
+  computeBlueprintCabinCamera,
+  computeBlueprintLayout,
+} from './blueprint';
+export {
+  buildParametricVehicleTemplate,
+  createParametricVehicleDefinition,
+} from './parametricBuilder';
+export { ALL_BUS_MODEL_IDS, VEHICLE_BLUEPRINTS } from './models/blueprints';
+export type {
+  BlueprintLayout,
+  CabBoundsMeta,
+  DoorIntervalMeta,
+  SeatBoxMeta,
+  SectionPlacement,
+  VehicleAxleBlueprint,
+  VehicleBlueprint,
+  VehicleDoorBlueprint,
+  VehicleRoofModuleBlueprint,
+  VehicleRoofModuleKind,
+  VehicleSectionBlueprint,
+} from './blueprint';
 export type {
   AssetVehicleDefinition,
   BakedMaterialSlot,
@@ -25,7 +44,11 @@ export type {
   BuilderVehicleDefinition,
   BuiltVehicleHandle,
   BusGeometryPool,
+  DoorLeafRuntimeState,
+  DoorLeafTemplateSpec,
   VehicleBuildContext,
   VehicleDefinition,
+  VehicleLightsRig,
+  VehicleLightsTemplate,
   VehicleTemplate,
 } from './types';

@@ -156,12 +156,16 @@ interface BusRenderEntry {
   lineCode: string;
   group: THREE.Group;
   bodyGroup: THREE.Group;
+  chassisGroup: THREE.Group;
+  sprungGroup: THREE.Group;
   badgeSprite: THREE.Sprite;
   hitProxy: THREE.Mesh;
   selectionRing: THREE.Mesh;
   headlightBeamMesh: THREE.Mesh | null;
   updateLoad: (occupancy: number, capacity: number) => void;
   setInteriorVisible: (visible: boolean) => void;
+  setDoorOpen: (t: number) => void;
+  setSignals: (leftBlinker: boolean, rightBlinker: boolean, brake: boolean) => void;
   dispose: () => void;
   x: number;
   y: number;
@@ -172,6 +176,8 @@ interface BusRenderEntry {
   pitch: number;
   rollVel: number;
   pitchVel: number;
+  doorOpen: number;
+  signalPhase: number;
 }
 
 /**
@@ -224,6 +230,7 @@ export class SceneManager {
   private latestStops = new Map<string, GameHudSnapshot['stops'][number]>();
   private busModels = new Map<string, BusRenderEntry>();
   private readonly aliveBusIdsBuf = new Set<string>();
+  private animClockSec = 0;
   private voidGeo: THREE.PlaneGeometry;
   private voidMesh: THREE.Mesh;
   private sunLight: THREE.DirectionalLight;
@@ -1874,6 +1881,7 @@ export class SceneManager {
   }
 
   private updateBuses60Fps(dt: number): void {
+    this.animClockSec += dt;
     const poses = this.getLiveBusPoses();
     const aliveIds = this.aliveBusIdsBuf;
     aliveIds.clear();
@@ -1893,6 +1901,9 @@ export class SceneManager {
       this.effectsEnabled &&
       camDist <= SUSPENSION_LOD_MAX_CAM_DIST &&
       this.currentSimSpeed <= 1;
+    const rigAnimBaseActive =
+      (camDist <= SUSPENSION_LOD_MAX_CAM_DIST || cabinBusId !== null) &&
+      this.currentSimSpeed <= 2;
 
     const bodyScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 160) / 260, 1.0, 5.2);
     const badgeScale = THREE.MathUtils.clamp(camDist / 255, 0.34, 5.8);
@@ -1934,8 +1945,13 @@ export class SceneManager {
         built.group.add(selectionRing);
 
         built.bodyGroup.rotation.order = 'YXZ';
+        built.sprungGroup.rotation.order = 'YXZ';
 
         const initialY = p.layer && p.layer > 0 ? 0.35 + p.layer * 0.4 : 0.45;
+        let phaseHash = 0;
+        for (let ci = 0; ci < p.id.length; ci++) {
+          phaseHash = (phaseHash * 31 + p.id.charCodeAt(ci)) | 0;
+        }
         entry = {
           id: p.id,
           lineId: p.lineId,
@@ -1944,12 +1960,16 @@ export class SceneManager {
           lineCode: p.lineCode,
           group: built.group,
           bodyGroup: built.bodyGroup,
+          chassisGroup: built.chassisGroup,
+          sprungGroup: built.sprungGroup,
           badgeSprite: built.badgeSprite,
           hitProxy,
           selectionRing,
           headlightBeamMesh: built.headlightBeamMesh,
           updateLoad: built.updateLoad,
           setInteriorVisible: built.setInteriorVisible,
+          setDoorOpen: built.setDoorOpen,
+          setSignals: built.setSignals,
           dispose: () => {
             built.dispose();
           },
@@ -1962,6 +1982,8 @@ export class SceneManager {
           pitch: 0,
           rollVel: 0,
           pitchVel: 0,
+          doorOpen: 0,
+          signalPhase: (Math.abs(phaseHash) % 100) * 0.01,
         };
         this.busModels.set(p.id, entry);
         this.busesRoot.add(entry.group);
@@ -2019,15 +2041,16 @@ export class SceneManager {
       const stepAngle = dAngle * angleSmooth;
       entry.angle += stepAngle;
 
-      // Strict-LOD procedural spring-damper suspension (pitch on accel/brake, roll on v*omega in turns)
-      // Zero allocations; completely skipped and reset to 0 when zoomed out or timeScale > 1.
+      const safeDt = Math.min(0.05, Math.max(0.004, dt));
+      const liveSpeed = p.speedMps ?? entry.speedMps;
+      const accelMps2 = THREE.MathUtils.clamp((liveSpeed - entry.speedMps) / safeDt, -6.0, 6.0);
+      const yawRate = THREE.MathUtils.clamp(stepAngle / safeDt, -2.2, 2.2);
+
+      // Strict-LOD procedural spring-damper suspension applied ONLY to sprungGroup
+      // (wheels/bogies in chassisGroup stay flat on Y=0 and never dip into asphalt).
       if (suspensionActive) {
-        const safeDt = Math.min(0.05, Math.max(0.004, dt));
-        const liveSpeed = p.speedMps ?? entry.speedMps;
-        const accelMps2 = THREE.MathUtils.clamp((liveSpeed - entry.speedMps) / safeDt, -6.0, 6.0);
         entry.speedMps += (liveSpeed - entry.speedMps) * (1 - Math.exp(-12 * safeDt));
 
-        const yawRate = THREE.MathUtils.clamp(stepAngle / safeDt, -2.2, 2.2);
         const isRail = p.mode === 'tram';
         const targetRoll = isRail
           ? 0
@@ -2067,6 +2090,33 @@ export class SceneManager {
         entry.pitchVel = 0;
       }
 
+      // Close-LOD doors, brake lights & ~1.6Hz turn signals (zero allocations, culled at far LOD)
+      if (rigAnimBaseActive && shouldBeVisible && (isCabinBus || camDist <= SUSPENSION_LOD_MAX_CAM_DIST)) {
+        const isDwelling = p.isDwelling ?? (p.dwelling && !p.holding);
+        const doorTarget = isDwelling ? 1 : 0;
+        const doorStep = Math.min(1, safeDt * 1.85);
+        const nextDoor =
+          entry.doorOpen < doorTarget
+            ? Math.min(doorTarget, entry.doorOpen + doorStep)
+            : Math.max(doorTarget, entry.doorOpen - doorStep);
+        if (Math.abs(nextDoor - entry.doorOpen) > 1e-4) {
+          entry.doorOpen = nextDoor;
+          entry.setDoorOpen(nextDoor);
+        }
+
+        const brakeOn = isDwelling || liveSpeed < 0.35 || accelMps2 < -0.65;
+        const wantRight = isDwelling || yawRate > 0.32;
+        const wantLeft = !isDwelling && yawRate < -0.32;
+        const blinkOn = ((this.animClockSec + entry.signalPhase) * 1.6) % 1 < 0.5;
+        entry.setSignals(wantLeft && blinkOn, wantRight && blinkOn, brakeOn);
+      } else {
+        if (entry.doorOpen > 0) {
+          entry.doorOpen = 0;
+          entry.setDoorOpen(0);
+        }
+        entry.setSignals(false, false, false);
+      }
+
       const isSelected = this.selectedBusId === p.id && !isCabinBus;
       const selChanged = entry.selectionRing.visible !== isSelected;
       entry.selectionRing.visible = isSelected;
@@ -2088,9 +2138,9 @@ export class SceneManager {
       if (moved) {
         entry.group.position.set(entry.x, entry.y, entry.z);
         entry.bodyGroup.rotation.y = -entry.angle;
-        entry.bodyGroup.rotation.x = entry.roll;
-        entry.bodyGroup.rotation.z = entry.pitch;
         entry.bodyGroup.scale.setScalar(effectiveBodyScale);
+        entry.sprungGroup.rotation.x = entry.roll;
+        entry.sprungGroup.rotation.z = entry.pitch;
 
         if (isSelected) {
           entry.selectionRing.scale.setScalar(effectiveBodyScale);
@@ -2112,7 +2162,7 @@ export class SceneManager {
         }
         this.cameraRig.updateCabinPose(
           dt,
-          entry.bodyGroup.matrixWorld,
+          entry.sprungGroup.matrixWorld,
           getVehicleCabinCamera(entry.modelId)
         );
       }

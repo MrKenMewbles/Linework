@@ -89,7 +89,9 @@ export async function loadAssetVehicleTemplate(
   });
 
   return {
+    chassisParts: [],
     exteriorParts: bakeGroupToParts(exteriorRoot, materials, pool),
     interiorParts: bakeGroupToParts(interiorRoot, materials, pool),
+    doorLeaves: [],
   };
 }

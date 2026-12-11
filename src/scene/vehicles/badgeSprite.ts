@@ -10,6 +10,20 @@ export function createVehicleBadgeSprite(
   updateLoad: (occupancy: number, capacity: number) => void;
   dispose: () => void;
 } {
+  if (typeof document === 'undefined') {
+    const mat = new THREE.SpriteMaterial({ transparent: true });
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.set(0, 12.2, 0);
+    sprite.scale.set(22, 7.5, 1);
+    return {
+      sprite,
+      updateLoad: () => {},
+      dispose: () => {
+        mat.dispose();
+      },
+    };
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = 248;
   canvas.height = 84;
