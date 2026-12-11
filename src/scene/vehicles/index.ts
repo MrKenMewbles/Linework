@@ -14,6 +14,7 @@ export {
   addWheelPair,
   bakeGroupToParts,
   buildBusSection,
+  buildStandardInterior,
   makeEmissiveTag,
   makeOpaqueTag,
 } from './bakeUtils';

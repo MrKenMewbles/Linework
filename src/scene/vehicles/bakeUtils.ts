@@ -393,7 +393,7 @@ export function buildBusSection(
 
   const sideWindow = new THREE.Mesh(
     new THREE.BoxGeometry(winLen, winH, width + 0.04),
-    materials.busGlass
+    GLASS_SENTINEL
   );
   sideWindow.position.set((winStartX + winEndX) * 0.5, winY, 0);
   section.add(sideWindow);
@@ -442,7 +442,7 @@ export function buildBusSection(
 
     const windshield = new THREE.Mesh(
       new THREE.BoxGeometry(0.15, windLen * 0.88, width - 0.2),
-      materials.busGlass
+      GLASS_SENTINEL
     );
     windshield.position.set(
       halfL + 0.2 - rakeDx * 0.5 + 0.04,
@@ -534,4 +534,184 @@ export function buildBusSection(
   }
 
   return section;
+}
+
+const STD_INT_FLOOR = makeOpaqueTag(0x2f3744);
+const STD_INT_WALL = makeOpaqueTag(0xdce3ec);
+const STD_INT_DASH = makeOpaqueTag(0x1f2735);
+const STD_INT_SEAT_SHELL = makeOpaqueTag(0x334155);
+const STD_INT_SEAT_FABRIC = makeOpaqueTag(0x2563eb);
+const STD_INT_POLE = makeOpaqueTag(0xfacc15);
+const STD_INT_WHEEL = makeOpaqueTag(0x15181e);
+const STD_INT_CHROME = makeOpaqueTag(0xcbd5e1);
+const STD_INT_SCREEN = makeEmissiveTag(0x38bdf8);
+const STD_INT_CEILING_LIGHT = makeEmissiveTag(0xfef3c7);
+
+/**
+ * Builds a clean, lightweight, LOD-culled vehicle interior (floor, driver cab with
+ * dashboard + glowing cluster + steering wheel, passenger seats, yellow stanchions &
+ * handrails, and ceiling light strips) for procedural bus/trolleybus/tram models.
+ */
+export function buildStandardInterior(
+  root: THREE.Group,
+  opts: {
+    xMin: number;
+    xMax: number;
+    width: number;
+    height: number;
+    isTram?: boolean;
+    hasDriverCab?: boolean;
+  }
+): void {
+  const { xMin, xMax, width, height, isTram = false, hasDriverCab = true } = opts;
+  const len = Math.max(2, xMax - xMin);
+  const cx = (xMin + xMax) * 0.5;
+  const floorY = 0.5;
+  const ceilingY = 0.45 + height - 0.12;
+  const innerW = width - 0.22;
+  const halfInnerW = innerW * 0.5;
+
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(len, 0.04, innerW), STD_INT_FLOOR);
+  floor.position.set(cx, floorY, 0);
+  root.add(floor);
+
+  const ceiling = new THREE.Mesh(new THREE.BoxGeometry(len - 0.2, 0.03, innerW), STD_INT_WALL);
+  ceiling.position.set(cx, ceilingY, 0);
+  root.add(ceiling);
+
+  for (const lz of [-halfInnerW * 0.45, halfInnerW * 0.45]) {
+    const strip = new THREE.Mesh(
+      new THREE.BoxGeometry(Math.max(1.5, len - 1.2), 0.025, 0.09),
+      STD_INT_CEILING_LIGHT
+    );
+    strip.position.set(cx - 0.2, ceilingY - 0.02, lz);
+    root.add(strip);
+  }
+
+  if (hasDriverCab) {
+    const cabZ = isTram ? 0 : -halfInnerW * 0.55;
+    const dashX = xMax - 0.58;
+    const dashW = isTram ? innerW * 0.72 : innerW * 0.44;
+
+    const dashBase = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.58, dashW), STD_INT_DASH);
+    dashBase.position.set(dashX, floorY + 0.32, cabZ);
+    root.add(dashBase);
+
+    const dashTop = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.07, dashW), STD_INT_DASH);
+    dashTop.position.set(dashX + 0.04, floorY + 0.64, cabZ);
+    dashTop.rotation.z = -0.14;
+    root.add(dashTop);
+
+    const cluster = new THREE.Mesh(
+      new THREE.BoxGeometry(0.03, 0.2, Math.min(0.46, dashW * 0.5)),
+      STD_INT_SCREEN
+    );
+    cluster.position.set(dashX - 0.26, floorY + 0.68, cabZ);
+    cluster.rotation.z = -0.32;
+    root.add(cluster);
+
+    if (!isTram) {
+      const col = new THREE.Group();
+      col.position.set(dashX - 0.45, floorY + 0.72, cabZ);
+      col.rotation.z = 0.55;
+      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.042, 0.42, 8), STD_INT_DASH);
+      shaft.position.y = -0.21;
+      col.add(shaft);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.022, 6, 14), STD_INT_WHEEL);
+      rim.rotation.x = Math.PI / 2;
+      col.add(rim);
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.07, 0.04, 8), STD_INT_CHROME);
+      col.add(hub);
+      root.add(col);
+    } else {
+      const lever = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.34, 6), STD_INT_CHROME);
+      lever.position.set(dashX - 0.2, floorY + 0.74, -0.32);
+      lever.rotation.z = 0.22;
+      root.add(lever);
+    }
+
+    const drvSeat = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.1, 0.44), STD_INT_SEAT_FABRIC);
+    drvSeat.position.set(dashX - 0.96, floorY + 0.45, cabZ);
+    root.add(drvSeat);
+
+    const drvBack = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.68, 0.44), STD_INT_SEAT_SHELL);
+    drvBack.position.set(dashX - 1.18, floorY + 0.78, cabZ);
+    drvBack.rotation.z = 0.14;
+    root.add(drvBack);
+
+    const cabWall = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.92, dashW), STD_INT_DASH);
+    cabWall.position.set(dashX - 1.48, floorY + 0.48, cabZ);
+    root.add(cabWall);
+  }
+
+  const seatStartX = xMin + 0.65;
+  const seatEndX = hasDriverCab ? xMax - 2.45 : xMax - 0.65;
+  const zOffsets =
+    width < 2.25
+      ? [-halfInnerW + 0.28, halfInnerW - 0.28]
+      : [-halfInnerW + 0.25, -halfInnerW + 0.66, halfInnerW - 0.66, halfInnerW - 0.25];
+
+  const rowCount = Math.max(1, Math.floor((seatEndX - seatStartX) / 0.92));
+  const seatPositions: Array<{ x: number; z: number }> = [];
+  for (let r = 0; r <= rowCount; r++) {
+    const sx = seatStartX + r * 0.92;
+    if (sx > seatEndX) break;
+    for (const sz of zOffsets) {
+      seatPositions.push({ x: sx, z: sz });
+    }
+  }
+
+  if (seatPositions.length > 0) {
+    const panGeo = new THREE.BoxGeometry(0.38, 0.06, 0.36);
+    const backGeo = new THREE.BoxGeometry(0.05, 0.52, 0.36);
+    const grabGeo = new THREE.BoxGeometry(0.05, 0.045, 0.2);
+    const imPan = new THREE.InstancedMesh(panGeo, STD_INT_SEAT_FABRIC, seatPositions.length);
+    const imBack = new THREE.InstancedMesh(backGeo, STD_INT_SEAT_SHELL, seatPositions.length);
+    const imGrab = new THREE.InstancedMesh(grabGeo, STD_INT_POLE, seatPositions.length);
+    const dummy = new THREE.Object3D();
+
+    seatPositions.forEach((s, i) => {
+      dummy.position.set(s.x, floorY + 0.42, s.z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.updateMatrix();
+      imPan.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(s.x - 0.17, floorY + 0.68, s.z);
+      dummy.rotation.set(0, 0, 0.14);
+      dummy.updateMatrix();
+      imBack.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(s.x - 0.21, floorY + 0.96, s.z);
+      dummy.updateMatrix();
+      imGrab.setMatrixAt(i, dummy.matrix);
+    });
+    root.add(imPan, imBack, imGrab);
+  }
+
+  const railLen = Math.max(1.2, (hasDriverCab ? xMax - 2.1 : xMax - 0.5) - (xMin + 0.6));
+  const railCenterX = (xMin + 0.6 + (hasDriverCab ? xMax - 2.1 : xMax - 0.5)) * 0.5;
+  const railY = Math.min(ceilingY - 0.42, 2.16);
+  for (const rz of [-0.38, 0.38]) {
+    const rail = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.018, 0.018, railLen, 6),
+      STD_INT_POLE
+    );
+    rail.rotation.z = Math.PI / 2;
+    rail.position.set(railCenterX, railY, rz);
+    root.add(rail);
+  }
+
+  const poleH = ceilingY - floorY;
+  const poleCount = Math.max(2, Math.floor(railLen / 2.2));
+  for (let i = 0; i <= poleCount; i++) {
+    const px = xMin + 0.8 + (i / poleCount) * Math.max(0.5, railLen - 0.4);
+    for (const pz of [-0.38, 0.38]) {
+      const pole = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.018, 0.018, poleH, 6),
+        STD_INT_POLE
+      );
+      pole.position.set(px, floorY + poleH * 0.5, pz);
+      root.add(pole);
+    }
+  }
 }

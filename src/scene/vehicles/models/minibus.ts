@@ -1,10 +1,16 @@
 import * as THREE from 'three';
-import { LIVERY_SENTINEL, addWheelPair, buildBusSection } from '../bakeUtils';
+import {
+  LIVERY_SENTINEL,
+  addWheelPair,
+  buildBusSection,
+  buildStandardInterior,
+} from '../bakeUtils';
 import type { BuilderVehicleDefinition } from '../types';
 
 export const minibusDefinition: BuilderVehicleDefinition = {
   id: 'minibus',
   source: 'builder',
+  cabinCamera: { position: [1.85, 1.66, -0.52] },
   buildExterior(root, { materials, pool }) {
     const width = 2.1;
     const height = 2.4;
@@ -24,5 +30,8 @@ export const minibusDefinition: BuilderVehicleDefinition = {
     shadow.scale.set(9.2, 1, 3.4);
     shadow.position.y = 0.06;
     root.add(shadow);
+  },
+  buildInterior(root) {
+    buildStandardInterior(root, { xMin: -3.5, xMax: 3.4, width: 2.1, height: 2.4 });
   },
 };

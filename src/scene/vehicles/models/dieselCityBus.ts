@@ -902,7 +902,7 @@ export const dieselCityBusDefinition: BuilderVehicleDefinition = {
   id: 'diesel',
   source: 'builder',
   interiorLodDistance: 130,
-  cabinCamera: { position: [4.56, 2.08, -0.66] },
+  cabinCamera: { position: [4.36, 1.76, -0.66] },
   buildExterior,
   buildInterior,
 };

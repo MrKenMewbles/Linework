@@ -35,9 +35,9 @@ export class CameraRig {
   private cabinView = false;
   private cabinLookYaw = 0;
   private cabinLookYawGoal = 0;
-  private cabinLookPitch = -0.05;
-  private cabinLookPitchGoal = -0.05;
-  private cabinFov = 66;
+  private cabinLookPitch = -0.14;
+  private cabinLookPitchGoal = -0.14;
+  private cabinFov = 72;
   private readonly defaultFov: number;
   private readonly cabinEyeBuf = new THREE.Vector3();
   private readonly cabinLookBuf = new THREE.Vector3();
@@ -95,9 +95,9 @@ export class CameraRig {
     if (enabled) {
       this.cabinLookYaw = 0;
       this.cabinLookYawGoal = 0;
-      this.cabinLookPitch = -0.05;
-      this.cabinLookPitchGoal = -0.05;
-      this.cabinFov = 66;
+      this.cabinLookPitch = -0.14;
+      this.cabinLookPitchGoal = -0.14;
+      this.cabinFov = 72;
     } else {
       this.restoreOrbitCameraParams();
     }

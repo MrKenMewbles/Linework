@@ -4,6 +4,7 @@ import {
   addTrolleyPoles,
   addWheelPair,
   buildBusSection,
+  buildStandardInterior,
 } from '../bakeUtils';
 import type { BuilderVehicleDefinition, VehicleBuildContext } from '../types';
 
@@ -59,18 +60,27 @@ function buildArticulatedExterior(
   root.add(shadow);
 }
 
+function buildArticulatedInterior(root: THREE.Group): void {
+  buildStandardInterior(root, { xMin: 0.3, xMax: 9.3, width: 2.55, height: 2.72, hasDriverCab: true });
+  buildStandardInterior(root, { xMin: -8.2, xMax: -1.1, width: 2.55, height: 2.72, hasDriverCab: false });
+}
+
 export const articulatedBusDefinition: BuilderVehicleDefinition = {
   id: 'articulated',
   source: 'builder',
+  cabinCamera: { position: [7.72, 1.76, -0.64] },
   buildExterior(root, ctx) {
     buildArticulatedExterior(root, ctx, false);
   },
+  buildInterior: buildArticulatedInterior,
 };
 
 export const articulatedTrolleybusDefinition: BuilderVehicleDefinition = {
   id: 'trolleybus_artic',
   source: 'builder',
+  cabinCamera: { position: [7.72, 1.76, -0.64] },
   buildExterior(root, ctx) {
     buildArticulatedExterior(root, ctx, true);
   },
+  buildInterior: buildArticulatedInterior,
 };

@@ -4,12 +4,14 @@ import {
   addTrolleyPoles,
   addWheelPair,
   buildBusSection,
+  buildStandardInterior,
 } from '../bakeUtils';
 import type { BuilderVehicleDefinition } from '../types';
 
 export const trolleybusDefinition: BuilderVehicleDefinition = {
   id: 'trolleybus',
   source: 'builder',
+  cabinCamera: { position: [4.22, 1.76, -0.64] },
   buildExterior(root, { materials, pool }) {
     const width = 2.55;
     const height = 2.72;
@@ -32,5 +34,8 @@ export const trolleybusDefinition: BuilderVehicleDefinition = {
     shadow.scale.set(14.4, 1, 4.0);
     shadow.position.y = 0.06;
     root.add(shadow);
+  },
+  buildInterior(root) {
+    buildStandardInterior(root, { xMin: -5.9, xMax: 5.8, width: 2.55, height: 2.72 });
   },
 };

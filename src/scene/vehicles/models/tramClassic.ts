@@ -1,10 +1,16 @@
 import * as THREE from 'three';
-import { LIVERY_SENTINEL, addTramPantograph, buildBusSection } from '../bakeUtils';
+import {
+  LIVERY_SENTINEL,
+  addTramPantograph,
+  buildBusSection,
+  buildStandardInterior,
+} from '../bakeUtils';
 import type { BuilderVehicleDefinition } from '../types';
 
 export const tramClassicDefinition: BuilderVehicleDefinition = {
   id: 'tram_classic',
   source: 'builder',
+  cabinCamera: { position: [5.42, 1.82, 0] },
   buildExterior(root, { materials, pool }) {
     const width = 2.45;
     const height = 2.72;
@@ -32,5 +38,14 @@ export const tramClassicDefinition: BuilderVehicleDefinition = {
     shadow.scale.set(16.8, 1, 3.7);
     shadow.position.y = 0.06;
     root.add(shadow);
+  },
+  buildInterior(root) {
+    buildStandardInterior(root, {
+      xMin: -7.1,
+      xMax: 7.0,
+      width: 2.45,
+      height: 2.82,
+      isTram: true,
+    });
   },
 };
