@@ -7,6 +7,46 @@ export function getZoomBand(distance: number): number {
   return 3;
 }
 
+const CABIN_MAX_LOOK_YAW = 2.95;
+
+/**
+ * Computes the driver's local eye position with a smooth lateral lean toward the open aisle
+ * (or around the center seat headrest in trams) when turning the head backward, preventing
+ * the camera from staring into the seat headrest or rear cab bulkhead wall. Zero allocations.
+ */
+export function applyCabinRearLookLean(
+  localEye: [number, number, number],
+  lookYaw: number,
+  out: THREE.Vector3
+): THREE.Vector3 {
+  const t = THREE.MathUtils.clamp((Math.abs(lookYaw) - 0.85) / 1.45, 0, 1);
+  const backFactor = t * t * (3 - 2 * t);
+  const eyeX = localEye[0];
+  const eyeY = localEye[1];
+  const eyeZ = localEye[2];
+
+  if (backFactor <= 1e-4) {
+    return out.set(eyeX, eyeY, eyeZ);
+  }
+
+  let targetZ: number;
+  if (eyeZ < -0.15) {
+    // Left-hand drive bus/trolleybus: lean smoothly right into the open center aisle
+    targetZ = lookYaw >= 0 ? 0.16 : 0.08;
+  } else if (eyeZ > 0.15) {
+    targetZ = lookYaw <= 0 ? -0.16 : -0.08;
+  } else {
+    // Center-cab tram: lean around the headrest toward the looked-over shoulder
+    targetZ = (lookYaw >= 0 ? 1 : -1) * 0.42;
+  }
+
+  return out.set(
+    eyeX + 0.08 * backFactor,
+    eyeY + 0.06 * backFactor,
+    eyeZ + (targetZ - eyeZ) * backFactor
+  );
+}
+
 /**
  * Manages damped isometric camera orbit/pan/zoom, WASD keyboard movement,
  * smooth vehicle-follow tracking, and LOD zoom-band transitions.
@@ -114,8 +154,8 @@ export class CameraRig {
   applyCabinLook(dx: number, dy: number): void {
     this.cabinLookYawGoal = THREE.MathUtils.clamp(
       this.cabinLookYawGoal + dx * 0.0055,
-      -2.25,
-      2.25
+      -CABIN_MAX_LOOK_YAW,
+      CABIN_MAX_LOOK_YAW
     );
     this.cabinLookPitchGoal = THREE.MathUtils.clamp(
       this.cabinLookPitchGoal - dy * 0.0045,
@@ -288,10 +328,18 @@ export class CameraRig {
       if (this.keysPressed.has('KeyE')) this.yawGoal += 1.2 * dt;
     } else {
       if (this.keysPressed.has('KeyQ')) {
-        this.cabinLookYawGoal = THREE.MathUtils.clamp(this.cabinLookYawGoal - 1.4 * dt, -2.25, 2.25);
+        this.cabinLookYawGoal = THREE.MathUtils.clamp(
+          this.cabinLookYawGoal - 1.4 * dt,
+          -CABIN_MAX_LOOK_YAW,
+          CABIN_MAX_LOOK_YAW
+        );
       }
       if (this.keysPressed.has('KeyE')) {
-        this.cabinLookYawGoal = THREE.MathUtils.clamp(this.cabinLookYawGoal + 1.4 * dt, -2.25, 2.25);
+        this.cabinLookYawGoal = THREE.MathUtils.clamp(
+          this.cabinLookYawGoal + 1.4 * dt,
+          -CABIN_MAX_LOOK_YAW,
+          CABIN_MAX_LOOK_YAW
+        );
       }
     }
 
@@ -363,7 +411,9 @@ export class CameraRig {
     this.cabinLookYaw += (this.cabinLookYawGoal - this.cabinLookYaw) * damp;
     this.cabinLookPitch += (this.cabinLookPitchGoal - this.cabinLookPitch) * damp;
 
-    this.cabinEyeBuf.set(localEye[0], localEye[1], localEye[2]).applyMatrix4(bodyWorldMatrix);
+    applyCabinRearLookLean(localEye, this.cabinLookYaw, this.cabinEyeBuf).applyMatrix4(
+      bodyWorldMatrix
+    );
 
     const cosP = Math.cos(this.cabinLookPitch);
     const sinP = Math.sin(this.cabinLookPitch);

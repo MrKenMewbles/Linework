@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { BusModelId } from '../core/commands';
+import { applyCabinRearLookLean } from './CameraRig';
 import { createSceneMaterialLibrary, type SceneMaterialLibrary } from './materials';
 import {
   ALL_BUS_MODEL_IDS,
@@ -214,7 +215,7 @@ export class VehicleShowroom {
     const dy = e.clientY - this.lastPointerY;
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
-    this.cabinLookYaw = THREE.MathUtils.clamp(this.cabinLookYaw - dx * 0.004, -2.1, 2.1);
+    this.cabinLookYaw = THREE.MathUtils.clamp(this.cabinLookYaw - dx * 0.004, -2.95, 2.95);
     this.cabinLookPitch = THREE.MathUtils.clamp(this.cabinLookPitch - dy * 0.003, -0.55, 0.55);
   };
 
@@ -259,7 +260,7 @@ export class VehicleShowroom {
         handle.group.updateMatrixWorld(true);
         const eye = getVehicleCabinCamera(this.state.cabinModelId);
         const mat = handle.sprungGroup.matrixWorld;
-        this.tmpEye.set(eye[0], eye[1], eye[2]).applyMatrix4(mat);
+        applyCabinRearLookLean(eye, this.cabinLookYaw, this.tmpEye).applyMatrix4(mat);
         const cosP = Math.cos(this.cabinLookPitch);
         const sinP = Math.sin(this.cabinLookPitch);
         const cosY = Math.cos(this.cabinLookYaw);

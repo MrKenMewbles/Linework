@@ -51,6 +51,25 @@ export interface VehicleSectionBlueprint {
   roofModules: VehicleRoofModuleBlueprint[];
 }
 
+export type VehicleFrontStyle =
+  | 'van'
+  | 'city_classic'
+  | 'ev_visor'
+  | 'heavy_quad'
+  | 'trolley_sleek'
+  | 'trolley_heavy'
+  | 'tram_retro'
+  | 'tram_aero';
+
+export type VehicleRearStyle =
+  | 'van'
+  | 'diesel_louver'
+  | 'ev_clean'
+  | 'artic_heavy'
+  | 'trolley_reels'
+  | 'tram_retro'
+  | 'tram_aero';
+
 /**
  * 1:1 real-scale (meters) parametric blueprint for procedural 3D transit vehicles.
  * Coordinate convention: +X forward, +Y up (ground at Y=0), +Z right (boarding curb).
@@ -76,6 +95,10 @@ export interface VehicleBlueprint {
   noseRake: number;
   /** Optional horizontal setback of rear roof edge relative to rear beltline (meters). */
   rearRake?: number;
+  /** Distinct exterior front face styling preset. */
+  frontStyle?: VehicleFrontStyle;
+  /** Distinct exterior rear face styling preset. */
+  rearStyle?: VehicleRearStyle;
   /** Adds classic cream lower-body tram stripe. */
   hasCreamTramStripe?: boolean;
   /** Adds subtle green electric accent lighting & trim. */

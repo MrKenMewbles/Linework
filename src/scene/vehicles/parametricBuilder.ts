@@ -10,21 +10,16 @@ import {
   type SectionPlacement,
   type VehicleBlueprint,
 } from './blueprint';
+import { addFrontFace, addRearFace } from './parametricFaces';
 import { buildParametricInterior } from './parametricInterior';
 import {
-  E_ELECTRIC_GREEN,
-  E_HEADLIGHT,
-  E_LED_AMBER,
   E_MARKER_AMBER,
-  E_TAILLIGHT,
   GLASS_SENTINEL,
   LIVERY_SENTINEL,
   M_BUMPER,
   M_CREAM_STRIPE,
-  M_DARK_METAL,
   M_DARK_TRIM,
   M_INNER_WALL,
-  M_PLATE,
   M_ROOF_CAP,
   addArticulationBellows,
   addRoofModule,
@@ -414,361 +409,6 @@ function addSectionSideWall(
   }
 }
 
-function addFrontNose(
-  exteriorRoot: THREE.Group,
-  chassisRoot: THREE.Group,
-  leftBlinkerRoot: THREE.Group,
-  rightBlinkerRoot: THREE.Group,
-  bp: VehicleBlueprint,
-  placement: SectionPlacement,
-  ctx: VehicleBuildContext
-): void {
-  const { centerX, halfLen } = placement;
-  const frontX = centerX + halfLen;
-  const halfW = bp.width * 0.5;
-  const sideWallTopY = bp.height - 0.09;
-  const isTram = bp.runningGear === 'tram_bogies';
-
-  // Bumper & lower front mask
-  const bumperH = Math.min(0.28, (bp.beltY - bp.baseY) * 0.34);
-  const fBumper = new THREE.Mesh(new THREE.BoxGeometry(0.14, bumperH, bp.width - 0.02), M_BUMPER);
-  fBumper.position.set(frontX - 0.07, bp.baseY + bumperH * 0.5, 0);
-  exteriorRoot.add(fBumper);
-
-  const maskH = Math.max(0.3, bp.beltY - (bp.baseY + bumperH) + 0.02);
-  const fMask = new THREE.Mesh(
-    new THREE.BoxGeometry(0.09, maskH, bp.width - bp.wallT * 2),
-    LIVERY_SENTINEL
-  );
-  fMask.position.set(frontX - 0.045, bp.baseY + bumperH + maskH * 0.5 - 0.01, 0);
-  exteriorRoot.add(fMask);
-
-  const fInner = new THREE.Mesh(
-    new THREE.BoxGeometry(0.025, bp.beltY - bp.baseY - 0.04, bp.width - bp.wallT * 2 - 0.02),
-    M_INNER_WALL
-  );
-  fInner.position.set(frontX - 0.1, (bp.baseY + bp.beltY) * 0.5, 0);
-  exteriorRoot.add(fInner);
-
-  const fGrille = new THREE.Mesh(
-    new THREE.BoxGeometry(0.025, Math.min(0.24, maskH * 0.42), bp.width * 0.45),
-    M_DARK_TRIM
-  );
-  fGrille.position.set(frontX - 0.005, bp.baseY + bumperH + maskH * 0.45, 0);
-  exteriorRoot.add(fGrille);
-
-  if (!isTram) {
-    const fPlate = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.12, 0.5), M_PLATE);
-    fPlate.position.set(frontX + 0.006, bp.baseY + bumperH * 0.62, 0);
-    exteriorRoot.add(fPlate);
-  } else {
-    // Tram front coupler housing
-    const coupler = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.16, 0.34), M_DARK_METAL);
-    coupler.position.set(frontX + 0.06, bp.baseY + 0.14, 0);
-    exteriorRoot.add(coupler);
-  }
-
-  if (bp.isElectricAccent) {
-    const ecoLine = new THREE.Mesh(
-      new THREE.BoxGeometry(0.022, 0.036, bp.width * 0.68),
-      E_ELECTRIC_GREEN
-    );
-    ecoLine.position.set(frontX + 0.006, bp.beltY - 0.04, 0);
-    exteriorRoot.add(ecoLine);
-  }
-
-  // Sloped windshield, A-pillars, destination LED header & wipers
-  const rakeAngle = Math.atan2(bp.noseRake, bp.height - bp.beltY);
-  const slopeLen = Math.hypot(bp.noseRake, bp.height - bp.beltY);
-  const pilMidX = centerX + (frontRakeXAtY(bp, halfLen, bp.beltY) + frontRakeXAtY(bp, halfLen, sideWallTopY)) * 0.5;
-  const pilMidY = (bp.beltY + sideWallTopY) * 0.5;
-
-  for (const side of [-1, 1]) {
-    const pillar = new THREE.Mesh(
-      new THREE.BoxGeometry(0.085, slopeLen - 0.12, 0.085),
-      M_DARK_TRIM
-    );
-    pillar.position.set(pilMidX, pilMidY, side * (halfW - 0.095));
-    pillar.rotation.z = rakeAngle;
-    exteriorRoot.add(pillar);
-  }
-
-  const wsBotY = bp.winBottomY - 0.01;
-  const wsTopY = bp.winTopY;
-  const wsBotX = centerX + frontRakeXAtY(bp, halfLen, wsBotY);
-  const wsTopX = centerX + frontRakeXAtY(bp, halfLen, wsTopY);
-  const wsLen = Math.hypot(wsBotX - wsTopX, wsTopY - wsBotY);
-
-  const windshield = new THREE.Mesh(
-    new THREE.PlaneGeometry(bp.width - 0.21, wsLen),
-    GLASS_SENTINEL
-  );
-  windshield.position.set((wsBotX + wsTopX) * 0.5 - 0.02, (wsBotY + wsTopY) * 0.5, 0);
-  windshield.rotation.order = 'YXZ';
-  windshield.rotation.y = Math.PI / 2;
-  windshield.rotation.x = -rakeAngle;
-  exteriorRoot.add(windshield);
-
-  const hdrBotY = wsTopY;
-  const hdrTopY = sideWallTopY;
-  const hdrBotX = centerX + frontRakeXAtY(bp, halfLen, hdrBotY);
-  const hdrTopX = centerX + frontRakeXAtY(bp, halfLen, hdrTopY);
-  const hdrLen = Math.hypot(hdrBotX - hdrTopX, hdrTopY - hdrBotY);
-  const hdrMidX = (hdrBotX + hdrTopX) * 0.5 - 0.03;
-  const hdrMidY = (hdrBotY + hdrTopY) * 0.5;
-
-  const hdrBox = new THREE.Mesh(
-    new THREE.BoxGeometry(0.11, hdrLen + 0.02, bp.width - 0.17),
-    M_DARK_TRIM
-  );
-  hdrBox.position.set(hdrMidX - 0.04, hdrMidY, 0);
-  hdrBox.rotation.z = rakeAngle;
-  exteriorRoot.add(hdrBox);
-
-  const ledRouteSign = new THREE.Mesh(
-    new THREE.BoxGeometry(0.03, Math.min(0.25, hdrLen * 0.72), bp.width * 0.66),
-    E_LED_AMBER
-  );
-  ledRouteSign.position.set(hdrMidX + 0.02, hdrMidY, 0);
-  ledRouteSign.rotation.z = rakeAngle;
-  exteriorRoot.add(ledRouteSign);
-
-  // Dual windshield wipers
-  for (const [wz, idx] of [
-    [-bp.width * 0.18, 0],
-    [bp.width * 0.18, 1],
-  ] as const) {
-    const wiperPivot = new THREE.Group();
-    wiperPivot.position.set(wsBotX + 0.01, wsBotY, wz);
-    wiperPivot.rotation.z = rakeAngle;
-
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.58, 0.02), M_DARK_METAL);
-    arm.position.set(0.02, 0.28, idx === 0 ? 0.13 : -0.13);
-    arm.rotation.x = idx === 0 ? -0.45 : 0.45;
-    wiperPivot.add(arm);
-
-    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.52, 0.026), M_BUMPER);
-    blade.position.set(0.015, 0.52, idx === 0 ? 0.3 : -0.3);
-    blade.rotation.x = idx === 0 ? -0.25 : 0.25;
-    wiperPivot.add(blade);
-    exteriorRoot.add(wiperPivot);
-  }
-
-  // Headlights, fog lamps & dynamic front turn signals
-  const hlY = bp.baseY + bumperH + maskH * 0.16;
-  const hlZ = bp.width * 0.36;
-  for (const side of [-1, 1]) {
-    const hz = side * hlZ;
-    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.15, 0.34), M_DARK_TRIM);
-    housing.position.set(frontX - 0.01, hlY, hz);
-    exteriorRoot.add(housing);
-
-    const mainBeam = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.1, 0.21), E_HEADLIGHT);
-    mainBeam.position.set(frontX + 0.002, hlY, hz - side * 0.045);
-    exteriorRoot.add(mainBeam);
-
-    // Dynamic front blinker placed in leftBlinkerRoot (side < 0) or rightBlinkerRoot (side > 0)
-    const blinker = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.11, 0.095), E_MARKER_AMBER);
-    blinker.position.set(frontX + 0.006, hlY, hz + side * 0.115);
-    (side < 0 ? leftBlinkerRoot : rightBlinkerRoot).add(blinker);
-
-    const fogLamp = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.038, 0.03, 10), E_HEADLIGHT);
-    fogLamp.rotation.z = Math.PI / 2;
-    fogLamp.position.set(frontX - 0.005, bp.baseY + bumperH * 0.5, hz * 0.96);
-    exteriorRoot.add(fogLamp);
-  }
-
-  // Side exterior mirrors (full bus mirrors or compact tram mirrors)
-  const mirrorY = bp.winBottomY + (bp.winTopY - bp.winBottomY) * 0.66;
-  const mirrorX = centerX + frontRakeXAtY(bp, halfLen, mirrorY) + 0.16;
-  const armReach = isTram ? 0.22 : 0.32;
-  for (const side of [-1, 1]) {
-    const mirrorGroup = new THREE.Group();
-    mirrorGroup.position.set(mirrorX, mirrorY, side * (halfW - 0.03));
-
-    const arm1 = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.014, 0.014, armReach, 6),
-      M_DARK_METAL
-    );
-    arm1.rotation.x = Math.PI / 2;
-    arm1.rotation.z = -0.32;
-    arm1.position.set(0.07, 0.09, side * (armReach * 0.45));
-    mirrorGroup.add(arm1);
-
-    const head = new THREE.Mesh(
-      new THREE.BoxGeometry(0.095, isTram ? 0.24 : 0.34, 0.16),
-      M_BUMPER
-    );
-    head.position.set(0.16, -0.02, side * (armReach * 0.78));
-    head.rotation.y = side * -0.18;
-    mirrorGroup.add(head);
-    exteriorRoot.add(mirrorGroup);
-  }
-
-  // Front roof clearance lights
-  const roofFrontX = centerX + frontRakeXAtY(bp, halfLen, bp.height);
-  for (const side of [-1, 1]) {
-    const fClr = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.08), E_HEADLIGHT);
-    fClr.position.set(roofFrontX + 0.01, bp.height - 0.02, side * (halfW - 0.18));
-    exteriorRoot.add(fClr);
-  }
-
-  // Headlight beam sits on the road plane inside chassisRoot (never dips below asphalt on pitch!)
-  const beam = new THREE.Mesh(ctx.pool.beamGeo, ctx.materials.busHeadlightBeam);
-  beam.position.set(frontX + 3.8, 0.14, 0);
-  beam.renderOrder = 6;
-  chassisRoot.add(beam);
-}
-
-function addRearWall(
-  exteriorRoot: THREE.Group,
-  leftBlinkerRoot: THREE.Group,
-  rightBlinkerRoot: THREE.Group,
-  brakeLightsRoot: THREE.Group,
-  bp: VehicleBlueprint,
-  placement: SectionPlacement
-): void {
-  const { centerX, halfLen, section } = placement;
-  const rearX = centerX - halfLen;
-  const halfW = bp.width * 0.5;
-  const sideWallTopY = bp.height - 0.09;
-  const isTram = bp.runningGear === 'tram_bogies';
-  const rearRake = bp.rearRake ?? 0;
-
-  // Rear bumper & lower rear deck
-  const bumperH = Math.min(0.27, (bp.beltY - bp.baseY) * 0.33);
-  const rBumper = new THREE.Mesh(new THREE.BoxGeometry(0.12, bumperH, bp.width - 0.02), M_BUMPER);
-  rBumper.position.set(rearX + 0.06, bp.baseY + bumperH * 0.5, 0);
-  exteriorRoot.add(rBumper);
-
-  const lowerPanelTopY = bp.winBottomY + 0.1;
-  const lowerH = Math.max(0.35, lowerPanelTopY - (bp.baseY + bumperH));
-  const rLower = new THREE.Mesh(
-    new THREE.BoxGeometry(0.075, lowerH, bp.width - bp.wallT * 2),
-    LIVERY_SENTINEL
-  );
-  rLower.position.set(rearX + 0.038, bp.baseY + bumperH + lowerH * 0.5, 0);
-  exteriorRoot.add(rLower);
-
-  const rInner = new THREE.Mesh(
-    new THREE.BoxGeometry(0.025, lowerH - 0.04, bp.width - bp.wallT * 2 - 0.02),
-    M_INNER_WALL
-  );
-  rInner.position.set(rearX + 0.088, bp.baseY + bumperH + lowerH * 0.5, 0);
-  exteriorRoot.add(rInner);
-
-  if (section.hasRearEngineShelf) {
-    for (const gz of [-0.66, 0, 0.66]) {
-      const grill = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.28, 0.44), M_DARK_TRIM);
-      grill.position.set(rearX + 0.005, bp.baseY + bumperH + lowerH * 0.45, gz);
-      exteriorRoot.add(grill);
-    }
-  }
-
-  // Rear upper pillars, header & rear window (handles optional rearRake smoothly)
-  const rWinBotY = lowerPanelTopY;
-  const rWinTopY = Math.min(bp.winTopY - 0.08, sideWallTopY - 0.34);
-  const rWinH = Math.max(0.5, rWinTopY - rWinBotY);
-  const rWinW = bp.width - 0.62;
-  const rearAngle = rearRake > 0.02 ? Math.atan2(rearRake, bp.height - bp.beltY) : 0;
-
-  const rWinBotX = centerX + rearRakeXAtY(bp, halfLen, rWinBotY);
-  const rWinTopX = centerX + rearRakeXAtY(bp, halfLen, rWinTopY);
-  const rWinSlopeLen = Math.hypot(rWinTopX - rWinBotX, rWinH);
-
-  const rWin = new THREE.Mesh(new THREE.PlaneGeometry(rWinW, rWinSlopeLen), GLASS_SENTINEL);
-  rWin.position.set((rWinBotX + rWinTopX) * 0.5 + 0.035, (rWinBotY + rWinTopY) * 0.5, 0);
-  rWin.rotation.order = 'YXZ';
-  rWin.rotation.y = -Math.PI / 2;
-  rWin.rotation.x = -rearAngle;
-  exteriorRoot.add(rWin);
-
-  const upperSpanH = sideWallTopY - rWinBotY;
-  const upperBotX = centerX + rearRakeXAtY(bp, halfLen, rWinBotY);
-  const upperTopX = centerX + rearRakeXAtY(bp, halfLen, sideWallTopY);
-  const upperSlopeLen = Math.hypot(upperTopX - upperBotX, upperSpanH);
-  const colW = (bp.width - bp.wallT * 2 - rWinW) * 0.5 + 0.02;
-
-  for (const side of [-1, 1]) {
-    const col = new THREE.Mesh(
-      new THREE.BoxGeometry(0.075, upperSlopeLen, colW),
-      LIVERY_SENTINEL
-    );
-    col.position.set(
-      (upperBotX + upperTopX) * 0.5 + 0.038,
-      (rWinBotY + sideWallTopY) * 0.5,
-      side * (halfW - bp.wallT - colW * 0.5)
-    );
-    col.rotation.z = -rearAngle;
-    exteriorRoot.add(col);
-  }
-
-  const hdrH = sideWallTopY - rWinTopY;
-  const hdrBotX = rWinTopX;
-  const hdrTopX = upperTopX;
-  const hdrSlopeLen = Math.hypot(hdrTopX - hdrBotX, hdrH);
-  const rHeader = new THREE.Mesh(
-    new THREE.BoxGeometry(0.075, hdrSlopeLen + 0.02, rWinW + 0.04),
-    LIVERY_SENTINEL
-  );
-  rHeader.position.set((hdrBotX + hdrTopX) * 0.5 + 0.038, (rWinTopY + sideWallTopY) * 0.5, 0);
-  rHeader.rotation.z = -rearAngle;
-  exteriorRoot.add(rHeader);
-
-  // Constant position taillight bar & roof clearance lights
-  const tailBar = new THREE.Mesh(
-    new THREE.BoxGeometry(0.024, 0.04, bp.width * 0.8),
-    E_TAILLIGHT
-  );
-  tailBar.position.set(rearX - 0.002, lowerPanelTopY - 0.04, 0);
-  exteriorRoot.add(tailBar);
-
-  const roofRearX = centerX + rearRakeXAtY(bp, halfLen, bp.height);
-  for (const side of [-1, 1]) {
-    const rClr = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.08), E_TAILLIGHT);
-    rClr.position.set(roofRearX - 0.005, bp.height - 0.02, side * (halfW - 0.18));
-    exteriorRoot.add(rClr);
-  }
-
-  // Dynamic top 3rd brake light -> brakeLightsRoot
-  const topBrakeX = centerX + rearRakeXAtY(bp, halfLen, sideWallTopY - 0.12);
-  const topBrake = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.06, 0.62), E_TAILLIGHT);
-  topBrake.position.set(topBrakeX - 0.008, sideWallTopY - 0.12, 0);
-  topBrake.rotation.z = -rearAngle;
-  brakeLightsRoot.add(topBrake);
-
-  // Rear left/right clusters: dark housing (exterior) + dynamic brake + dynamic blinkers
-  const clusterY = bp.baseY + bumperH + lowerH * 0.42;
-  const clusterZ = halfW - 0.16;
-  for (const side of [-1, 1]) {
-    const tz = side * clusterZ;
-    const cluster = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.44, 0.14), M_DARK_TRIM);
-    cluster.position.set(rearX + 0.004, clusterY, tz);
-    exteriorRoot.add(cluster);
-
-    // Dim baseline tail lamp in static exterior
-    const tailPos = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.1, 0.095), E_TAILLIGHT);
-    tailPos.position.set(rearX - 0.002, clusterY + 0.14, tz);
-    exteriorRoot.add(tailPos);
-
-    // Dynamic bright brake lamp -> brakeLightsRoot
-    const brake = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.24, 0.11), E_TAILLIGHT);
-    brake.position.set(rearX - 0.008, clusterY + 0.06, tz);
-    brakeLightsRoot.add(brake);
-
-    // Dynamic rear blinker -> leftBlinkerRoot (side < 0) or rightBlinkerRoot (side > 0)
-    const blinker = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.13, 0.11), E_MARKER_AMBER);
-    blinker.position.set(rearX - 0.008, clusterY - 0.13, tz);
-    (side < 0 ? leftBlinkerRoot : rightBlinkerRoot).add(blinker);
-  }
-
-  if (!isTram) {
-    const rPlate = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.12, 0.5), M_PLATE);
-    rPlate.position.set(rearX - 0.006, bp.baseY + bumperH * 0.6, 0);
-    exteriorRoot.add(rPlate);
-  }
-}
-
 function addSectionRoofAndUnderbody(
   exteriorRoot: THREE.Group,
   bp: VehicleBlueprint,
@@ -896,9 +536,9 @@ export function buildParametricVehicleTemplate(
     // 2. Roof shell, underbody pan, wheel wells & roof modules
     addSectionRoofAndUnderbody(exteriorRoot, bp, placement);
 
-    // 3. Front nose & rear wall
+    // 3. Front face & rear wall (model-specific styling presets)
     if (isFront) {
-      addFrontNose(
+      addFrontFace(
         exteriorRoot,
         chassisRoot,
         leftBlinkerRoot,
@@ -909,7 +549,7 @@ export function buildParametricVehicleTemplate(
       );
     }
     if (isRear) {
-      addRearWall(
+      addRearFace(
         exteriorRoot,
         leftBlinkerRoot,
         rightBlinkerRoot,

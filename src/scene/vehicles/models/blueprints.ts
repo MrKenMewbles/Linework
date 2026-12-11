@@ -19,6 +19,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     winTopY: 2.38,
     doorTopY: 2.3,
     noseRake: 0.62,
+    frontStyle: 'van',
+    rearStyle: 'van',
     runningGear: 'bus_wheels',
     sections: [
       {
@@ -52,6 +54,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     winTopY: 2.74,
     doorTopY: 2.65,
     noseRake: 0.78,
+    frontStyle: 'city_classic',
+    rearStyle: 'diesel_louver',
     runningGear: 'bus_wheels',
     sections: [
       {
@@ -91,6 +95,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     winTopY: 2.78,
     doorTopY: 2.68,
     noseRake: 0.96,
+    frontStyle: 'ev_visor',
+    rearStyle: 'ev_clean',
     isElectricAccent: true,
     runningGear: 'bus_wheels',
     sections: [
@@ -129,6 +135,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     winTopY: 2.74,
     doorTopY: 2.65,
     noseRake: 0.78,
+    frontStyle: 'heavy_quad',
+    rearStyle: 'artic_heavy',
     runningGear: 'bus_wheels',
     articulationGap: 0.7,
     sections: [
@@ -177,6 +185,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     winTopY: 2.74,
     doorTopY: 2.65,
     noseRake: 0.78,
+    frontStyle: 'trolley_sleek',
+    rearStyle: 'trolley_reels',
     runningGear: 'bus_wheels',
     sections: [
       {
@@ -214,6 +224,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     winTopY: 2.74,
     doorTopY: 2.65,
     noseRake: 0.78,
+    frontStyle: 'trolley_heavy',
+    rearStyle: 'trolley_reels',
     runningGear: 'bus_wheels',
     articulationGap: 0.7,
     sections: [
@@ -261,6 +273,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     doorTopY: 2.62,
     noseRake: 0.56,
     rearRake: 0.3,
+    frontStyle: 'tram_retro',
+    rearStyle: 'tram_retro',
     hasCreamTramStripe: true,
     runningGear: 'tram_bogies',
     sections: [
@@ -300,6 +314,8 @@ export const VEHICLE_BLUEPRINTS: Record<BusModelId, VehicleBlueprint> = {
     doorTopY: 2.66,
     noseRake: 0.92,
     rearRake: 0.72,
+    frontStyle: 'tram_aero',
+    rearStyle: 'tram_aero',
     isElectricAccent: true,
     runningGear: 'tram_bogies',
     articulationGap: 0.7,
