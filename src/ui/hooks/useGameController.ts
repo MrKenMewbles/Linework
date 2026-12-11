@@ -91,6 +91,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
   const [followBus, setFollowBusState] = useState(false);
   const [cabinView, setCabinViewState] = useState(false);
+  const [cabinHudHidden, setCabinHudHiddenState] = useState(true);
   const [overlayMode, setOverlayModeState] = useState<OverlayMapMode>('none');
   const [settings, setSettingsState] = useState<AppSettings>(() => loadAppSettings());
   const [desireArcsVisible, setDesireArcsVisible] = useState<boolean>(
@@ -296,8 +297,18 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
       const next = !prev;
       if (next) {
         setFollowBusState(true);
+        setCabinHudHiddenState(true);
+        sceneRef.current?.setCabinHideWorldUi(true);
       }
       sceneRef.current?.setCabinView(next);
+      return next;
+    });
+  }, []);
+
+  const toggleCabinHud = useCallback(() => {
+    setCabinHudHiddenState((prev) => {
+      const next = !prev;
+      sceneRef.current?.setCabinHideWorldUi(next);
       return next;
     });
   }, []);
@@ -1377,6 +1388,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     selectBus,
     toggleFollowBus,
     toggleCabinView,
+    toggleCabinHud,
     unlockTile: (tileKey: TileKey) => void sendCommand({ type: 'UNLOCK_TILE', tileKey }),
     takeLoan: (tierId: LoanTierId) => {
       void sendCommand({ type: 'TAKE_LOAN', tierId }).then((res) => {
@@ -1474,6 +1486,7 @@ export function useGameController(canvasHostRef: React.RefObject<HTMLDivElement 
     selectedBusId,
     followBus,
     cabinView,
+    cabinHudHidden,
     plan: blueprint.plan,
     editingLineId: lineEditor.editingLineId,
     editInsertIndex: lineEditor.editInsertIndex,

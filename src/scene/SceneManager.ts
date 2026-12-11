@@ -921,6 +921,9 @@ export class SceneManager {
     this.cameraRig.setFollowBus(followId);
   }
 
+  private cabinHideWorldUi = true;
+  private lastCabinCleanUi = false;
+
   setCabinView(enabled: boolean): void {
     if (enabled && this.selectedBusId) {
       const entry = this.busModels.get(this.selectedBusId);
@@ -932,6 +935,12 @@ export class SceneManager {
     } else {
       this.cameraRig.setCabinView(false);
     }
+    this.lodDirty = true;
+  }
+
+  setCabinHideWorldUi(hidden: boolean): void {
+    this.cabinHideWorldUi = hidden;
+    this.lodDirty = true;
   }
 
   setSelectedLineId(lineId: string | null): void {
@@ -1982,8 +1991,9 @@ export class SceneManager {
         entry.setInteriorVisible(false);
       }
 
-      if (entry.badgeSprite.visible === isCabinBus) {
-        entry.badgeSprite.visible = !isCabinBus;
+      const badgeShouldBeVisible = !isCabinBus && !(cabinBusId !== null && this.cabinHideWorldUi);
+      if (entry.badgeSprite.visible !== badgeShouldBeVisible) {
+        entry.badgeSprite.visible = badgeShouldBeVisible;
       }
 
       entry.updateLoad(p.occupancy, p.capacity);
@@ -2846,6 +2856,16 @@ export class SceneManager {
     this.updateShadowFrustum(focusX, focusZ);
     const tShadowEnd = performance.now();
 
+    const cabinCleanUi = this.cameraRig.isCabinViewActive() && this.cabinHideWorldUi;
+    if (cabinCleanUi !== this.lastCabinCleanUi) {
+      this.lastCabinCleanUi = cabinCleanUi;
+      this.lodDirty = true;
+      this.popupLayer.root.visible = !cabinCleanUi;
+      this.overlaysLayer.eventsRoot.visible = !cabinCleanUi;
+      this.overlaysLayer.desireLinesRoot.visible = !cabinCleanUi;
+    }
+    const effectiveLabelsDetail: LabelsDetailMode = cabinCleanUi ? 'hidden' : this.labelsDetail;
+
     // Throttle street label & POI LOD pass (~10 Hz, or ~6 Hz in eco mode, or immediately when dirty)
     const lodIntervalMs = this.effectsEnabled ? 95 : 165;
     if (this.lodDirty || frameStart - this.lastLodUpdateMs >= lodIntervalMs) {
@@ -2872,7 +2892,7 @@ export class SceneManager {
           focusZ,
           camYaw,
           this.poiBudgetBuf,
-          this.labelsDetail
+          effectiveLabelsDetail
         );
       }
     }

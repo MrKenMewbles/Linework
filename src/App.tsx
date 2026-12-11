@@ -37,6 +37,7 @@ export default function App() {
     selectedBusId,
     followBus,
     cabinView,
+    cabinHudHidden,
     plan,
     editingLineId,
     editInsertIndex,
@@ -143,6 +144,7 @@ export default function App() {
           selectedBusId={selectedBusId}
           followBus={followBus}
           cabinView={cabinView}
+          cabinHudHidden={cabinHudHidden}
           plan={plan}
           editingLineId={editingLineId}
           editInsertIndex={editInsertIndex}

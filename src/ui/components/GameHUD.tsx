@@ -91,6 +91,7 @@ interface GameHUDProps {
   selectedBusId: string | null;
   followBus: boolean;
   cabinView: boolean;
+  cabinHudHidden: boolean;
   plan: BlueprintPlanState;
   editingLineId: string | null;
   editInsertIndex: number | null;
@@ -146,6 +147,7 @@ interface GameHUDProps {
     selectBus: (busId: string | null, follow?: boolean) => void;
     toggleFollowBus: () => void;
     toggleCabinView: () => void;
+    toggleCabinHud: () => void;
     unlockTile: (tileKey: TileKey) => void;
     takeLoan: (tierId: LoanTierId) => void;
     repayLoan: (loanId: string) => void;
@@ -235,6 +237,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   selectedBusId,
   followBus,
   cabinView,
+  cabinHudHidden,
   plan,
   editingLineId,
   editInsertIndex,
@@ -306,6 +309,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       } else if (e.code === 'KeyC' && selectedBusId && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         actions.toggleCabinView();
+      } else if (e.code === 'KeyH' && cabinView && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        actions.toggleCabinHud();
       } else if (e.code === 'Space') {
         e.preventDefault();
         if (!multiplayer || multiplayer.isHost) {
@@ -431,9 +437,43 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     actions.setSpeed(next);
   };
 
+  const hideHudForCabin = cabinView && cabinHudHidden;
+
   return (
     <>
-      <div className="pointer-events-none fixed inset-0 z-20 select-none text-slate-100">
+      {hideHudForCabin && (
+        <div className="pointer-events-auto fixed bottom-3 right-3 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#0D1628]/70 hover:bg-[#0D1628]/95 border border-slate-700/60 text-[11px] text-slate-300 opacity-55 hover:opacity-100 transition-opacity backdrop-blur-sm select-none">
+          <button
+            type="button"
+            onClick={actions.toggleCabinHud}
+            title="Показать интерфейс и иконки POI (H)"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-slate-800 hover:text-white cursor-pointer"
+          >
+            <kbd className="px-1 py-0.5 rounded bg-slate-800 border border-slate-600/80 font-mono text-[10px] text-slate-200">
+              H
+            </kbd>
+            <span>GUI / POI</span>
+          </button>
+          <span className="text-slate-600">·</span>
+          <button
+            type="button"
+            onClick={actions.toggleCabinView}
+            title="Выйти из вида кабины (C / Esc)"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-slate-800 hover:text-white cursor-pointer"
+          >
+            <kbd className="px-1 py-0.5 rounded bg-slate-800 border border-slate-600/80 font-mono text-[10px] text-slate-200">
+              Esc
+            </kbd>
+            <span>Выход</span>
+          </button>
+        </div>
+      )}
+
+      <div
+        className={`pointer-events-none fixed inset-0 z-20 select-none text-slate-100 ${
+          hideHudForCabin ? 'hidden' : ''
+        }`}
+      >
         {/* TOP BAR */}
         <div className="absolute top-0 md:top-3 left-0 right-0 md:left-3 md:right-3 pt-safe md:pt-0 px-2.5 md:px-0 flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
