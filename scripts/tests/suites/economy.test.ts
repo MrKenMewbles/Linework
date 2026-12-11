@@ -321,7 +321,11 @@ export const economySuite: SuiteRegistrar = {
         assert(starterM1Pax >= 200, `Starter M1 should carry >= 200 pax/day, got ${starterM1Pax.toFixed(1)}`);
         assert(starterM1Fare > 0 && starterM1Sub > 0, 'Starter M1 must collect both passenger fares and city subsidy');
         assert(miniBench.net > 0 && miniBench.paybackDays <= 3.0, `Minibus payback out of healthy range: ${miniBench.paybackDays.toFixed(1)}d`);
-        assert(busBench.net > 0 && busBench.paybackDays >= 0.7 && busBench.paybackDays <= 4.5, `Diesel bus payback out of healthy ECONOMY_DESIGN.md range (~0.7-4.5d): ${busBench.paybackDays.toFixed(1)}d`);
+        const busPaybackRealMin = busBench.paybackDays * TIME_CONFIG.gameDayRealMinutesAt2x;
+        assert(
+          busBench.net > 0 && busPaybackRealMin >= 20 && busPaybackRealMin <= 140,
+          `Diesel bus payback out of healthy ECONOMY_DESIGN.md range (20-140 real min at 2x): ${busPaybackRealMin.toFixed(1)} min (${busBench.paybackDays.toFixed(2)}d)`
+        );
         assert(tbBench.net > 0 && tbBench.paybackDays <= 6.5, `Trolleybus payback out of healthy range: ${tbBench.paybackDays.toFixed(1)}d`);
         assert(
           tramBench.avgPax >= busBench.avgPax,
@@ -1199,7 +1203,7 @@ export const economySuite: SuiteRegistrar = {
 
           const full = dayMetrics.slice(1);
           const avgKmPerBus = full.reduce((s, d) => s + d.drivenKm, 0) / full.length / Math.max(1, busCount);
-          const csr = avgKmPerBus / (50 * TIME_CONFIG.visualBusSpeedupAt1x);
+          const csr = avgKmPerBus / (50 * 24 * BUS_PHYSICAL_TIME_SCALE);
           const sumDrivenPaxKm = full.reduce((s, d) => s + d.drivenPaxKm, 0);
           const sumPaidPaxKm = full.reduce((s, d) => s + d.paidPaxKm, 0);
           const ratio = sumPaidPaxKm > 0 ? sumDrivenPaxKm / sumPaidPaxKm : 1;
@@ -1289,7 +1293,7 @@ export const economySuite: SuiteRegistrar = {
 
           const full = dayMetrics.slice(1);
           const avgKmPerBus = full.reduce((s, d) => s + d.drivenKm, 0) / full.length / 2;
-          const csr = avgKmPerBus / (50 * TIME_CONFIG.visualBusSpeedupAt1x);
+          const csr = avgKmPerBus / (50 * 24 * BUS_PHYSICAL_TIME_SCALE);
           const sumDrivenPaxKm = full.reduce((s, d) => s + d.drivenPaxKm, 0);
           const sumPaidPaxKm = full.reduce((s, d) => s + d.paidPaxKm, 0);
           const sumRev = full.reduce((s, d) => s + d.revCents, 0);

@@ -7,36 +7,36 @@ import type {
 import type { RoadClass } from "../types/map";
 
 // =============================================================================
-// 1. TIME & SIMULATION PACE (1x = 60 real min/day, 2x = 30 min, 3x = 20 min)
+// 1. TIME & SIMULATION PACE (1x = 90 real min/day, 2x = 45 min, 3x = 30 min)
 // =============================================================================
 
-const GAME_DAY_REAL_MINUTES_AT_1X = 60;
+const GAME_DAY_REAL_MINUTES_AT_1X = 90;
 const CRUISE_SPEED = 2;
-const GAME_DAY_REAL_MINUTES_AT_2X = GAME_DAY_REAL_MINUTES_AT_1X / CRUISE_SPEED; // 30 min
-const VISUAL_BUS_SPEEDUP_AT_1X = 5.6;
-const VISUAL_DWELL_SPEEDUP_AT_1X = 6.0;
-const SIM_SECONDS_PER_REAL_SEC = 86400 / (GAME_DAY_REAL_MINUTES_AT_1X * 60); // 24 sim-s / real-s
+const GAME_DAY_REAL_MINUTES_AT_2X = GAME_DAY_REAL_MINUTES_AT_1X / CRUISE_SPEED; // 45 min
+const VISUAL_BUS_SPEEDUP_AT_1X = 3.6;
+const VISUAL_DWELL_SPEEDUP_AT_1X = 4.0;
+const SIM_SECONDS_PER_REAL_SEC = 86400 / (GAME_DAY_REAL_MINUTES_AT_1X * 60); // 16 sim-s / real-s
 
 export const TIME_CONFIG = {
   /** Fixed real-time simulation step (sec) for deterministic vehicle integration */
   fixedDtRealSec: 0.05,
   /** Cruise speed multiplier that anchors the entire economy pace */
   cruiseSpeed: CRUISE_SPEED,
-  /** Real minutes for 1 full 24h game day at 1x speed (60 min at 1x, 30 min at 2x, 20 min at 3x) */
+  /** Real minutes for 1 full 24h game day at 1x speed (90 min at 1x, 45 min at 2x, 30 min at 3x) */
   gameDayRealMinutesAt1x: GAME_DAY_REAL_MINUTES_AT_1X,
-  /** Real minutes for 1 full 24h game day at cruise speed 2x (30 min) */
+  /** Real minutes for 1 full 24h game day at cruise speed 2x (45 min) */
   gameDayRealMinutesAt2x: GAME_DAY_REAL_MINUTES_AT_2X,
-  /** Visual vehicle speed multiplier on screen at 1x */
+  /** Visual vehicle speed multiplier on screen at 1x (3.6x at 1x, 7.2x at 2x) */
   visualBusSpeedupAt1x: VISUAL_BUS_SPEEDUP_AT_1X,
   /** Visual stop dwell speed multiplier on screen at 1x */
   visualDwellSpeedupAt1x: VISUAL_DWELL_SPEEDUP_AT_1X,
-  /** Derived: 86400 / (60 * 60) = 24 sim-seconds per real second at 1x */
+  /** Derived: 86400 / (90 * 60) = 16 sim-seconds per real second at 1x */
   simSecondsPerRealSec: SIM_SECONDS_PER_REAL_SEC,
   /** New games start at 07:30 morning rush */
   startOfDaySec: 7 * 3600 + 30 * 60,
-  /** Derived: 5.6 / 24 = 0.2333... */
+  /** Derived: 3.6 / 16 = 0.225 */
   busPhysicalTimeScale: VISUAL_BUS_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
-  /** Derived: 6.0 / 24 = 0.25 */
+  /** Derived: 4.0 / 16 = 0.25 */
   busDwellTimeScale: VISUAL_DWELL_SPEEDUP_AT_1X / SIM_SECONDS_PER_REAL_SEC,
   /** Allowed simulation speed multipliers */
   allowedSpeeds: [0, 1, 2, 3] as readonly SimSpeed[],
@@ -47,14 +47,14 @@ export const TIME_CONFIG = {
 // =============================================================================
 
 const COMMERCIAL_SPEED_RATIO = 0.53;
-const DEFAULT_FARE_PER_KM_CENTS = 80; // €0.80 / shortest OSM road km
-const MIN_FARE_PER_KM_CENTS = 30; // €0.30 / km
-const MAX_FARE_PER_KM_CENTS = 250; // €2.50 / km
-const SUBSIDY_PER_KM_CENTS = 70; // €0.70 / shortest OSM road km from city
+const DEFAULT_FARE_PER_KM_CENTS = 120; // €1.20 / shortest OSM road km
+const MIN_FARE_PER_KM_CENTS = 50; // €0.50 / km
+const MAX_FARE_PER_KM_CENTS = 380; // €3.80 / km
+const SUBSIDY_PER_KM_CENTS = 110; // €1.10 / shortest OSM road km from city
 const MIN_PAID_DISTANCE_KM = 0.15; // trips shorter than 150 m are unpaid
 
 const YIELD_PER_DRIVEN_PAX_KM_CENTS =
-  DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS; // 150 cents/pax-km
+  DEFAULT_FARE_PER_KM_CENTS + SUBSIDY_PER_KM_CENTS; // 230 cents/pax-km
 
 const BE_LOAD_24H = 0.20;
 const BE_VEHICLE_OPEX_SHARE = 0.92; // 92% of 20% BE load -> vehicle OPEX (18.4% load)
@@ -424,8 +424,8 @@ export const DEMAND_CONFIG = {
     maxTransitHops: 3,
     maxAltRoutes: 3,
     maxAltCostRatio: 1.75,
-    /** Scaled for per-km fare (80c/km default, preserving relative line-vs-line elasticity) */
-    fareUtilityPerCentSec: 1.1,
+    /** Scaled for per-km fare (120c/km default, preserving relative line-vs-line elasticity) */
+    fareUtilityPerCentSec: 0.73,
     stopDwellEstimateSec: 12,
     minHeadwaySec: 90,
     maxHeadwaySec: 2600,
