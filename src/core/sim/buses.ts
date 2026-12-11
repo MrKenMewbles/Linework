@@ -17,9 +17,11 @@ import type { BusModelId } from '../commands';
 import { DEPOT_CONFIG, getDesiredScheduledBusCount } from '../config/balance';
 import {
   getShortestUndirectedRoadDistanceMeters,
+  sampleCornerSwingAndApex,
   samplePolyline,
   samplePolylineChassisPose,
   sampleUpcomingTurnSeverity,
+  type CornerApexInfo,
 } from '../map/roadGraph';
 import type { FinanceManager } from '../economy/finance';
 import type { TransitRouter } from './transitGraph';
@@ -47,6 +49,52 @@ const VEHICLE_DYNAMICS: Record<BusModelId, VehicleDynamicsProfile> = {
   tram_classic: { accelMps2: 1.45, brakeMps2: 2.55, cornerGripFactor: 0.95, wheelbaseMeters: 8.6 },
   tram_modern: { accelMps2: 1.58, brakeMps2: 2.65, cornerGripFactor: 0.96, wheelbaseMeters: 10.4 },
 };
+
+interface IntersectionTurnReservation {
+  busId: string;
+  apexX: number;
+  apexY: number;
+  radiusMeters: number;
+  distToApex: number;
+}
+
+function isLongVehicleModel(modelId: BusModelId): boolean {
+  return modelId === 'articulated' || modelId === 'trolleybus_artic' || modelId === 'tram_modern';
+}
+
+function isWideSwingRoadModel(modelId: BusModelId): boolean {
+  return modelId === 'articulated' || modelId === 'trolleybus_artic';
+}
+
+/**
+ * Computes a smooth outward wide-swing lateral offset ("замах") for long/articulated road buses
+ * on standard and wide streets (width >= 7.5m) so the rear axle clears the inner curb naturally.
+ */
+function computeWideSwingLaneOffset(
+  baseLaneOffset: number,
+  roadWidthMeters: number,
+  corner: CornerApexInfo | null
+): number {
+  if (!corner || roadWidthMeters < 7.5 || corner.absTurnRad < 0.45) {
+    return baseLaneOffset;
+  }
+  const d = corner.distToApexMeters;
+  // Bell window: starts swinging 14m before apex, peaks near apex, settles 12m past apex
+  if (d > 14 || d < -12) return baseLaneOffset;
+
+  const u = (d + 12) / 26;
+  const bell = 0.5 - 0.5 * Math.cos(2 * Math.PI * u);
+  const turnStrength = Math.min(1, (corner.absTurnRad - 0.45) / 1.05);
+
+  if (corner.signedTurnRad > 0) {
+    // Right turn: inside curb is on the right (+laneOffset) -> swing left (outward toward center/opposing lane)
+    const maxOutwardSwing = Math.min(2.15, roadWidthMeters * 0.24);
+    return baseLaneOffset - maxOutwardSwing * turnStrength * bell;
+  }
+  // Left turn: already on outer right lane -> gentle outward arc within road half-width
+  const maxRightSwing = Math.min(0.95, Math.max(0, roadWidthMeters * 0.42 - baseLaneOffset));
+  return baseLaneOffset + maxRightSwing * turnStrength * bell;
+}
 
 function getActiveLegs(line: TransitLineState, direction: 1 | -1): LineLeg[] {
   if (direction === 1 || line.isLoop || line.returnLegs.length === 0) {
@@ -181,6 +229,50 @@ export function stepBuses(
       (b) => !b.shiftState || b.shiftState === 'in_service'
     ).length;
     busesPerLine.set(lineId, Math.max(1, activeCount));
+  }
+
+  // Pre-pass: long/articulated vehicles actively negotiating a sharp intersection reserve
+  // a conflict zone so opposing & perpendicular vehicles yield at shifted stop-lines.
+  const activeTurnReservations: IntersectionTurnReservation[] = [];
+  const longVehicleCorners = new Map<string, CornerApexInfo>();
+  for (const bus of Object.values(state.buses)) {
+    if (!isLongVehicleModel(bus.modelId)) continue;
+    if (bus.shiftState && bus.shiftState !== 'in_service') continue;
+    if (bus.dwellRemainingSec > 0) continue;
+    const line = state.lines[bus.lineId];
+    if (!line || line.isBroken || line.legs.length === 0) continue;
+    const legs = getActiveLegs(line, bus.direction);
+    const leg = legs[bus.legIndex < legs.length ? bus.legIndex : 0];
+    if (!leg || leg.polyline.length < 3) continue;
+
+    const corner = sampleCornerSwingAndApex(leg.polyline, bus.distanceOnLeg, 18, 12);
+    if (!corner) continue;
+    longVehicleCorners.set(bus.id, corner);
+
+    if (corner.absTurnRad >= 0.52 && corner.distToApexMeters >= -11 && corner.distToApexMeters <= 16) {
+      const existingIdx = activeTurnReservations.findIndex(
+        (r) => Math.hypot(r.apexX - corner.apexX, r.apexY - corner.apexY) < 18
+      );
+      const candidate: IntersectionTurnReservation = {
+        busId: bus.id,
+        apexX: corner.apexX,
+        apexY: corner.apexY,
+        radiusMeters: 15.5,
+        distToApex: corner.distToApexMeters,
+      };
+      if (existingIdx >= 0) {
+        const cur = activeTurnReservations[existingIdx];
+        // Deterministic anti-deadlock priority: vehicle deeper into turn (smaller distToApex), then id
+        if (
+          candidate.distToApex < cur.distToApex - 0.5 ||
+          (Math.abs(candidate.distToApex - cur.distToApex) <= 0.5 && candidate.busId < cur.busId)
+        ) {
+          activeTurnReservations[existingIdx] = candidate;
+        }
+      } else {
+        activeTurnReservations.push(candidate);
+      }
+    }
   }
 
   for (const bus of Object.values(state.buses)) {
@@ -366,10 +458,43 @@ export function stepBuses(
         ? Math.sqrt(Math.max(2.6, 2 * (dyn.brakeMps2 * 0.65) * distToStop))
         : Infinity;
 
-    const targetSpeedMps = Math.max(
-      1.5,
-      Math.min(straightCruiseMps, cornerApproachMps, stopApproachMps)
+    // 2b. Shifted stop-line yielding when a long/articulated vehicle holds the intersection conflict zone
+    let yieldApproachMps = Infinity;
+    if (activeTurnReservations.length > 0) {
+      const cosA = Math.cos(bus.angle);
+      const sinA = Math.sin(bus.angle);
+      const busHalfLen = dyn.wheelbaseMeters * 0.65 + 2.0;
+      for (const res of activeTurnReservations) {
+        if (res.busId === bus.id) continue;
+        const dx = res.apexX - bus.x;
+        const dy = res.apexY - bus.y;
+        const dist = Math.hypot(dx, dy);
+        const stopLineDist = res.radiusMeters + busHalfLen;
+        // Only yield if approaching the shifted stop-line (never freeze vehicles already inside the junction)
+        if (dist >= stopLineDist - 3.5 && dist <= stopLineDist + 26) {
+          const forwardDot = (dx * cosA + dy * sinA) / Math.max(0.1, dist);
+          if (forwardDot > 0.35) {
+            const distToStopLine = Math.max(0, dist - stopLineDist);
+            const cap =
+              distToStopLine <= 1.2
+                ? 0
+                : Math.sqrt(2 * (dyn.brakeMps2 * 0.78) * distToStopLine);
+            if (cap < yieldApproachMps) {
+              yieldApproachMps = cap;
+            }
+          }
+        }
+      }
+    }
+
+    const rawTargetSpeed = Math.min(
+      straightCruiseMps,
+      cornerApproachMps,
+      stopApproachMps,
+      yieldApproachMps
     );
+    const targetSpeedMps =
+      yieldApproachMps < 1.5 ? Math.max(0, rawTargetSpeed) : Math.max(1.5, rawTargetSpeed);
 
     // 3. Integrate velocity smoothly with responsive real-time vehicle launch torque & braking
     const dtVelSec = dtSimSec * 0.88;
@@ -446,7 +571,15 @@ export function stepBuses(
       }
     } else {
       const pose = samplePolylineChassisPose(leg.polyline, bus.distanceOnLeg, dyn.wheelbaseMeters);
-      const laneOffset = line.mode === 'tram' ? 0 : 1.05;
+      const baseLaneOffset = line.mode === 'tram' ? 0 : 1.05;
+      const laneOffset =
+        isWideSwingRoadModel(bus.modelId) && currentEdge
+          ? computeWideSwingLaneOffset(
+              baseLaneOffset,
+              currentEdge.widthMeters,
+              longVehicleCorners.get(bus.id) ?? null
+            )
+          : baseLaneOffset;
       const rx = -Math.sin(pose.angle);
       const ry = Math.cos(pose.angle);
       bus.x = pose.x + rx * laneOffset;

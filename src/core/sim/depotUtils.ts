@@ -116,6 +116,7 @@ export function evaluateBuildingForDepot(
     }
     for (const bldg of tile.buildings) {
       if (bldg.points.length < 3) continue;
+      if (bldg.minHeightMeters && bldg.minHeightMeters > 0.5) continue;
       if (pointInPolygon(worldX, worldY, bldg.points)) {
         picked = { building: bldg, tile, distSq: 0 };
         break;

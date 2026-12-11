@@ -4,8 +4,11 @@ import type { SceneMaterialLibrary } from '../materials';
 import { freezeStaticSubtree, type LabelsDetailMode } from '../sceneUtils';
 import { buildTileLandcoverMesh } from './buildLandcover';
 import { buildTileRoadsGroup } from './buildRoads';
+import { buildTileRailwaysAndBridgesGroup } from './buildRailwaysAndBridges';
 import { buildTileBuildingsGroup } from './buildBuildings';
+import { buildTileUrbanPropsGroup } from './buildUrbanProps';
 import { buildTileStreetLabelsGroup } from './buildStreetLabels';
+import { buildTilePlaceLabelsGroup } from './buildPlaceLabels';
 import {
   buildTilePoiIconsGroup,
   type PoiLodFrameBudget,
@@ -32,10 +35,12 @@ export interface TileSceneHandle {
 
 /**
  * Composes one complete self-contained THREE.Group for a single unlocked MVT tile:
- * - Baked 512x512 CanvasTexture landcover (Y=0.00, 1 draw call)
+ * - Baked CanvasTexture landcover + waterways + park footpaths/cycleways + crosswalks (1 draw call)
  * - Batched roads + tram rails + junction caps + bridges + tunnels
- * - Windowless 3D architectural buildings with courtyard holes (<=8 draw calls)
- * - Packed-atlas road-aligned street names & pooled POI icon badges with zoom LOD
+ * - Static heavy railways & bridge parapets
+ * - Windowless 3D architectural buildings with courtyard holes & upper spires/setbacks
+ * - Instanced low-poly park trees & avenue street lamps (strict camera distance LOD)
+ * - Packed-atlas street names, mid/far-zoom district & river labels, and pooled POI icons
  * Entire tile subtree is frozen (`matrixAutoUpdate = false; matrixWorldAutoUpdate = false`).
  */
 export function buildTileGroup(
@@ -49,16 +54,22 @@ export function buildTileGroup(
   const group = new THREE.Group();
   group.name = `tile_${tile.tileKey}`;
 
-  const landcover = buildTileLandcoverMesh(tile, maxAnisotropy);
+  const landcover = buildTileLandcoverMesh(tile, maxAnisotropy, isMobile);
   const roads = buildTileRoadsGroup(tile, materials, ignoreOneWay);
+  const railwaysAndBridges = buildTileRailwaysAndBridgesGroup(tile);
   const buildings = buildTileBuildingsGroup(tile.buildings, materials);
+  const urbanProps = buildTileUrbanPropsGroup(tile, isMobile);
   const streetLabels = buildTileStreetLabelsGroup(tile, maxAnisotropy, isMobile);
+  const placeLabels = buildTilePlaceLabelsGroup(tile, maxAnisotropy, isMobile);
   const poiIcons = buildTilePoiIconsGroup(tile, maxAnisotropy, isMobile, poiPool);
 
   group.add(landcover.mesh);
   group.add(roads.group);
+  group.add(railwaysAndBridges.group);
   group.add(buildings.group);
+  group.add(urbanProps.group);
   group.add(streetLabels.group);
+  group.add(placeLabels.group);
   group.add(poiIcons.group);
 
   // Bake all static world matrices once and disable per-frame traversal across the entire tile
@@ -81,14 +92,19 @@ export function buildTileGroup(
       labelsDetail: LabelsDetailMode = 'all'
     ) => {
       roads.setDetailVisible(cameraDistance <= 850);
+      urbanProps.updateForCameraDistance(cameraDistance);
       streetLabels.updateForCameraDistance(cameraDistance, cameraYaw, labelsDetail);
+      placeLabels.updateForCameraDistance(cameraDistance, labelsDetail);
       poiIcons.updateForCameraDistance(cameraDistance, focusX, focusZ, poiBudget, labelsDetail);
     },
     dispose: () => {
       landcover.dispose();
       roads.dispose();
+      railwaysAndBridges.dispose();
       buildings.dispose();
+      urbanProps.dispose();
       streetLabels.dispose();
+      placeLabels.dispose();
       poiIcons.dispose();
     },
   };

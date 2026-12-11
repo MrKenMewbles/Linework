@@ -67,6 +67,7 @@ function signedArea2D(ring: Vec2[]): number {
 
 function appendWallQuads(
   ring: Vec2[],
+  baseY: number,
   height: number,
   positions: number[],
   normals: number[],
@@ -74,6 +75,7 @@ function appendWallQuads(
   indices: number[]
 ): void {
   const n = ring.length;
+  const spanH = Math.max(0.5, height - baseY);
   for (let i = 0; i < n; i++) {
     const a = ring[i];
     const b = ring[(i + 1) % n];
@@ -87,8 +89,8 @@ function appendWallQuads(
 
     const base = positions.length / 3;
     positions.push(
-      a.x, 0.0, a.y,
-      b.x, 0.0, b.y,
+      a.x, baseY, a.y,
+      b.x, baseY, b.y,
       b.x, height, b.y,
       a.x, height, a.y
     );
@@ -98,7 +100,7 @@ function appendWallQuads(
       nx, 0, nz,
       nx, 0, nz
     );
-    uvs.push(0, 0, edgeLen / 10, 0, edgeLen / 10, height / 10, 0, height / 10);
+    uvs.push(0, 0, edgeLen / 10, 0, edgeLen / 10, spanH / 10, 0, spanH / 10);
     indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
 }
@@ -112,7 +114,11 @@ function buildBuildingParts(
   const outerRing = signedArea2D(outer) > 0 ? [...outer].reverse() : outer;
   if (Math.abs(signedArea2D(outerRing)) < 3.5) return null;
 
-  const height = Math.max(4.5, Math.min(95, footprint.heightMeters || 12));
+  const baseY =
+    footprint.minHeightMeters !== undefined && Number.isFinite(footprint.minHeightMeters)
+      ? Math.max(0, Math.min(85, footprint.minHeightMeters))
+      : 0;
+  const height = Math.max(baseY + 2.0, Math.min(110, footprint.heightMeters || 12));
 
   const shape = new THREE.Shape();
   shape.moveTo(outerRing[0].x, -outerRing[0].y);
@@ -126,7 +132,7 @@ function buildBuildingParts(
   const wallUv: number[] = [];
   const wallIdx: number[] = [];
 
-  appendWallQuads(outerRing, height, wallPos, wallNorm, wallUv, wallIdx);
+  appendWallQuads(outerRing, baseY, height, wallPos, wallNorm, wallUv, wallIdx);
 
   if (footprint.holes && footprint.holes.length > 0) {
     for (const rawHole of footprint.holes) {
@@ -144,7 +150,7 @@ function buildBuildingParts(
       holePath.closePath();
       shape.holes.push(holePath);
 
-      appendWallQuads(holeRing, height, wallPos, wallNorm, wallUv, wallIdx);
+      appendWallQuads(holeRing, baseY, height, wallPos, wallNorm, wallUv, wallIdx);
     }
   }
 

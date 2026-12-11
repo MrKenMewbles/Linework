@@ -1747,3 +1747,96 @@ export function sampleUpcomingTurnSeverity(
   return { maxTurnRad, distToTurnMeters };
 }
 
+export interface CornerApexInfo {
+  /** Signed turn angle in radians (+ = right turn in world XZ, - = left turn). */
+  signedTurnRad: number;
+  /** Unsigned turn magnitude in radians [0..PI]. */
+  absTurnRad: number;
+  /** Signed distance from current `distance` to corner apex (positive = ahead, negative = just passed). */
+  distToApexMeters: number;
+  /** World X/Y coordinates of the corner apex vertex. */
+  apexX: number;
+  apexY: number;
+}
+
+function signedAngleDiff(a: number, b: number): number {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+/**
+ * Finds the sharpest nearby corner apex in `[distance - lookbehindMeters, distance + lookaheadMeters]`
+ * with its signed turn direction and world coordinates. Used for articulated wide-swing cornering
+ * and intersection conflict-zone reservations.
+ */
+export function sampleCornerSwingAndApex(
+  polyline: Vec2[],
+  distance: number,
+  lookaheadMeters = 18,
+  lookbehindMeters = 12
+): CornerApexInfo | null {
+  if (polyline.length < 3) return null;
+
+  let bestAbsTurn = 0.42; // Ignore gentle road curves (< ~24°)
+  let best: CornerApexInfo | null = null;
+
+  let accDist = 0;
+  let prevAngle: number | null = null;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const a = polyline[i];
+    const b = polyline[i + 1];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    if (segLen < 0.25) continue;
+    const segAngle = Math.atan2(b.y - a.y, b.x - a.x);
+
+    if (prevAngle !== null) {
+      const distToApex = accDist - distance;
+      if (distToApex >= -lookbehindMeters && distToApex <= lookaheadMeters) {
+        const signed = signedAngleDiff(segAngle, prevAngle);
+        const abs = Math.abs(signed);
+        if (abs > bestAbsTurn) {
+          bestAbsTurn = abs;
+          best = {
+            signedTurnRad: signed,
+            absTurnRad: abs,
+            distToApexMeters: distToApex,
+            apexX: a.x,
+            apexY: a.y,
+          };
+        }
+      }
+    }
+
+    prevAngle = segAngle;
+    accDist += segLen;
+    if (accDist > distance + lookaheadMeters + 16) break;
+  }
+
+  // Also catch smooth multi-vertex OSM curves (e.g. 2-3x 30° vertices forming a 90° junction)
+  if (!best) {
+    const backDist = Math.max(0, distance - 6);
+    const fwdDist = Math.min(accDist, distance + 12);
+    if (fwdDist - backDist >= 10) {
+      const pBack = samplePolyline(polyline, backDist);
+      const pFwd = samplePolyline(polyline, fwdDist);
+      const signed = signedAngleDiff(pFwd.angle, pBack.angle);
+      const abs = Math.abs(signed);
+      if (abs >= 0.58) {
+        const midPose = samplePolyline(polyline, (backDist + fwdDist) * 0.5);
+        best = {
+          signedTurnRad: signed,
+          absTurnRad: abs,
+          distToApexMeters: (backDist + fwdDist) * 0.5 - distance,
+          apexX: midPose.x,
+          apexY: midPose.y,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+

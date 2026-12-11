@@ -139,6 +139,14 @@ export interface SceneCallbacks {
   onDebugProbeChange?: (summary: DebugProbeSummary | null) => void;
 }
 
+const SUSPENSION_LOD_MAX_CAM_DIST = 280;
+const SUSPENSION_MAX_ROLL_RAD = 0.068;
+const SUSPENSION_MAX_PITCH_RAD = 0.042;
+const SUSPENSION_ROLL_K = 68;
+const SUSPENSION_ROLL_C = 7.8;
+const SUSPENSION_PITCH_K = 82;
+const SUSPENSION_PITCH_C = 8.6;
+
 interface BusRenderEntry {
   id: string;
   lineId: string;
@@ -160,6 +168,8 @@ interface BusRenderEntry {
   speedMps: number;
   roll: number;
   pitch: number;
+  rollVel: number;
+  pitchVel: number;
 }
 
 /**
@@ -249,6 +259,7 @@ export class SceneManager {
   private lastHoverDesireKey: string | null = null;
   private overlayMode: OverlayMapMode = 'none';
   private lastSimTimeSec = 27_000;
+  private currentSimSpeed = 1;
   private isMobile = false;
   private isIntegratedGpu = false;
   private gpuRendererName = 'unknown';
@@ -768,6 +779,7 @@ export class SceneManager {
     this.currentRoadGraph = roadGraph;
     this.currentLines = lines;
     this.lastSimTimeSec = snapshot.simTimeSec ?? this.lastSimTimeSec;
+    this.currentSimSpeed = snapshot.speed ?? 1;
     this.overlaysLayer.rebuildStopCandidates(roadGraph);
     if (this.overlayMode !== 'none' && (overlayAnalytics || this.overlayMode === 'traffic')) {
       this.overlaysLayer.rebuildOverlayMap(
@@ -1844,6 +1856,10 @@ export class SceneManager {
     const smooth = 1 - Math.exp(-14 * dt);
     const camDist = this.cameraRig.getDistance();
     const showHeadlightBeams = camDist <= 520;
+    const suspensionActive =
+      this.effectsEnabled &&
+      camDist <= SUSPENSION_LOD_MAX_CAM_DIST &&
+      this.currentSimSpeed <= 1;
 
     const bodyScale = THREE.MathUtils.clamp(1.0 + Math.max(0, camDist - 160) / 260, 1.0, 5.2);
     const badgeScale = THREE.MathUtils.clamp(camDist / 255, 0.34, 5.8);
@@ -1910,6 +1926,8 @@ export class SceneManager {
           speedMps: p.speedMps ?? 0,
           roll: 0,
           pitch: 0,
+          rollVel: 0,
+          pitchVel: 0,
         };
         this.busModels.set(p.id, entry);
         this.busesRoot.add(entry.group);
@@ -1950,29 +1968,52 @@ export class SceneManager {
       const stepAngle = dAngle * angleSmooth;
       entry.angle += stepAngle;
 
-      // Subtle physical suspension roll & pitch (disabled in Eco/reduced-effects mode to save math)
-      if (this.effectsEnabled) {
-        const safeDt = Math.max(0.008, dt);
+      // Strict-LOD procedural spring-damper suspension (pitch on accel/brake, roll on v*omega in turns)
+      // Zero allocations; completely skipped and reset to 0 when zoomed out or timeScale > 1.
+      if (suspensionActive) {
+        const safeDt = Math.min(0.05, Math.max(0.004, dt));
         const liveSpeed = p.speedMps ?? entry.speedMps;
-        const accelMps2 = (liveSpeed - entry.speedMps) / safeDt;
-        entry.speedMps += (liveSpeed - entry.speedMps) * (1 - Math.exp(-10 * dt));
+        const accelMps2 = THREE.MathUtils.clamp((liveSpeed - entry.speedMps) / safeDt, -6.0, 6.0);
+        entry.speedMps += (liveSpeed - entry.speedMps) * (1 - Math.exp(-12 * safeDt));
 
-        const yawRate = stepAngle / safeDt;
+        const yawRate = THREE.MathUtils.clamp(stepAngle / safeDt, -2.2, 2.2);
         const isRail = p.mode === 'tram';
         const targetRoll = isRail
           ? 0
-          : THREE.MathUtils.clamp(-yawRate * entry.speedMps * 0.0065, -0.055, 0.055);
+          : THREE.MathUtils.clamp(
+              -yawRate * entry.speedMps * 0.0095,
+              -SUSPENSION_MAX_ROLL_RAD,
+              SUSPENSION_MAX_ROLL_RAD
+            );
         const targetPitch = THREE.MathUtils.clamp(
-          accelMps2 * (isRail ? 0.0022 : 0.0055),
-          -0.032,
-          0.028
+          accelMps2 * (isRail ? 0.0028 : 0.0072),
+          -SUSPENSION_MAX_PITCH_RAD,
+          SUSPENSION_MAX_PITCH_RAD
         );
-        const suspSmooth = 1 - Math.exp(-8 * dt);
-        entry.roll += (targetRoll - entry.roll) * suspSmooth;
-        entry.pitch += (targetPitch - entry.pitch) * suspSmooth;
+
+        const rollAcc =
+          (targetRoll - entry.roll) * SUSPENSION_ROLL_K - entry.rollVel * SUSPENSION_ROLL_C;
+        entry.rollVel += rollAcc * safeDt;
+        entry.roll = THREE.MathUtils.clamp(
+          entry.roll + entry.rollVel * safeDt,
+          -SUSPENSION_MAX_ROLL_RAD,
+          SUSPENSION_MAX_ROLL_RAD
+        );
+
+        const pitchAcc =
+          (targetPitch - entry.pitch) * SUSPENSION_PITCH_K - entry.pitchVel * SUSPENSION_PITCH_C;
+        entry.pitchVel += pitchAcc * safeDt;
+        entry.pitch = THREE.MathUtils.clamp(
+          entry.pitch + entry.pitchVel * safeDt,
+          -SUSPENSION_MAX_PITCH_RAD,
+          SUSPENSION_MAX_PITCH_RAD
+        );
       } else {
+        entry.speedMps = p.speedMps ?? 0;
         entry.roll = 0;
         entry.pitch = 0;
+        entry.rollVel = 0;
+        entry.pitchVel = 0;
       }
 
       const isSelected = this.selectedBusId === p.id;

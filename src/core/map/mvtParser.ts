@@ -3,17 +3,21 @@ import { PbfReader } from 'pbf';
 import type {
   BuildingFootprint,
   BuildingKind,
+  FootpathSegment,
   LandcoverKind,
   LandcoverPolygon,
   NormalizedTileData,
   OneWayRule,
+  PlaceLabelAnchor,
   PoiKind,
   PoiPoint,
+  RailwaySegment,
   RawRoadSegment,
   RoadClass,
   StreetLabelAnchor,
   TileId,
   Vec2,
+  WaterwaySegment,
 } from '../types/map';
 import {
   hashString32,
@@ -729,6 +733,10 @@ export function parseMvtTile(
   const landcover: LandcoverPolygon[] = [];
   const pois: PoiPoint[] = [];
   const streetLabels: StreetLabelAnchor[] = [];
+  const waterways: WaterwaySegment[] = [];
+  const footpaths: FootpathSegment[] = [];
+  const railways: RailwaySegment[] = [];
+  const placeLabels: PlaceLabelAnchor[] = [];
 
   if (pbfData.byteLength === 0) {
     return {
@@ -743,6 +751,10 @@ export function parseMvtTile(
       landcover,
       pois,
       streetLabels,
+      waterways,
+      footpaths,
+      railways,
+      placeLabels,
       densityFactor: 0.7,
     };
   }
@@ -867,22 +879,6 @@ export function parseMvtTile(
       const isOsmTramTrack =
         rawClass === 'transit' && (rawSubclass === 'tram' || rawSubclass === 'light_rail');
 
-      // Skip heavy rail/subway/ferry and indoor/stair/platform micro-paths in street network
-      if (!isOsmTramTrack && (rawClass === 'rail' || rawClass === 'transit' || rawClass === 'ferry')) {
-        continue;
-      }
-      if (
-        rawSubclass === 'steps' ||
-        rawSubclass === 'platform' ||
-        rawSubclass === 'corridor' ||
-        rawSubclass === 'escalator'
-      ) {
-        continue;
-      }
-
-      const baseRoadClass = isOsmTramTrack ? 'tram' : mapMvtRoadClass(rawClass);
-      if (!baseRoadClass) continue;
-
       const brunnel = String(f.properties.brunnel ?? '');
       const rawLayer = Number(f.properties.layer ?? 0);
       const layer =
@@ -897,6 +893,39 @@ export function parseMvtTile(
       const isIndoor = f.properties.indoor === 1 || f.properties.indoor === true;
       const isNoAccess = String(f.properties.access ?? '') === 'no';
 
+      // Heavy railway corridors (surface & elevated) -> visual tracks leading into real train stations
+      if (rawClass === 'rail' && !isIndoor && brunnel !== 'tunnel' && layer >= 0) {
+        const geom = f.loadGeometry();
+        for (const line of geom) {
+          if (line.length < 2) continue;
+          const pts: Vec2[] = [];
+          for (const p of line) {
+            const m = tilePixelToLocalMeters(p.x, p.y, ext, tileId, originLat, originLon);
+            const prev = pts[pts.length - 1];
+            if (!prev || Math.hypot(m.x - prev.x, m.y - prev.y) > 0.6) {
+              pts.push(m);
+            }
+          }
+          if (pts.length >= 2) {
+            railways.push({ layer, points: pts });
+          }
+        }
+        continue;
+      }
+
+      // Skip subway/ferry and indoor/stair/platform micro-paths in street network
+      if (!isOsmTramTrack && (rawClass === 'rail' || rawClass === 'transit' || rawClass === 'ferry')) {
+        continue;
+      }
+      if (
+        rawSubclass === 'steps' ||
+        rawSubclass === 'platform' ||
+        rawSubclass === 'corridor' ||
+        rawSubclass === 'escalator'
+      ) {
+        continue;
+      }
+
       // Wide European urban pedestrian plazas & transit corridors (e.g. Wenceslas Square / Jindřišská-Vodičkova)
       // carry `class=path, subclass=pedestrian` in OpenMapTiles, unlike narrow footpaths (`footway`/`path`/`cycleway`).
       // Promote open-air urban pedestrian streets to slow transit-accessible minor streets so squares don't sever routes.
@@ -907,6 +936,37 @@ export function parseMvtTile(
         !isNoAccess &&
         layer >= 0 &&
         brunnel !== 'tunnel';
+
+      // Park walkways & cycleways -> baked cleanly onto ground CanvasTexture (0 extra draw calls)
+      if (
+        !isUrbanTransitPedestrian &&
+        rawClass === 'path' &&
+        !isIndoor &&
+        brunnel !== 'tunnel' &&
+        layer >= 0 &&
+        (rawSubclass === 'footway' || rawSubclass === 'cycleway' || rawSubclass === 'path' || rawSubclass === '')
+      ) {
+        const geom = f.loadGeometry();
+        const fpKind: 'footway' | 'cycleway' = rawSubclass === 'cycleway' ? 'cycleway' : 'footway';
+        for (const line of geom) {
+          if (line.length < 2) continue;
+          const pts: Vec2[] = [];
+          for (const p of line) {
+            const m = tilePixelToLocalMeters(p.x, p.y, ext, tileId, originLat, originLon);
+            const prev = pts[pts.length - 1];
+            if (!prev || Math.hypot(m.x - prev.x, m.y - prev.y) > 1.2) {
+              pts.push(m);
+            }
+          }
+          if (pts.length >= 2) {
+            footpaths.push({ kind: fpKind, points: pts });
+          }
+        }
+        continue;
+      }
+
+      const baseRoadClass = isOsmTramTrack ? 'tram' : mapMvtRoadClass(rawClass);
+      if (!baseRoadClass) continue;
 
       const roadClass: RoadClass = isUrbanTransitPedestrian ? 'minor' : baseRoadClass;
 
@@ -956,7 +1016,7 @@ export function parseMvtTile(
     }
   }
 
-  // 3. Building layer -> ALL real OSM buildings including multipolygons with courtyard holes!
+  // 3. Building layer -> ALL real OSM buildings including multipolygons with courtyard holes & upper spires/setbacks!
   const buildingLayer = tile.layers.building;
   let bSeq = 0;
   let totalBuildingArea = 0;
@@ -966,8 +1026,9 @@ export function parseMvtTile(
       const f = buildingLayer.feature(i);
       if (f.type !== 3) continue; // Polygon only
       if (f.properties.hide_3d === true || f.properties.hide_3d === 1) continue;
-      const minH = Number(f.properties.render_min_height ?? 0);
-      if (Number.isFinite(minH) && minH > 6) continue;
+      const rawMinH = Number(f.properties.render_min_height ?? 0);
+      const minHeightMeters =
+        Number.isFinite(rawMinH) && rawMinH > 0.5 && rawMinH <= 140 ? rawMinH : undefined;
 
       const geom = f.loadGeometry();
       const polys = extractPolygonsWithHoles(geom, ext, tileId, originLat, originLon);
@@ -995,14 +1056,21 @@ export function parseMvtTile(
           heightMeters = deterministicFallbackHeight(id, provisionalKind, area);
         }
 
+        if (minHeightMeters !== undefined && heightMeters <= minHeightMeters + 1.2) {
+          continue;
+        }
+
         const kind = inferBuildingKindFromProps(f.properties, area, heightMeters);
-        totalBuildingArea += area;
+        if (minHeightMeters === undefined) {
+          totalBuildingArea += area;
+        }
 
         buildings.push({
           id,
           points: poly.outer,
           holes: poly.holes.length > 0 ? poly.holes : undefined,
           heightMeters,
+          minHeightMeters,
           kind,
         });
       }
@@ -1038,7 +1106,10 @@ export function parseMvtTile(
 
   addPolyLayer('landuse', (p) => {
     const c = String(p.class ?? '').toLowerCase();
-    if (c === 'park' || c === 'cemetery' || c === 'pitch' || c === 'playground') return 'park';
+    if (c === 'pitch' || c === 'stadium' || c === 'playground') return 'pitch';
+    if (c === 'parking') return 'parking';
+    if (c === 'pedestrian' || c === 'plaza' || c === 'square') return 'plaza';
+    if (c === 'park' || c === 'cemetery') return 'park';
     if (c === 'residential') return 'residential';
     if (c === 'commercial' || c === 'retail') return 'commercial';
     if (c === 'industrial' || c === 'railway') return 'industrial';
@@ -1054,6 +1125,74 @@ export function parseMvtTile(
 
   addPolyLayer('park', () => 'park');
   addPolyLayer('water', () => 'water');
+
+  // 4b. Waterway layer -> rivers, canals, streams baked onto tile CanvasTexture
+  const waterwayLayer = tile.layers.waterway;
+  if (waterwayLayer) {
+    const ext = waterwayLayer.extent || 4096;
+    for (let i = 0; i < waterwayLayer.length; i++) {
+      const f = waterwayLayer.feature(i);
+      if (f.type !== 2) continue;
+      if (String(f.properties.brunnel ?? '') === 'tunnel') continue;
+      const cls = String(f.properties.class ?? '').toLowerCase();
+      const widthMeters =
+        cls === 'river' ? 10.5 : cls === 'canal' ? 7.0 : cls === 'stream' ? 3.2 : 2.4;
+      const geom = f.loadGeometry();
+      for (const line of geom) {
+        if (line.length < 2) continue;
+        const pts: Vec2[] = [];
+        for (const p of line) {
+          const m = tilePixelToLocalMeters(p.x, p.y, ext, tileId, originLat, originLon);
+          const prev = pts[pts.length - 1];
+          if (!prev || Math.hypot(m.x - prev.x, m.y - prev.y) > 1.2) {
+            pts.push(m);
+          }
+        }
+        if (pts.length >= 2) {
+          waterways.push({ widthMeters, points: pts });
+        }
+      }
+    }
+  }
+
+  // 4c. Place & Water Name layers -> subtle district / river labels on mid-to-far zoom
+  const seenPlaceKeys = new Set<string>();
+  const addPlacePointLayer = (
+    layerName: 'place' | 'water_name',
+    kind: 'district' | 'water',
+    allowClass?: (cls: string) => boolean
+  ) => {
+    const layer = tile.layers[layerName];
+    if (!layer) return;
+    const ext = layer.extent || 4096;
+    for (let i = 0; i < layer.length; i++) {
+      const f = layer.feature(i);
+      if (f.type !== 1 && f.type !== 2) continue;
+      if (allowClass && !allowClass(String(f.properties.class ?? '').toLowerCase())) continue;
+      const rawName = pickLocalizedName(f.properties);
+      if (!rawName || rawName.length < 2) continue;
+      const geom = f.loadGeometry();
+      const ring = geom[0];
+      if (!ring || ring.length === 0) continue;
+      const pt = ring[Math.floor(ring.length / 2)];
+      if (pt.x < 0 || pt.x > ext || pt.y < 0 || pt.y > ext) continue;
+      const m = tilePixelToLocalMeters(pt.x, pt.y, ext, tileId, originLat, originLon);
+      const dedupeKey = `${kind}:${rawName.toLowerCase()}`;
+      if (seenPlaceKeys.has(dedupeKey)) continue;
+      seenPlaceKeys.add(dedupeKey);
+      placeLabels.push({ name: rawName, kind, x: m.x, y: m.y });
+    }
+  };
+
+  addPlacePointLayer('place', 'district', (c) =>
+    c === 'suburb' ||
+    c === 'quarter' ||
+    c === 'neighbourhood' ||
+    c === 'borough' ||
+    c === 'city_block' ||
+    c === 'square'
+  );
+  addPlacePointLayer('water_name', 'water');
 
   // 5. POI layer -> real stations, universities, hospitals, cultural venues for demand grid & 3D icons
   const poiLayer = tile.layers.poi;
@@ -1119,6 +1258,10 @@ export function parseMvtTile(
     landcover,
     pois,
     streetLabels,
+    waterways,
+    footpaths,
+    railways,
+    placeLabels,
     densityFactor,
   };
 }

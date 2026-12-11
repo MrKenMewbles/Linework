@@ -64,6 +64,8 @@ export interface BuildingFootprint {
   /** Inner courtyard hole rings for OSM multipolygon buildings */
   holes?: Vec2[][];
   heightMeters: number;
+  /** Optional base elevation for upper building parts / spires / tower setbacks */
+  minHeightMeters?: number;
   kind: BuildingKind;
 }
 
@@ -72,6 +74,9 @@ export type LandcoverKind =
   | 'park'
   | 'forest'
   | 'grass'
+  | 'pitch'
+  | 'plaza'
+  | 'parking'
   | 'residential'
   | 'commercial'
   | 'industrial';
@@ -81,6 +86,28 @@ export interface LandcoverPolygon {
   kind: LandcoverKind;
   points: Vec2[];
   holes?: Vec2[][];
+}
+
+export interface WaterwaySegment {
+  widthMeters: number;
+  points: Vec2[];
+}
+
+export interface FootpathSegment {
+  kind: 'footway' | 'cycleway';
+  points: Vec2[];
+}
+
+export interface RailwaySegment {
+  layer: number;
+  points: Vec2[];
+}
+
+export interface PlaceLabelAnchor {
+  name: string;
+  kind: 'district' | 'water';
+  x: number;
+  y: number;
 }
 
 export type PoiKind =
@@ -125,6 +152,14 @@ export interface NormalizedTileData {
   landcover: LandcoverPolygon[];
   pois: PoiPoint[];
   streetLabels: StreetLabelAnchor[];
+  /** Narrow rivers/canals/streams from MVT waterway layer */
+  waterways?: WaterwaySegment[];
+  /** Park footpaths & cycleways from MVT transportation layer */
+  footpaths?: FootpathSegment[];
+  /** Heavy rail corridors from MVT transportation layer (visual immersion) */
+  railways?: RailwaySegment[];
+  /** District/neighbourhood and river/lake labels from MVT place & water_name layers */
+  placeLabels?: PlaceLabelAnchor[];
   /** Relative urban density factor (0.6..2.0) used for progressive tile unlock pricing */
   densityFactor: number;
 }
