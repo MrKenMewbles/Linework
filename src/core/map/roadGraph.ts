@@ -272,6 +272,103 @@ function smoothPolyline(points: Vec2[], cornerRadiusMeters = 2.6): Vec2[] {
  * 4. Smooths interior road corners without moving junctions.
  * 5. Keeps the largest connected bus-drivable component for routing & stop placement.
  */
+/**
+ * Welds same-layer road vertices within `snapRadiusMeters` (default 1.2m) to a shared canonical
+ * coordinate before 0.5m grid quantization. Prevents MVT quantization jitter or half-integer
+ * rounding boundaries (e.g. 447.74m vs 447.76m -> 895 vs 896) from splitting a single
+ * intersection into two disconnected nodes 0.5m apart, while keeping parallel carriageways
+ * (>= 2.5m apart) and mid-span bridges/tunnels cleanly separated.
+ */
+function weldNearbySameLayerVertices(roads: WorkingRoad[], snapRadiusMeters = 1.2): void {
+  const cell = snapRadiusMeters;
+  const radiusSq = snapRadiusMeters * snapRadiusMeters;
+  const gridsByLayer = new Map<number, Map<string, Vec2[]>>();
+
+  const getGrid = (layer: number) => {
+    let g = gridsByLayer.get(layer);
+    if (!g) {
+      g = new Map<string, Vec2[]>();
+      gridsByLayer.set(layer, g);
+    }
+    return g;
+  };
+
+  const findNearest = (grid: Map<string, Vec2[]>, x: number, y: number): Vec2 | null => {
+    const cx = Math.floor(x / cell);
+    const cy = Math.floor(y / cell);
+    let best: Vec2 | null = null;
+    let bestD2 = radiusSq;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const bucket = grid.get(`${cx + dx}_${cy + dy}`);
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const cand = bucket[k];
+          const ddx = x - cand.x;
+          const ddy = y - cand.y;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (d2 <= bestD2) {
+            bestD2 = d2;
+            best = cand;
+          }
+        }
+      }
+    }
+    return best;
+  };
+
+  const insertAnchor = (grid: Map<string, Vec2[]>, x: number, y: number) => {
+    const cx = Math.floor(x / cell);
+    const cy = Math.floor(y / cell);
+    const key = `${cx}_${cy}`;
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push({ x, y });
+  };
+
+  // Pass 1: ground-level roads (layer === 0)
+  const groundGrid = getGrid(0);
+  for (let r = 0; r < roads.length; r++) {
+    if (roads[r].seg.layer !== 0) continue;
+    const pts = roads[r].points;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const match = findNearest(groundGrid, p.x, p.y);
+      if (match) {
+        p.x = match.x;
+        p.y = match.y;
+      } else {
+        insertAnchor(groundGrid, p.x, p.y);
+      }
+    }
+  }
+
+  // Pass 2: elevated/underground roads (layer !== 0)
+  // Interior vertices weld strictly within their own layer; start/end portals may snap to ground.
+  for (let r = 0; r < roads.length; r++) {
+    const layer = roads[r].seg.layer;
+    if (layer === 0) continue;
+    const layerGrid = getGrid(layer);
+    const pts = roads[r].points;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const isEndpoint = i === 0 || i === pts.length - 1;
+      const match =
+        findNearest(layerGrid, p.x, p.y) ??
+        (isEndpoint ? findNearest(groundGrid, p.x, p.y) : null);
+      if (match) {
+        p.x = match.x;
+        p.y = match.y;
+      } else {
+        insertAnchor(layerGrid, p.x, p.y);
+      }
+    }
+  }
+}
+
 export function buildStitchedRoadGraph(
   tiles: NormalizedTileData[],
   options?: { ignoreOneWay?: boolean }
@@ -291,6 +388,9 @@ export function buildStitchedRoadGraph(
 
   // Critical fix: ensure mid-segment crossings and T-junctions share topological vertices
   nodeIntersectingRoads(working);
+  // Weld near-coincident same-layer vertices (<= 1.2m) before 0.5m quantization so
+  // half-integer rounding boundaries never sever a single intersection into two nodes.
+  weldNearbySameLayerVertices(working, 1.2);
 
   // Track which layers appear at each 0.5m ground cell so true bridge/tunnel portals
   // still stitch seamlessly onto ground roads while mid-span vertices stay layer-isolated.
