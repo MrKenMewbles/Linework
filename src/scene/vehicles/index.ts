@@ -25,8 +25,11 @@ export {
 } from './parametricBuilder';
 export {
   OVERHEAD_CONTACT_WIRE_Y,
+  OVERHEAD_MESSENGER_WIRE_DY,
+  OVERHEAD_WIRE_Y_ABOVE_BASE,
   TRAM_GAUGE_METERS,
   TROLLEY_WIRE_HALF_SPAN,
+  WHEEL_SURFACE_LIFT_M,
 } from './parametricParts';
 export { ALL_BUS_MODEL_IDS, VEHICLE_BLUEPRINTS } from './models/blueprints';
 export type {

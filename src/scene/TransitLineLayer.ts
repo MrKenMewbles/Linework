@@ -1,6 +1,17 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { RoadGraph, TransitLineState, Vec2 } from '../core';
+import {
+  BUS_LANE_OFFSET_M,
+  TRAM_DOUBLE_TRACK_LANE_OFFSET_M,
+  isDoubleTramTrack,
+} from '../core/config/transitGeometry';
+import {
+  OVERHEAD_MESSENGER_WIRE_DY,
+  OVERHEAD_WIRE_Y_ABOVE_BASE,
+  TRAM_GAUGE_METERS,
+  TROLLEY_WIRE_HALF_SPAN,
+} from './vehicles/parametricParts';
 import type { SceneMaterialLibrary } from './materials';
 import {
   buildDirectionalChevronsAlongSpine,
@@ -702,17 +713,19 @@ export class TransitLineLayer {
 
       if (tramEdgeIds.has(edgeId)) {
         const isOsmTrack = edge.roadClass === 'tram';
-        const isDoubleTrack = !isOsmTrack && edge.oneWay === 'both' && edge.widthMeters >= 5.5;
+        const isDoubleTrack = isDoubleTramTrack(edge);
 
         // Add sleepers per track for player-built rails (rails themselves are smoothly chained below;
         // existing OSM `class=tram` tracks are already rendered by buildRoads.ts without Z-fighting).
         if (!isOsmTrack) {
-          const sleeperOffsets = isDoubleTrack ? [-1.55, 1.55] : [0];
+          const sleeperOffsets = isDoubleTrack
+            ? [-TRAM_DOUBLE_TRACK_LANE_OFFSET_M, TRAM_DOUBLE_TRACK_LANE_OFFSET_M]
+            : [0];
           for (const trackOff of sleeperOffsets) {
             const { railsGeo, sleepersGeo } = buildDoubleTramRailsGeometry(
               edge.points,
               baseY + 0.09,
-              1.435,
+              TRAM_GAUGE_METERS,
               trackOff
             );
             railsGeo?.dispose();
@@ -826,8 +839,13 @@ export class TransitLineLayer {
         (chain, closed, gKey) => {
           const offsets =
             gKey === 'bidir'
-              ? [-1.05 - 0.38, -1.05 + 0.38, 1.05 - 0.38, 1.05 + 0.38]
-              : [-0.38, 0.38];
+              ? [
+                  -BUS_LANE_OFFSET_M - TROLLEY_WIRE_HALF_SPAN,
+                  -BUS_LANE_OFFSET_M + TROLLEY_WIRE_HALF_SPAN,
+                  BUS_LANE_OFFSET_M - TROLLEY_WIRE_HALF_SPAN,
+                  BUS_LANE_OFFSET_M + TROLLEY_WIRE_HALF_SPAN,
+                ]
+              : [-TROLLEY_WIRE_HALF_SPAN, TROLLEY_WIRE_HALF_SPAN];
           for (const latOff of offsets) {
             const samples = assembleChainSamples(
               chain,
@@ -837,7 +855,7 @@ export class TransitLineLayer {
                 return {
                   width: wireWidthByBand,
                   offset: step.forward ? latOff : -latOff,
-                  elevY: meta.baseY + 5.82,
+                  elevY: meta.baseY + OVERHEAD_WIRE_Y_ABOVE_BASE,
                 };
               },
               roadGraph,
@@ -868,8 +886,9 @@ export class TransitLineLayer {
           builtRailEdgeIds,
           (eid) => (tramWireEdgeMeta.get(eid)?.isDoubleTrack ? 'double' : 'single'),
           (chain, closed, gKey) => {
-            const halfGauge = 1.435 * 0.5;
-            const trackCenters = gKey === 'double' ? [-1.55, 1.55] : [0];
+            const halfGauge = TRAM_GAUGE_METERS * 0.5;
+            const trackCenters =
+              gKey === 'double' ? [-TRAM_DOUBLE_TRACK_LANE_OFFSET_M, TRAM_DOUBLE_TRACK_LANE_OFFSET_M] : [0];
             for (const tc of trackCenters) {
               for (const side of [-halfGauge, halfGauge]) {
                 const latOff = tc + side;
@@ -902,15 +921,16 @@ export class TransitLineLayer {
         );
       }
 
-      // Smoothly chained tram overhead contact + messenger wires at 1:1 height (yBase + 5.82m)
+      // Smoothly chained tram overhead contact + messenger wires at 1:1 height (yBase + OVERHEAD_WIRE_Y_ABOVE_BASE)
       emitChainedWires(
         tramWireEdgeMeta.keys(),
         (eid) => (tramWireEdgeMeta.get(eid)?.isDoubleTrack ? 'double' : 'single'),
         (chain, closed, gKey) => {
-          const trackCenters = gKey === 'double' ? [-1.55, 1.55] : [0];
+          const trackCenters =
+            gKey === 'double' ? [-TRAM_DOUBLE_TRACK_LANE_OFFSET_M, TRAM_DOUBLE_TRACK_LANE_OFFSET_M] : [0];
           const layers = [
-            { dy: 5.82, w: wireWidthByBand },
-            { dy: 6.37, w: wireWidthByBand * 0.65 },
+            { dy: OVERHEAD_WIRE_Y_ABOVE_BASE, w: wireWidthByBand },
+            { dy: OVERHEAD_WIRE_Y_ABOVE_BASE + OVERHEAD_MESSENGER_WIRE_DY, w: wireWidthByBand * 0.65 },
           ];
           for (const tc of trackCenters) {
             for (const layer of layers) {

@@ -15,6 +15,12 @@ export const OVERHEAD_CONTACT_WIRE_Y = 5.65;
 export const TROLLEY_WIRE_HALF_SPAN = 0.38;
 /** Standard European tram rail gauge (1.435m). */
 export const TRAM_GAUGE_METERS = 1.435;
+/** Wheel/rail-surface lift baked into city road baseY (0.28m) vs vehicle wheel surface (0.45m). */
+export const WHEEL_SURFACE_LIFT_M = 0.17;
+/** Contact-wire height above city road baseY: baseY(0.28) + lift(0.17) + contact wire(5.65) = 6.10m world Y. */
+export const OVERHEAD_WIRE_Y_ABOVE_BASE = OVERHEAD_CONTACT_WIRE_Y + WHEEL_SURFACE_LIFT_M;
+/** Messenger (catenary support) wire offset above the contact wire layer. */
+export const OVERHEAD_MESSENGER_WIRE_DY = 0.55;
 
 // Shared reusable vertex-color tag materials (zero per-build allocations; baked once per template)
 export const M_BUMPER = makeOpaqueTag(0x1b212c);

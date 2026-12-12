@@ -1,6 +1,7 @@
 export * from './types/map';
 export * from './commands';
 export * from './config/balance';
+export * from './config/transitGeometry';
 export * from './state';
 export * from './map/projection';
 export * from './map/mvtParser';

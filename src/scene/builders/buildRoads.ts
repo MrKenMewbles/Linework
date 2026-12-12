@@ -2,6 +2,15 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { NormalizedTileData, RoadClass, RoadGraph, Vec2 } from '../../core/types/map';
 import type { LineLeg } from '../../core/state';
+import {
+  BUS_LANE_OFFSET_M,
+  TRAM_DOUBLE_TRACK_LANE_OFFSET_M,
+} from '../../core/config/transitGeometry';
+import {
+  OVERHEAD_MESSENGER_WIRE_DY,
+  OVERHEAD_WIRE_Y_ABOVE_BASE,
+  TROLLEY_WIRE_HALF_SPAN,
+} from '../vehicles/parametricParts';
 import type { SceneMaterialLibrary } from '../materials';
 import { freezeStaticSubtree, simplifyPolyline2D } from '../sceneUtils';
 
@@ -1861,12 +1870,12 @@ export function buildOverheadCatenaryGeometry(
   const includeWires = options?.includeWires ?? true;
   // Vehicles sit at y = 0.45 on ground while transit baseY = 0.28 (+0.17m wheel elevation),
   // and all trolleybus shoes & tram pantographs reach OVERHEAD_CONTACT_WIRE_Y = 5.65m above wheels.
-  const wireY = yBase + 5.82;
+  const wireY = yBase + OVERHEAD_WIRE_Y_ABOVE_BASE;
   const armY = wireY + 0.68;
   const poleTopY = armY + 0.45;
   const poleH = poleTopY - (yBase - 0.15);
   const poleCenterY = yBase - 0.15 + poleH * 0.5;
-  const bidirLaneCenter = mode === 'trolleybus' ? 1.05 : 1.55;
+  const bidirLaneCenter = mode === 'trolleybus' ? BUS_LANE_OFFSET_M : TRAM_DOUBLE_TRACK_LANE_OFFSET_M;
 
   // 1. Contact wire ribbons (skipped when caller builds continuous chained overhead wires)
   const wireGeos: THREE.BufferGeometry[] = [];
@@ -1875,8 +1884,8 @@ export function buildOverheadCatenaryGeometry(
       const laneCenters = isBidir ? [bidirLaneCenter, -bidirLaneCenter] : [laneOffset];
       for (const lc of laneCenters) {
         // Twin parallel positive/negative contact wires spaced 0.76m apart
-        const wA = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc - 0.38);
-        const wB = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc + 0.38);
+        const wA = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc - TROLLEY_WIRE_HALF_SPAN);
+        const wB = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc + TROLLEY_WIRE_HALF_SPAN);
         if (wA) wireGeos.push(wA);
         if (wB) wireGeos.push(wB);
       }
@@ -1885,7 +1894,7 @@ export function buildOverheadCatenaryGeometry(
       for (const tc of trackCenters) {
         // Tram single contact wire + upper messenger catenary wire
         const wMain = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, tc);
-        const wMessenger = buildMiterRibbonGeometry(points, 0.15, wireY + 0.55, undefined, tc);
+        const wMessenger = buildMiterRibbonGeometry(points, 0.15, wireY + OVERHEAD_MESSENGER_WIRE_DY, undefined, tc);
         if (wMain) wireGeos.push(wMain);
         if (wMessenger) wireGeos.push(wMessenger);
       }
@@ -1929,7 +1938,7 @@ export function buildOverheadCatenaryGeometry(
         pushOrientedBox(polePositions, poleIndices, pxR, poleCenterY, pzR, ux, uz, nx, nz, 0.16, poleH * 0.5, 0.16);
         pushOrientedBox(polePositions, poleIndices, pxL, poleCenterY, pzL, ux, uz, nx, nz, 0.16, poleH * 0.5, 0.16);
         pushOrientedBox(armPositions, armIndices, rx, armY, rz, ux, uz, nx, nz, 0.09, 0.09, poleSideDist);
-        const dropperOffsets = mode === 'trolleybus' ? [-0.38, 0.38] : [0];
+        const dropperOffsets = mode === 'trolleybus' ? [-TROLLEY_WIRE_HALF_SPAN, TROLLEY_WIRE_HALF_SPAN] : [0];
         for (const lc of [-bidirLaneCenter, bidirLaneCenter]) {
           for (const wireOff of dropperOffsets) {
             const wx = rx + nx * (lc + wireOff);
@@ -1962,7 +1971,10 @@ export function buildOverheadCatenaryGeometry(
           armHalfSpan
         );
 
-        const wireOffsets = mode === 'trolleybus' ? [laneOffset - 0.38, laneOffset + 0.38] : [laneOffset];
+        const wireOffsets =
+          mode === 'trolleybus'
+            ? [laneOffset - TROLLEY_WIRE_HALF_SPAN, laneOffset + TROLLEY_WIRE_HALF_SPAN]
+            : [laneOffset];
         for (const wo of wireOffsets) {
           pushOrientedBox(
             armPositions,

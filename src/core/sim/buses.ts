@@ -16,6 +16,11 @@ import {
 import type { BusModelId } from '../commands';
 import { DEPOT_CONFIG, getDesiredScheduledBusCount } from '../config/balance';
 import {
+  BUS_LANE_OFFSET_M,
+  TRAM_DOUBLE_TRACK_LANE_OFFSET_M,
+  isDoubleTramTrack,
+} from '../config/transitGeometry';
+import {
   getShortestUndirectedRoadDistanceMeters,
   sampleCornerSwingAndApex,
   samplePolyline,
@@ -566,13 +571,10 @@ export function stepBuses(
         nextLeg && nextLeg.edgeIds.length > 0 ? state.roadGraph.edges[nextLeg.edgeIds[0]] : undefined;
       const laneOffset =
         line.mode === 'tram'
-          ? nextEdge &&
-            nextEdge.oneWay === 'both' &&
-            nextEdge.roadClass !== 'tram' &&
-            nextEdge.widthMeters >= 5.5
-            ? 1.55
+          ? isDoubleTramTrack(nextEdge)
+            ? TRAM_DOUBLE_TRACK_LANE_OFFSET_M
             : 0
-          : 1.05;
+          : BUS_LANE_OFFSET_M;
       if (nextLeg && nextLeg.polyline.length > 0) {
         const pose = samplePolyline(nextLeg.polyline, 0);
         const rx = -Math.sin(pose.angle);
@@ -585,13 +587,10 @@ export function stepBuses(
       const pose = samplePolylineChassisPose(leg.polyline, bus.distanceOnLeg, dyn.wheelbaseMeters);
       const baseLaneOffset =
         line.mode === 'tram'
-          ? currentEdge &&
-            currentEdge.oneWay === 'both' &&
-            currentEdge.roadClass !== 'tram' &&
-            currentEdge.widthMeters >= 5.5
-            ? 1.55
+          ? isDoubleTramTrack(currentEdge)
+            ? TRAM_DOUBLE_TRACK_LANE_OFFSET_M
             : 0
-          : 1.05;
+          : BUS_LANE_OFFSET_M;
       const laneOffset =
         isWideSwingRoadModel(bus.modelId) && currentEdge
           ? computeWideSwingLaneOffset(
