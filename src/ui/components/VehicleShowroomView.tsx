@@ -6,23 +6,30 @@ import {
   type ShowroomState,
 } from '../../scene/VehicleShowroom';
 
+const INITIAL_STATE: ShowroomState = {
+  doorsOpen: false,
+  leftBlinker: false,
+  rightBlinker: false,
+  brakeLights: false,
+  showInterior: true,
+  cabinModelId: null,
+  flyMode: false,
+};
+
 export function VehicleShowroomView() {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const showroomRef = useRef<VehicleShowroom | null>(null);
 
-  const [state, setState] = useState<ShowroomState>({
-    doorsOpen: false,
-    leftBlinker: false,
-    rightBlinker: false,
-    brakeLights: false,
-    showInterior: true,
-    cabinModelId: null,
-  });
+  const [state, setState] = useState<ShowroomState>(INITIAL_STATE);
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const sr = new VehicleShowroom(el);
+    const sr = new VehicleShowroom(el, {
+      onStateChange: (next) => setState(next),
+    });
     showroomRef.current = sr;
     return () => {
       sr.dispose();
@@ -31,11 +38,10 @@ export function VehicleShowroomView() {
   }, []);
 
   const update = (patch: Partial<ShowroomState>) => {
-    setState((prev) => {
-      const next = { ...prev, ...patch };
-      showroomRef.current?.setState(next);
-      return next;
-    });
+    const next = { ...stateRef.current, ...patch };
+    setState(next);
+    // If the scene enforces its own rules (e.g. cabin while flying), onStateChange syncs us back
+    showroomRef.current?.setState(next);
   };
 
   return (
@@ -48,15 +54,29 @@ export function VehicleShowroomView() {
             <h1 className="text-sm font-bold tracking-tight text-white">Витрина транспорта</h1>
             <p className="text-[11px] text-slate-400">8 моделей · масштаб 1:1</p>
           </div>
-          {state.cabinModelId && (
+          <div className="flex items-center gap-1.5">
+            {state.cabinModelId && (
+              <button
+                type="button"
+                onClick={() => update({ cabinModelId: null })}
+                className="rounded-md bg-sky-600 hover:bg-sky-500 px-2.5 py-1 text-xs font-semibold text-white cursor-pointer"
+              >
+                Выйти
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => update({ cabinModelId: null })}
-              className="rounded-md bg-sky-600 hover:bg-sky-500 px-2.5 py-1 text-xs font-semibold text-white cursor-pointer"
+              onClick={() => update({ flyMode: !state.flyMode })}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                state.flyMode
+                  ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                  : 'bg-slate-700 hover:bg-slate-600 text-white'
+              }`}
+              title="Свободный полёт от первого лица (F)"
             >
-              Выйти
+              {state.flyMode ? 'В полёте' : 'Полёт (F)'}
             </button>
-          )}
+          </div>
         </div>
 
         <div className="space-y-1.5 text-xs">
@@ -151,9 +171,11 @@ export function VehicleShowroomView() {
         </div>
 
         <p className="text-[10px] text-slate-500 leading-snug">
-          {state.cabinModelId
-            ? 'Зажмите ЛКМ, чтобы оглядеться из кабины.'
-            : 'ЛКМ — вращение · ПКМ — панорама · Колесо — зум.'}
+          {state.flyMode
+            ? 'WASD — полёт · Пробел / C — вверх / вниз · Shift — ускорение · ЛКМ — обзор · F — выход'
+            : state.cabinModelId
+              ? 'Зажмите ЛКМ, чтобы оглядеться из кабины.'
+              : 'ЛКМ — вращение · ПКМ — панорама · Колесо — зум · F — свободный полёт.'}
         </p>
       </div>
     </div>

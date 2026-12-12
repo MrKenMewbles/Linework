@@ -22,6 +22,16 @@ export interface ShowroomState {
   brakeLights: boolean;
   showInterior: boolean;
   cabinModelId: BusModelId | null;
+  flyMode: boolean;
+}
+
+export interface VehicleShowroomOptions {
+  /**
+   * Invoked when the scene changes fly/cabin state on its own (F key, focusModel)
+   * or when it enforces fly/cabin exclusivity beyond the requested patch, so the
+   * UI layer can keep its mirror state in sync.
+   */
+  onStateChange?: (state: ShowroomState) => void;
 }
 
 export interface ShowroomModelMeta {
@@ -43,9 +53,16 @@ export const SHOWROOM_MODELS: ShowroomModelMeta[] = [
   { id: 'tram_modern', label: 'Трамвай совр. (22.5м)', color: '#ec4899', code: 'TR7', position: [39, 0, 8.5] },
 ];
 
+const FLY_FOV = 60;
+const FLY_MAX_PITCH = 1.45;
+const FLY_SPEED_MPS = 11;
+const FLY_BOOST_FACTOR = 3;
+const FLY_MIN_Y = 0.25;
+
 /**
  * Isolated 3D showroom (`?showroom=1`) laying out all 8 parametric vehicles on a 2-row
- * studio grid with OrbitControls, live door/blinker/brake/LOD toggles, and per-vehicle cabin view.
+ * studio grid with OrbitControls, live door/blinker/brake/LOD toggles, per-vehicle cabin view,
+ * and a free first-person fly mode (WASD + drag-look, F to toggle).
  * Zero React imports (strictly decoupled per AGENTS.md).
  */
 export class VehicleShowroom {
@@ -66,6 +83,7 @@ export class VehicleShowroom {
     brakeLights: false,
     showInterior: true,
     cabinModelId: null,
+    flyMode: false,
   };
 
   private doorOpenVal = 0;
@@ -85,7 +103,20 @@ export class VehicleShowroom {
   private readonly tmpLook = new THREE.Vector3();
   private readonly tmpUp = new THREE.Vector3();
 
-  constructor(container: HTMLElement) {
+  // Free-fly camera state (zero per-frame allocations)
+  private readonly opts: VehicleShowroomOptions;
+  private readonly flyEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private flyYaw = 0;
+  private flyPitch = 0;
+  private readonly flyVel = new THREE.Vector3();
+  private readonly flyWish = new THREE.Vector3();
+  private readonly flyForward = new THREE.Vector3();
+  private readonly flyRight = new THREE.Vector3();
+  private readonly keysPressed = new Set<string>();
+  private draggingFly = false;
+
+  constructor(container: HTMLElement, opts: VehicleShowroomOptions = {}) {
+    this.opts = opts;
     this.container = container;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -153,6 +184,9 @@ export class VehicleShowroom {
     this.buildShowroomInfrastructure();
 
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
@@ -161,27 +195,82 @@ export class VehicleShowroom {
   }
 
   setState(patch: Partial<ShowroomState>): void {
-    const prevCabin = this.state.cabinModelId;
-    this.state = { ...this.state, ...patch };
+    const prev = this.state;
+    const next: ShowroomState = { ...prev, ...patch };
 
-    for (const handle of this.handles.values()) {
-      handle.setInteriorVisible(this.state.showInterior || this.state.cabinModelId !== null);
+    // Free-fly and cabin view share the same camera; the latest explicit action wins:
+    // a fresh cabin transition disables fly, an explicit fly request disables cabin
+    if (next.cabinModelId !== null && prev.cabinModelId === null) {
+      next.flyMode = false;
+    } else if (next.flyMode) {
+      next.cabinModelId = null;
     }
 
-    if (this.state.cabinModelId !== prevCabin) {
-      if (this.state.cabinModelId) {
-        this.controls.enabled = false;
-        this.cabinLookYaw = 0;
-        this.cabinLookPitch = -0.04;
-        this.camera.fov = 66;
-        this.camera.updateProjectionMatrix();
-      } else {
-        this.controls.enabled = true;
+    this.applyState(next, prev);
+
+    const requested = { ...prev, ...patch };
+    if (requested.flyMode !== next.flyMode || requested.cabinModelId !== next.cabinModelId) {
+      this.opts.onStateChange?.(next);
+    }
+  }
+
+  private toggleFlyMode(): void {
+    const prev = this.state;
+    const next: ShowroomState = { ...prev, flyMode: !prev.flyMode, cabinModelId: null };
+    this.applyState(next, prev);
+    this.opts.onStateChange?.(next);
+  }
+
+  private applyState(next: ShowroomState, prev: ShowroomState): void {
+    this.state = next;
+
+    for (const handle of this.handles.values()) {
+      handle.setInteriorVisible(next.showInterior || next.cabinModelId !== null);
+    }
+
+    const enteringCabin = prev.cabinModelId === null && next.cabinModelId !== null;
+    const leavingCabin = prev.cabinModelId !== null && next.cabinModelId === null;
+    const enteringFly = !prev.flyMode && next.flyMode;
+    const leavingFly = prev.flyMode && !next.flyMode;
+
+    if (enteringCabin) {
+      this.controls.enabled = false;
+      this.cabinLookYaw = 0;
+      this.cabinLookPitch = -0.04;
+      this.camera.fov = 66;
+      this.camera.updateProjectionMatrix();
+    } else if (leavingCabin && !enteringFly) {
+      this.controls.enabled = true;
+      this.camera.up.set(0, 1, 0);
+      this.camera.fov = 48;
+      this.camera.position.set(14, 18, 36);
+      this.controls.target.set(2, 1.5, 0.5);
+      this.camera.updateProjectionMatrix();
+      this.controls.update();
+    }
+
+    if (enteringFly) {
+      this.controls.enabled = false;
+      this.camera.up.set(0, 1, 0);
+      this.camera.fov = FLY_FOV;
+      this.camera.updateProjectionMatrix();
+      this.flyEuler.setFromQuaternion(this.camera.quaternion, 'YXZ');
+      this.flyYaw = this.flyEuler.y;
+      this.flyPitch = THREE.MathUtils.clamp(this.flyEuler.x, -FLY_MAX_PITCH, FLY_MAX_PITCH);
+      this.flyVel.set(0, 0, 0);
+      this.keysPressed.clear();
+      (document.activeElement as HTMLElement | null)?.blur?.();
+    } else if (leavingFly) {
+      this.keysPressed.clear();
+      this.draggingFly = false;
+      this.camera.up.set(0, 1, 0);
+      if (!enteringCabin) {
         this.camera.fov = 48;
-        this.camera.up.set(0, 1, 0);
-        this.camera.position.set(14, 18, 36);
-        this.controls.target.set(2, 1.5, 0.5);
         this.camera.updateProjectionMatrix();
+        this.tmpFwd.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+        this.controls.target.copy(this.camera.position).addScaledVector(this.tmpFwd, 12);
+        if (this.controls.target.y < 0.2) this.controls.target.y = 0.2;
+        this.controls.enabled = true;
         this.controls.update();
       }
     }
@@ -190,8 +279,9 @@ export class VehicleShowroom {
   focusModel(modelId: BusModelId): void {
     const meta = SHOWROOM_MODELS.find((m) => m.id === modelId);
     if (!meta) return;
-    if (this.state.cabinModelId !== null) {
-      this.setState({ cabinModelId: null });
+    if (this.state.flyMode || this.state.cabinModelId !== null) {
+      this.setState({ cabinModelId: null, flyMode: false });
+      this.opts.onStateChange?.(this.state);
     }
     const [x, , z] = meta.position;
     this.controls.target.set(x, 1.5, z);
@@ -208,6 +298,12 @@ export class VehicleShowroom {
   };
 
   private onPointerDown = (e: PointerEvent): void => {
+    if (this.state.flyMode) {
+      this.draggingFly = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      return;
+    }
     if (!this.state.cabinModelId) return;
     this.draggingCabin = true;
     this.lastPointerX = e.clientX;
@@ -215,6 +311,19 @@ export class VehicleShowroom {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
+    if (this.draggingFly) {
+      if (!this.state.flyMode) {
+        this.draggingFly = false;
+        return;
+      }
+      const dx = e.clientX - this.lastPointerX;
+      const dy = e.clientY - this.lastPointerY;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      this.flyYaw -= dx * 0.0032;
+      this.flyPitch = THREE.MathUtils.clamp(this.flyPitch - dy * 0.0028, -FLY_MAX_PITCH, FLY_MAX_PITCH);
+      return;
+    }
     if (!this.draggingCabin || !this.state.cabinModelId) return;
     const dx = e.clientX - this.lastPointerX;
     const dy = e.clientY - this.lastPointerY;
@@ -226,6 +335,27 @@ export class VehicleShowroom {
 
   private onPointerUp = (): void => {
     this.draggingCabin = false;
+    this.draggingFly = false;
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.code === 'KeyF') {
+      if (!e.repeat) this.toggleFlyMode();
+      return;
+    }
+    if (!this.state.flyMode) return;
+    if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+    this.keysPressed.add(e.code);
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.keysPressed.delete(e.code);
+  };
+
+  private onBlur = (): void => {
+    this.keysPressed.clear();
+    this.draggingFly = false;
   };
 
   private loop = (): void => {
@@ -259,7 +389,9 @@ export class VehicleShowroom {
       h.setSignals(leftOn, rightOn, this.state.brakeLights);
     }
 
-    if (this.state.cabinModelId) {
+    if (this.state.flyMode) {
+      this.updateFlyCamera(dt);
+    } else if (this.state.cabinModelId) {
       const handle = this.handles.get(this.state.cabinModelId);
       if (handle) {
         handle.group.updateMatrixWorld(true);
@@ -283,6 +415,49 @@ export class VehicleShowroom {
 
     this.renderer.render(this.scene, this.camera);
   };
+
+  /**
+   * Integrates free-fly movement (zero per-frame allocations): WASD/arrows along the view
+   * axes, Space/C for world vertical, Shift boost, exponential velocity damping, floor clamp.
+   */
+  private updateFlyCamera(dt: number): void {
+    const cosP = Math.cos(this.flyPitch);
+    const sinP = Math.sin(this.flyPitch);
+    const cosY = Math.cos(this.flyYaw);
+    const sinY = Math.sin(this.flyYaw);
+
+    // Camera looks down its local -Z under a YXZ Euler (yaw then pitch)
+    this.flyForward.set(-sinY * cosP, sinP, -cosY * cosP);
+    this.flyRight.set(cosY, 0, -sinY);
+
+    this.flyWish.set(0, 0, 0);
+    const keys = this.keysPressed;
+    if (keys.has('KeyW') || keys.has('ArrowUp')) this.flyWish.add(this.flyForward);
+    if (keys.has('KeyS') || keys.has('ArrowDown')) this.flyWish.sub(this.flyForward);
+    if (keys.has('KeyD') || keys.has('ArrowRight')) this.flyWish.add(this.flyRight);
+    if (keys.has('KeyA') || keys.has('ArrowLeft')) this.flyWish.sub(this.flyRight);
+    if (keys.has('Space')) this.flyWish.y += 1;
+    if (keys.has('KeyC')) this.flyWish.y -= 1;
+
+    const speed =
+      keys.has('ShiftLeft') || keys.has('ShiftRight')
+        ? FLY_SPEED_MPS * FLY_BOOST_FACTOR
+        : FLY_SPEED_MPS;
+    if (this.flyWish.lengthSq() > 1e-6) {
+      this.flyWish.normalize().multiplyScalar(speed);
+    }
+
+    const damp = 1 - Math.exp(-8 * dt);
+    this.flyVel.lerp(this.flyWish, damp);
+    this.camera.position.addScaledVector(this.flyVel, dt);
+    if (this.camera.position.y < FLY_MIN_Y) {
+      this.camera.position.y = FLY_MIN_Y;
+      if (this.flyVel.y < 0) this.flyVel.y = 0;
+    }
+
+    this.flyEuler.set(this.flyPitch, this.flyYaw, 0, 'YXZ');
+    this.camera.quaternion.setFromEuler(this.flyEuler);
+  }
 
   /**
    * Renders 1:1 scale tram rails + sleepers under tram models and overhead catenary
@@ -385,6 +560,9 @@ export class VehicleShowroom {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
