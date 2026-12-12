@@ -621,7 +621,10 @@ export class TransitLineLayer {
     const edgeSlotLookup = new Map<string, RibbonSlot>();
     const backingEdgeMap = new Map<string, RibbonSlot>();
     const trolleyWireEdgeMeta = new Map<string, { baseY: number; isBidir: boolean }>();
-    const tramWireEdgeMeta = new Map<string, { baseY: number }>();
+    const tramWireEdgeMeta = new Map<
+      string,
+      { baseY: number; isDoubleTrack: boolean; isOsmTrack: boolean }
+    >();
 
     for (const [edgeId, bucket] of edgeDirSlots.entries()) {
       const edge = roadGraph.edges[edgeId];
@@ -698,19 +701,34 @@ export class TransitLineLayer {
       }
 
       if (tramEdgeIds.has(edgeId)) {
-        const { railsGeo, sleepersGeo } = buildDoubleTramRailsGeometry(edge.points, baseY + 0.11);
-        if (railsGeo) builtTramRailGeos.push(railsGeo);
-        if (sleepersGeo) builtTramSleeperGeos.push(sleepersGeo);
+        const isOsmTrack = edge.roadClass === 'tram';
+        const isDoubleTrack = !isOsmTrack && edge.oneWay === 'both' && edge.widthMeters >= 5.5;
+
+        // Add sleepers per track for player-built rails (rails themselves are smoothly chained below;
+        // existing OSM `class=tram` tracks are already rendered by buildRoads.ts without Z-fighting).
+        if (!isOsmTrack) {
+          const sleeperOffsets = isDoubleTrack ? [-1.55, 1.55] : [0];
+          for (const trackOff of sleeperOffsets) {
+            const { railsGeo, sleepersGeo } = buildDoubleTramRailsGeometry(
+              edge.points,
+              baseY + 0.09,
+              1.435,
+              trackOff
+            );
+            railsGeo?.dispose();
+            if (sleepersGeo) builtTramSleeperGeos.push(sleepersGeo);
+          }
+        }
 
         const tramCat = buildOverheadCatenaryGeometry(edge.points, baseY, 'tram', {
           roadWidth: edge.widthMeters,
-          bidirectional: false,
+          bidirectional: isDoubleTrack,
           poleSpacing: 40,
           includeWires: false,
         });
         if (tramCat.polesGeo) catenaryPoleGeos.push(tramCat.polesGeo);
         if (tramCat.armsGeo) catenaryArmGeos.push(tramCat.armsGeo);
-        tramWireEdgeMeta.set(edgeId, { baseY });
+        tramWireEdgeMeta.set(edgeId, { baseY, isDoubleTrack, isOsmTrack });
       }
 
       if (trolleyEdgeIds.has(edgeId)) {
@@ -727,8 +745,8 @@ export class TransitLineLayer {
       }
     }
 
-    // Build continuous chained overhead catenary wires so wires curve smoothly around 90° corners
-    const wireWidthByBand = [0.34, 0.44, 0.58, 0.74][zoomBand] ?? 0.44;
+    // Build continuous chained overhead catenary wires & tram rails so they curve smoothly around corners
+    const wireWidthByBand = [0.22, 0.3, 0.42, 0.56][zoomBand] ?? 0.3;
     const emitChainedWires = (
       edgeIds: Iterable<string>,
       getGroupKey: (edgeId: string) => string,
@@ -808,7 +826,7 @@ export class TransitLineLayer {
         (chain, closed, gKey) => {
           const offsets =
             gKey === 'bidir'
-              ? [-1.75 - 0.38, -1.75 + 0.38, 1.75 - 0.38, 1.75 + 0.38]
+              ? [-1.05 - 0.38, -1.05 + 0.38, 1.05 - 0.38, 1.05 + 0.38]
               : [-0.38, 0.38];
           for (const latOff of offsets) {
             const samples = assembleChainSamples(
@@ -819,7 +837,7 @@ export class TransitLineLayer {
                 return {
                   width: wireWidthByBand,
                   offset: step.forward ? latOff : -latOff,
-                  elevY: meta.baseY + 11.8,
+                  elevY: meta.baseY + 5.82,
                 };
               },
               roadGraph,
@@ -840,37 +858,85 @@ export class TransitLineLayer {
     }
 
     if (tramWireEdgeMeta.size > 0) {
+      // Smoothly chained player-built tram steel rails (double-track on two-way streets, single on one-way)
+      const builtRailEdgeIds = Array.from(tramWireEdgeMeta.entries())
+        .filter(([, meta]) => !meta.isOsmTrack)
+        .map(([eid]) => eid);
+
+      if (builtRailEdgeIds.length > 0) {
+        emitChainedWires(
+          builtRailEdgeIds,
+          (eid) => (tramWireEdgeMeta.get(eid)?.isDoubleTrack ? 'double' : 'single'),
+          (chain, closed, gKey) => {
+            const halfGauge = 1.435 * 0.5;
+            const trackCenters = gKey === 'double' ? [-1.55, 1.55] : [0];
+            for (const tc of trackCenters) {
+              for (const side of [-halfGauge, halfGauge]) {
+                const latOff = tc + side;
+                const samples = assembleChainSamples(
+                  chain,
+                  (step) => {
+                    const meta = tramWireEdgeMeta.get(step.edgeId);
+                    if (!meta) return undefined;
+                    return {
+                      width: 0.2,
+                      offset: step.forward ? latOff : -latOff,
+                      elevY: meta.baseY + 0.115,
+                    };
+                  },
+                  roadGraph,
+                  closed
+                );
+                if (samples.length >= 2) {
+                  const railGeo = buildSmoothTransitRibbonGeometry(samples, {
+                    closed,
+                    startCap: false,
+                    endCap: false,
+                    filletCorners: true,
+                  });
+                  if (railGeo) builtTramRailGeos.push(railGeo);
+                }
+              }
+            }
+          }
+        );
+      }
+
+      // Smoothly chained tram overhead contact + messenger wires at 1:1 height (yBase + 5.82m)
       emitChainedWires(
         tramWireEdgeMeta.keys(),
-        () => 'tram',
-        (chain, closed) => {
+        (eid) => (tramWireEdgeMeta.get(eid)?.isDoubleTrack ? 'double' : 'single'),
+        (chain, closed, gKey) => {
+          const trackCenters = gKey === 'double' ? [-1.55, 1.55] : [0];
           const layers = [
-            { dy: 11.4, w: wireWidthByBand },
-            { dy: 11.98, w: wireWidthByBand * 0.65 },
+            { dy: 5.82, w: wireWidthByBand },
+            { dy: 6.37, w: wireWidthByBand * 0.65 },
           ];
-          for (const layer of layers) {
-            const samples = assembleChainSamples(
-              chain,
-              (step) => {
-                const meta = tramWireEdgeMeta.get(step.edgeId);
-                if (!meta) return undefined;
-                return {
-                  width: layer.w,
-                  offset: 0,
-                  elevY: meta.baseY + layer.dy,
-                };
-              },
-              roadGraph,
-              closed
-            );
-            if (samples.length >= 2) {
-              const wireGeo = buildSmoothTransitRibbonGeometry(samples, {
-                closed,
-                startCap: false,
-                endCap: false,
-                filletCorners: true,
-              });
-              if (wireGeo) tramWireGeos.push(wireGeo);
+          for (const tc of trackCenters) {
+            for (const layer of layers) {
+              const samples = assembleChainSamples(
+                chain,
+                (step) => {
+                  const meta = tramWireEdgeMeta.get(step.edgeId);
+                  if (!meta) return undefined;
+                  return {
+                    width: layer.w,
+                    offset: step.forward ? tc : -tc,
+                    elevY: meta.baseY + layer.dy,
+                  };
+                },
+                roadGraph,
+                closed
+              );
+              if (samples.length >= 2) {
+                const wireGeo = buildSmoothTransitRibbonGeometry(samples, {
+                  closed,
+                  startCap: false,
+                  endCap: false,
+                  filletCorners: true,
+                });
+                if (wireGeo) tramWireGeos.push(wireGeo);
+              }
             }
           }
         }

@@ -5,6 +5,9 @@ import { applyCabinRearLookLean } from './CameraRig';
 import { createSceneMaterialLibrary, type SceneMaterialLibrary } from './materials';
 import {
   ALL_BUS_MODEL_IDS,
+  OVERHEAD_CONTACT_WIRE_Y,
+  TRAM_GAUGE_METERS,
+  TROLLEY_WIRE_HALF_SPAN,
   buildBusModel,
   createBusGeometryPool,
   getVehicleCabinCamera,
@@ -147,6 +150,8 @@ export class VehicleShowroom {
       this.handles.set(item.id, handle);
     }
 
+    this.buildShowroomInfrastructure();
+
     window.addEventListener('resize', this.onResize);
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
@@ -278,6 +283,103 @@ export class VehicleShowroom {
 
     this.renderer.render(this.scene, this.camera);
   };
+
+  /**
+   * Renders 1:1 scale tram rails + sleepers under tram models and overhead catenary
+   * contact wires + masts at exact `OVERHEAD_CONTACT_WIRE_Y` (5.65m) over trolleybuses and trams
+   * so collector shoes and pantographs can be visually verified directly against live wire heights.
+   */
+  private buildShowroomInfrastructure(): void {
+    const railMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      metalness: 0.72,
+      roughness: 0.3,
+    });
+    const sleeperMat = new THREE.MeshLambertMaterial({ color: 0x334155 });
+    const mastMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      metalness: 0.45,
+      roughness: 0.5,
+    });
+    const trolleyWireMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    const tramWireMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+    const messengerMat = new THREE.MeshBasicMaterial({ color: 0x94a3b8 });
+    this.extraDisposables.push(railMat, sleeperMat, mastMat, trolleyWireMat, tramWireMat, messengerMat);
+
+    const addBox = (
+      w: number,
+      h: number,
+      d: number,
+      x: number,
+      y: number,
+      z: number,
+      mat: THREE.Material
+    ) => {
+      const geo = new THREE.BoxGeometry(w, h, d);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x, y, z);
+      this.scene.add(mesh);
+      this.extraDisposables.push(geo);
+    };
+
+    const wireY = OVERHEAD_CONTACT_WIRE_Y;
+    const armY = wireY + 0.68;
+    const mastH = armY + 0.45;
+    const halfGauge = TRAM_GAUGE_METERS * 0.5;
+
+    for (const item of SHOWROOM_MODELS) {
+      const isTram = item.id === 'tram_classic' || item.id === 'tram_modern';
+      const isTrolley = item.id === 'trolleybus' || item.id === 'trolleybus_artic';
+      if (!isTram && !isTrolley) continue;
+
+      const [cx, , cz] = item.position;
+      const spanLen =
+        item.id === 'tram_modern'
+          ? 27
+          : item.id === 'trolleybus_artic'
+            ? 23
+            : item.id === 'tram_classic'
+              ? 19.5
+              : 17;
+
+      // Steel tram rails + sleepers under trams
+      if (isTram) {
+        for (const side of [-halfGauge, halfGauge]) {
+          addBox(spanLen, 0.045, 0.085, cx, 0.022, cz + side, railMat);
+        }
+        const tieSpacing = 1.1;
+        const tieCount = Math.floor(spanLen / tieSpacing);
+        const startX = cx - (tieCount * tieSpacing) * 0.5;
+        for (let i = 0; i <= tieCount; i++) {
+          addBox(0.18, 0.02, TRAM_GAUGE_METERS + 0.65, startX + i * tieSpacing, 0.01, cz, sleeperMat);
+        }
+      }
+
+      // Overhead contact wires at exact OVERHEAD_CONTACT_WIRE_Y (5.65m)
+      if (isTrolley) {
+        for (const side of [-TROLLEY_WIRE_HALF_SPAN, TROLLEY_WIRE_HALF_SPAN]) {
+          addBox(spanLen, 0.04, 0.04, cx, wireY, cz + side, trolleyWireMat);
+        }
+      } else {
+        addBox(spanLen, 0.045, 0.045, cx, wireY, cz, tramWireMat);
+        addBox(spanLen, 0.03, 0.03, cx, wireY + 0.55, cz, messengerMat);
+      }
+
+      // Catenary support masts + cantilever arms + droppers at both ends of the bay
+      const mastSideZ = cz < 0 ? -3.1 : 3.1;
+      const armMidZ = cz + mastSideZ * 0.42;
+      const armSpanZ = Math.abs(mastSideZ) + 0.8;
+      for (const mx of [cx - spanLen * 0.44, cx + spanLen * 0.44]) {
+        addBox(0.16, mastH, 0.16, mx, mastH * 0.5, cz + mastSideZ, mastMat);
+        addBox(0.09, 0.09, armSpanZ, mx, armY, armMidZ, mastMat);
+
+        const dropperOffsets = isTrolley ? [-TROLLEY_WIRE_HALF_SPAN, TROLLEY_WIRE_HALF_SPAN] : [0];
+        for (const dz of dropperOffsets) {
+          addBox(0.05, armY - wireY, 0.05, mx, (armY + wireY) * 0.5, cz + dz, mastMat);
+        }
+      }
+    }
+  }
 
   dispose(): void {
     this.disposed = true;

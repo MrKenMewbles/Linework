@@ -232,7 +232,7 @@ export const geometrySuite: SuiteRegistrar = {
     // ---------------------------------------------------------------------------
     // 27. Regression (1.1, 1.2, 4.1): Building Wall Normals, Tram Sleeper Winding & Catenary Clearance
     // ---------------------------------------------------------------------------
-    test('Building wall normals face outward, tram sleepers face +Y upward, and catenary wires clear vehicles (>=11m)', () => {
+    test('Building wall normals face outward, tram sleepers face +Y upward, and catenary wires align with 1:1 collectors (~6.0m)', () => {
       // 1.1 Building wall normals (both outer perimeter and inner courtyard hole)
       const dummyMat = new THREE.MeshStandardMaterial();
       const fakeMaterials = {
@@ -328,7 +328,7 @@ export const geometrySuite: SuiteRegistrar = {
       tramGeo.railsGeo?.dispose();
       tramGeo.sleepersGeo?.dispose();
 
-      // 4.1 Overhead catenary wires >= 11m above ground for both trolleybus and tram
+      // 4.1 Overhead catenary wires match 1:1 collector height (~6.02m at yBase=0.2) for both trolleybus and tram
       for (const mode of ['trolleybus', 'tram'] as const) {
         const cat = buildOverheadCatenaryGeometry(
           [
@@ -344,9 +344,13 @@ export const geometrySuite: SuiteRegistrar = {
         for (let i = 0; i < wPos.count; i++) {
           minY = Math.min(minY, wPos.getY(i));
         }
-        assert(minY >= 11.0, `${mode} catenary wire Y must be >= 11.0m, got ${minY.toFixed(2)}m`);
+        assert(
+          minY >= 5.8 && minY <= 6.4,
+          `${mode} catenary wire Y must align with 1:1 collector height (5.8..6.4m), got ${minY.toFixed(2)}m`
+        );
         cat.wiresGeo?.dispose();
         cat.polesGeo?.dispose();
+        cat.armsGeo?.dispose();
       }
     });
 

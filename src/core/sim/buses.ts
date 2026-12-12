@@ -562,7 +562,17 @@ export function stepBuses(
 
       const nextLegs = getActiveLegs(line, bus.direction);
       const nextLeg = nextLegs[bus.legIndex];
-      const laneOffset = line.mode === 'tram' ? 0 : 1.05;
+      const nextEdge =
+        nextLeg && nextLeg.edgeIds.length > 0 ? state.roadGraph.edges[nextLeg.edgeIds[0]] : undefined;
+      const laneOffset =
+        line.mode === 'tram'
+          ? nextEdge &&
+            nextEdge.oneWay === 'both' &&
+            nextEdge.roadClass !== 'tram' &&
+            nextEdge.widthMeters >= 5.5
+            ? 1.55
+            : 0
+          : 1.05;
       if (nextLeg && nextLeg.polyline.length > 0) {
         const pose = samplePolyline(nextLeg.polyline, 0);
         const rx = -Math.sin(pose.angle);
@@ -573,7 +583,15 @@ export function stepBuses(
       }
     } else {
       const pose = samplePolylineChassisPose(leg.polyline, bus.distanceOnLeg, dyn.wheelbaseMeters);
-      const baseLaneOffset = line.mode === 'tram' ? 0 : 1.05;
+      const baseLaneOffset =
+        line.mode === 'tram'
+          ? currentEdge &&
+            currentEdge.oneWay === 'both' &&
+            currentEdge.roadClass !== 'tram' &&
+            currentEdge.widthMeters >= 5.5
+            ? 1.55
+            : 0
+          : 1.05;
       const laneOffset =
         isWideSwingRoadModel(bus.modelId) && currentEdge
           ? computeWideSwingLaneOffset(

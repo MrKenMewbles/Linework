@@ -9,6 +9,13 @@ import {
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { VehicleBlueprint, VehicleRoofModuleBlueprint } from './blueprint';
 
+/** Standard 1:1 urban overhead contact wire height (meters above wheel/rail surface y = 0). */
+export const OVERHEAD_CONTACT_WIRE_Y = 5.65;
+/** Half-spacing between twin +/- trolleybus contact wires (0.76m total spacing). */
+export const TROLLEY_WIRE_HALF_SPAN = 0.38;
+/** Standard European tram rail gauge (1.435m). */
+export const TRAM_GAUGE_METERS = 1.435;
+
 // Shared reusable vertex-color tag materials (zero per-build allocations; baked once per template)
 export const M_BUMPER = makeOpaqueTag(0x1b212c);
 export const M_DARK_TRIM = makeOpaqueTag(0x111827);
@@ -227,16 +234,23 @@ export function addRoofModule(
       springBox.position.set(worldX + 0.15, roofY + 0.28, 0);
       parent.add(springBox);
 
-      const poleGeo = new THREE.CylinderGeometry(0.032, 0.048, 5.2, 8);
-      const shoeGeo = new THREE.BoxGeometry(0.32, 0.14, 0.16);
-      for (const side of [-0.38, 0.38]) {
+      const pivotY = roofY + 0.3;
+      const shoeY = OVERHEAD_CONTACT_WIRE_Y;
+      const reachX = 3.55;
+      const riseY = Math.max(0.8, shoeY - 0.04 - pivotY);
+      const poleLen = Math.hypot(reachX, riseY);
+      const poleTilt = Math.atan2(reachX, riseY);
+
+      const poleGeo = new THREE.CylinderGeometry(0.03, 0.046, poleLen, 8);
+      const shoeGeo = new THREE.BoxGeometry(0.34, 0.11, 0.14);
+      for (const side of [-TROLLEY_WIRE_HALF_SPAN, TROLLEY_WIRE_HALF_SPAN]) {
         const pole = new THREE.Mesh(poleGeo, M_RIM);
-        pole.position.set(worldX - 1.9, roofY + 1.85, side);
-        pole.rotation.z = 0.82;
+        pole.position.set(worldX - reachX * 0.5, pivotY + riseY * 0.5, side);
+        pole.rotation.z = poleTilt;
         parent.add(pole);
 
         const shoe = new THREE.Mesh(shoeGeo, E_LED_AMBER);
-        shoe.position.set(worldX - 3.8, roofY + 3.65, side);
+        shoe.position.set(worldX - reachX, shoeY - 0.03, side);
         parent.add(shoe);
       }
       return;
@@ -256,35 +270,44 @@ export function addRoofModule(
         }
       }
 
-      const armGeo = new THREE.BoxGeometry(0.075, 1.55, 0.075);
+      const mountY = roofY + 0.26;
+      const contactY = OVERHEAD_CONTACT_WIRE_Y;
+      const bowY = contactY - 0.06;
+      const spanH = Math.max(1.0, bowY - mountY);
+      const halfSpanH = spanH * 0.5;
+      const kneeX = 0.72;
+      const armLen = Math.hypot(kneeX, halfSpanH);
+      const armAngle = Math.atan2(kneeX, halfSpanH);
+
+      const armGeo = new THREE.BoxGeometry(0.068, armLen, 0.068);
       for (const side of [-0.34, 0.34]) {
         const lowerFront = new THREE.Mesh(armGeo, M_RIM);
-        lowerFront.position.set(worldX + 0.36, roofY + 0.82, side);
-        lowerFront.rotation.z = -0.5;
+        lowerFront.position.set(worldX + kneeX * 0.5, mountY + halfSpanH * 0.5, side);
+        lowerFront.rotation.z = -armAngle;
         parent.add(lowerFront);
 
         const lowerRear = new THREE.Mesh(armGeo, M_RIM);
-        lowerRear.position.set(worldX - 0.36, roofY + 0.82, side);
-        lowerRear.rotation.z = 0.5;
+        lowerRear.position.set(worldX - kneeX * 0.5, mountY + halfSpanH * 0.5, side);
+        lowerRear.rotation.z = armAngle;
         parent.add(lowerRear);
 
         const upperFront = new THREE.Mesh(armGeo, M_RIM);
-        upperFront.position.set(worldX + 0.36, roofY + 2.02, side);
-        upperFront.rotation.z = 0.5;
+        upperFront.position.set(worldX + kneeX * 0.5, mountY + halfSpanH * 1.5, side);
+        upperFront.rotation.z = armAngle;
         parent.add(upperFront);
 
         const upperRear = new THREE.Mesh(armGeo, M_RIM);
-        upperRear.position.set(worldX - 0.36, roofY + 2.02, side);
-        upperRear.rotation.z = -0.5;
+        upperRear.position.set(worldX - kneeX * 0.5, mountY + halfSpanH * 1.5, side);
+        upperRear.rotation.z = -armAngle;
         parent.add(upperRear);
       }
 
-      const bow = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.1, 1.75), M_DARK_METAL);
-      bow.position.set(worldX, roofY + 2.66, 0);
+      const bow = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.09, 1.75), M_DARK_METAL);
+      bow.position.set(worldX, bowY, 0);
       parent.add(bow);
 
-      const contactStrip = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.05, 1.55), E_LED_AMBER);
-      contactStrip.position.set(worldX, roofY + 2.73, 0);
+      const contactStrip = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.045, 1.55), E_LED_AMBER);
+      contactStrip.position.set(worldX, contactY - 0.015, 0);
       parent.add(contactStrip);
       return;
     }

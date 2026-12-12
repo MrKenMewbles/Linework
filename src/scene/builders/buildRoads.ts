@@ -1859,30 +1859,36 @@ export function buildOverheadCatenaryGeometry(
   const isBidir = Boolean(options?.bidirectional);
   const laneOffset = options?.laneOffset ?? 0;
   const includeWires = options?.includeWires ?? true;
-  const wireY = mode === 'trolleybus' ? yBase + 11.8 : yBase + 11.4;
-  const armY = wireY + 0.75;
-  const poleTopY = armY + 0.85;
+  // Vehicles sit at y = 0.45 on ground while transit baseY = 0.28 (+0.17m wheel elevation),
+  // and all trolleybus shoes & tram pantographs reach OVERHEAD_CONTACT_WIRE_Y = 5.65m above wheels.
+  const wireY = yBase + 5.82;
+  const armY = wireY + 0.68;
+  const poleTopY = armY + 0.45;
   const poleH = poleTopY - (yBase - 0.15);
   const poleCenterY = yBase - 0.15 + poleH * 0.5;
+  const bidirLaneCenter = mode === 'trolleybus' ? 1.05 : 1.55;
 
   // 1. Contact wire ribbons (skipped when caller builds continuous chained overhead wires)
   const wireGeos: THREE.BufferGeometry[] = [];
   if (includeWires) {
     if (mode === 'trolleybus') {
-      const laneCenters = isBidir ? [1.75, -1.75] : [laneOffset];
+      const laneCenters = isBidir ? [bidirLaneCenter, -bidirLaneCenter] : [laneOffset];
       for (const lc of laneCenters) {
         // Twin parallel positive/negative contact wires spaced 0.76m apart
-        const wA = buildMiterRibbonGeometry(points, 0.36, wireY, undefined, lc - 0.38);
-        const wB = buildMiterRibbonGeometry(points, 0.36, wireY, undefined, lc + 0.38);
+        const wA = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc - 0.38);
+        const wB = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, lc + 0.38);
         if (wA) wireGeos.push(wA);
         if (wB) wireGeos.push(wB);
       }
     } else {
-      // Tram single contact wire + upper messenger catenary wire
-      const wMain = buildMiterRibbonGeometry(points, 0.34, wireY, undefined, laneOffset);
-      const wMessenger = buildMiterRibbonGeometry(points, 0.22, wireY + 0.58, undefined, laneOffset);
-      if (wMain) wireGeos.push(wMain);
-      if (wMessenger) wireGeos.push(wMessenger);
+      const trackCenters = isBidir ? [bidirLaneCenter, -bidirLaneCenter] : [laneOffset];
+      for (const tc of trackCenters) {
+        // Tram single contact wire + upper messenger catenary wire
+        const wMain = buildMiterRibbonGeometry(points, 0.22, wireY, undefined, tc);
+        const wMessenger = buildMiterRibbonGeometry(points, 0.15, wireY + 0.55, undefined, tc);
+        if (wMain) wireGeos.push(wMain);
+        if (wMessenger) wireGeos.push(wMessenger);
+      }
     }
   }
 
@@ -1914,32 +1920,31 @@ export function buildOverheadCatenaryGeometry(
       const rx = a.x + dx * t;
       const rz = a.y + dy * t;
 
-      if (isBidir && mode === 'trolleybus') {
-        // Two opposite roadside poles + overhead cross-street span wire + 4 insulators
+      if (isBidir) {
+        // Two opposite roadside masts + full-span cross-street wire + droppers over both tracks/lanes
         const pxR = rx + nx * poleSideDist;
         const pzR = rz + nz * poleSideDist;
         const pxL = rx - nx * poleSideDist;
         const pzL = rz - nz * poleSideDist;
-        pushOrientedBox(polePositions, poleIndices, pxR, poleCenterY, pzR, ux, uz, nx, nz, 0.22, poleH * 0.5, 0.22);
-        pushOrientedBox(polePositions, poleIndices, pxL, poleCenterY, pzL, ux, uz, nx, nz, 0.22, poleH * 0.5, 0.22);
-        // Full-span cross beam / catenary wire across the avenue
-        pushOrientedBox(armPositions, armIndices, rx, armY, rz, ux, uz, nx, nz, 0.12, 0.12, poleSideDist);
-        // Insulator droppers over both right-hand & left-hand trolleybus wire pairs
-        for (const lc of [-1.75, 1.75]) {
-          for (const wireOff of [-0.38, 0.38]) {
+        pushOrientedBox(polePositions, poleIndices, pxR, poleCenterY, pzR, ux, uz, nx, nz, 0.16, poleH * 0.5, 0.16);
+        pushOrientedBox(polePositions, poleIndices, pxL, poleCenterY, pzL, ux, uz, nx, nz, 0.16, poleH * 0.5, 0.16);
+        pushOrientedBox(armPositions, armIndices, rx, armY, rz, ux, uz, nx, nz, 0.09, 0.09, poleSideDist);
+        const dropperOffsets = mode === 'trolleybus' ? [-0.38, 0.38] : [0];
+        for (const lc of [-bidirLaneCenter, bidirLaneCenter]) {
+          for (const wireOff of dropperOffsets) {
             const wx = rx + nx * (lc + wireOff);
             const wz = rz + nz * (lc + wireOff);
-            pushOrientedBox(armPositions, armIndices, wx, (armY + wireY) * 0.5, wz, ux, uz, nx, nz, 0.1, (armY - wireY) * 0.55, 0.1);
+            pushOrientedBox(armPositions, armIndices, wx, (armY + wireY) * 0.5, wz, ux, uz, nx, nz, 0.08, (armY - wireY) * 0.52, 0.08);
           }
         }
       } else {
-        // Single roadside mast on right curb + cantilever bracket reaching over the lane
+        // Single roadside mast on right curb + cantilever bracket reaching over the lane/track
         const sideSign = laneOffset >= 0 ? 1 : -1;
         const px = rx + nx * (sideSign * poleSideDist);
         const pz = rz + nz * (sideSign * poleSideDist);
-        pushOrientedBox(polePositions, poleIndices, px, poleCenterY, pz, ux, uz, nx, nz, 0.22, poleH * 0.5, 0.22);
+        pushOrientedBox(polePositions, poleIndices, px, poleCenterY, pz, ux, uz, nx, nz, 0.16, poleH * 0.5, 0.16);
 
-        const armEndOffset = laneOffset - sideSign * 0.85;
+        const armEndOffset = laneOffset - sideSign * 0.75;
         const armMidOffset = (sideSign * poleSideDist + armEndOffset) * 0.5;
         const armHalfSpan = Math.abs(sideSign * poleSideDist - armEndOffset) * 0.5;
         pushOrientedBox(
@@ -1952,12 +1957,11 @@ export function buildOverheadCatenaryGeometry(
           uz,
           nx,
           nz,
-          0.11,
-          0.11,
+          0.09,
+          0.09,
           armHalfSpan
         );
 
-        // Droppers connecting cantilever arm to overhead wire(s)
         const wireOffsets = mode === 'trolleybus' ? [laneOffset - 0.38, laneOffset + 0.38] : [laneOffset];
         for (const wo of wireOffsets) {
           pushOrientedBox(
@@ -1970,9 +1974,9 @@ export function buildOverheadCatenaryGeometry(
             uz,
             nx,
             nz,
-            0.1,
-            (armY - wireY) * 0.55,
-            0.1
+            0.08,
+            (armY - wireY) * 0.52,
+            0.08
           );
         }
       }

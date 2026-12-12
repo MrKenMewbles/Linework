@@ -23,6 +23,11 @@ export {
   buildParametricVehicleTemplate,
   createParametricVehicleDefinition,
 } from './parametricBuilder';
+export {
+  OVERHEAD_CONTACT_WIRE_Y,
+  TRAM_GAUGE_METERS,
+  TROLLEY_WIRE_HALF_SPAN,
+} from './parametricParts';
 export { ALL_BUS_MODEL_IDS, VEHICLE_BLUEPRINTS } from './models/blueprints';
 export type {
   BlueprintLayout,
